@@ -1,12 +1,8 @@
 cmake_minimum_required(VERSION 4.0)
 
-project("Red Eclipse" LANGUAGES C CXX)
+project("Red Eclipse" LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-set(CMAKE_C_FLAGS "-fomit-frame-pointer")
-set(CMAKE_CXX_FLAGS "-fomit-frame-pointer -ffast-math -fno-finite-math-only -Wall -fsigned-char -fno-exceptions -fno-rtti -Wno-invalid-offsetof")
+set(CMAKE_CXX_FLAGS "-fomit-frame-pointer -ffast-math -fno-finite-math-only -Wall -fsigned-char -fno-exceptions -fno-rtti -Wno-invalid-offsetof -std=c++17")
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET zlib sdl2 SDL2_image openal sndfile gl libenet mbedtls)
