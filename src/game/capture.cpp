@@ -3,7 +3,7 @@ namespace capture
 {
     capturestate st;
 
-    VAR(IDF_PERSIST, capturehalos, 0, 1, 1);
+    VAR(IDF_PERSIST, captureauras, 0, 1, 1);
 
     ICOMMAND(0, getcapturedelay, "i", (int *n), intret(capturedelay));
     ICOMMAND(0, getcapturestore, "i", (int *n), intret(capturestore));
@@ -11,10 +11,28 @@ namespace capture
     ICOMMAND(0, getcapturenum, "b", (int *n), intret(*n >= 0 ? (st.flags.inrange(*n) ? 1 : 0) : st.flags.length()));
     ICOMMAND(0, getcaptureteam, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].team : -1));
     ICOMMAND(0, getcapturedroptime, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].droptime : -1));
+    ICOMMAND(0, getcapturedropleft, "i", (int *n), intret(st.flags.inrange(*n) && st.flags[*n].droptime ? st.flags[*n].dropleft(lastmillis, capturestore) : -1)); // how long a dropped flag has counted towards returning
     ICOMMAND(0, getcapturetaketime, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].taketime : -1));
     ICOMMAND(0, getcapturedisptime, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].displaytime : -1));
     ICOMMAND(0, getcaptureowner, "i", (int *n), intret(st.flags.inrange(*n) && st.flags[*n].owner ? st.flags[*n].owner->clientnum : -1));
     ICOMMAND(0, getcapturelastowner, "i", (int *n), intret(st.flags.inrange(*n) && st.flags[*n].lastowner ? st.flags[*n].lastowner->clientnum : -1));
+
+    // whether a player is in the area around a flag nobody carries, where they'd take, return or capture it, as the server tests it from the feet, at its base when render is above 0
+    ICOMMAND(0, getcaptureinside, "isb", (int *n, const char *who, int *v),
+    {
+        gameent *d = game::getclient(client::parseplayer(who));
+        if(!d || !d->isalive() || !st.flags.inrange(*n) || st.flags[*n].owner) { intret(0); return; }
+        capturestate::flag &f = st.flags[*n];
+        intret(vec(*v > 0 ? f.spawnloc : f.pos()).dist(d->feetpos()) <= capturearea ? 1 : 0);
+    });
+    // how far across a flag's streak has swept, as its model shows it, -1 when it isn't
+    ICOMMAND(0, getcapturestreak, "i", (int *n),
+    {
+        if(!st.flags.inrange(*n)) { floatret(-1); return; }
+        capturestate::flag &f = st.flags[*n];
+        if(!f.owner && !f.droptime) floatret(game::affinitystreak(f.interptime, false)); // once as it's returned, reset or captured
+        else floatret(game::affinitystreak(f.owner ? f.taketime : f.droptime, true)); // again and again while it's taken or dropped
+    });
 
     bool radarallow(const vec &o, int id, int render, vec &dir, float &dist, bool justtest = false)
     {
@@ -26,17 +44,25 @@ namespace capture
         return true;
     }
 
-    bool haloallow(const vec &o, int id, int render, bool justtest)
+    bool auraallow(const vec &o, int id, int render, bool justtest)
     {
-        if(drawtex != DRAWTEX_HALO) return true;
-        if(!capturehalos || !halosurf.check()) return false;
+        if(!captureauras || !aurasurf.check()) return false;
 
         vec dir(0, 0, 0);
         float dist = -1;
         if(!radarallow(o, id, render, dir, dist, justtest)) return false;
-        if(dist > halodist) return false;
+        if(dist > auradist) return false;
 
         return true;
+    }
+
+    bool rimlightallow(const vec &o, int id, int render, bool justtest)
+    {
+        if(!rimlights || game::affinityrimbright <= 0) return false;
+
+        vec dir(0, 0, 0);
+        float dist = -1;
+        return radarallow(o, id, render, dir, dist, true); // seen at any distance, unlike the radar
     }
 
     ICOMMAND(0, getcaptureradarallow, "ibi", (int *n, int *v, int *q),
@@ -130,7 +156,7 @@ namespace capture
             }
         }
         if(f.lastowner == d && f.droptime && lastmillis-f.droptime <= capturepickupdelay) return false;
-        if((f.pos()).dist(d->feetpos()) > enttype[AFFINITY].radius*3/4) return false;
+        if((f.pos()).dist(d->feetpos()) > capturearea) return false;
         return true;
     }
 
@@ -140,32 +166,18 @@ namespace capture
         preloadmodel("props/flag");
     }
 
-    void checkcams(vector<cament *> &cameras)
+    void spectvobjectives(vector<spectv::objective> &objs)
     {
-        loopv(st.flags) // flags/bases
+        loopv(st.flags)
         {
             capturestate::flag &f = st.flags[i];
-            cament *c = cameras.add(new cament(cameras.length(), cament::AFFINITY, i));
-            c->o = f.pos(true);
-            c->o.z += enttype[AFFINITY].radius;
-            c->player = f.owner;
-        }
-    }
-
-    void updatecam(cament *c)
-    {
-        switch(c->type)
-        {
-            case cament::AFFINITY:
-            {
-                if(!st.flags.inrange(c->id)) break;
-                capturestate::flag &f = st.flags[c->id];
-                c->o = f.pos(true);
-                c->o.z += enttype[AFFINITY].radius;
-                c->player = f.owner;
-                break;
-            }
-            default: break;
+            spectv::objective &o = objs.add();
+            o.o = f.pos(true);
+            o.owner = f.owner;
+            o.lastowner = f.lastowner;
+            o.loose = !f.owner && f.droptime;
+            o.team = f.team;
+            o.index = i;
         }
     }
 
@@ -191,6 +203,35 @@ namespace capture
         }
     }
 
+    // where the flag is taken, returned or captured, and where it buffs, as the server tests them from the feet
+    void renderrings(int i, const vec &effect)
+    {
+        capturestate::flag &f = st.flags[i];
+        bool buffs = capturebuffing && capturebuffarea > 0 && !m_insta(game::gamemode, game::mutators);
+        if(!f.owner)
+        {
+            vec at = f.pos(true); // where the flag is seen, as it eases to where it was dropped or returned
+            bool buffing = buffs && (capturebuffing&1 || capturebuffing&2) && (!f.droptime || m_ctf_defend(game::gamemode, game::mutators) || capturebuffing&2);
+            if(!buffing && buffs && capturebuffing&64 && !f.droptime) buffing = true; // the base buffs whatever the flag is doing
+            game::addaffinityrings(f.team, effect, at, capturearea, 0, buffing ? f.team : 0, at, capturebuffarea, 0);
+            if(f.droptime && buffs && capturebuffing&64) game::addaffinityrings(f.team, effect, f.spawnloc, 0, 0, f.team, f.spawnloc, capturebuffarea, 0);
+            return;
+        }
+        if(buffs && capturebuffing&64) game::addaffinityrings(f.team, effect, f.spawnloc, 0, 0, f.team, f.spawnloc, capturebuffarea, 0);
+        loopj(i) if(st.flags[j].owner == f.owner) return; // a carrier's rings are drawn once, with the first flag they hold
+
+        vec colours[AFFINITYCARRYMAX];
+        int n = 0;
+        bool carrybuff = false; // teammates near the carrier are buffed by any of the flags they hold
+        loopvj(st.flags) if(st.flags[j].owner == f.owner)
+        {
+            if(n < AFFINITYCARRYMAX) colours[n++] = vec::fromcolor(TEAM(st.flags[j].team, colour));
+            if(capturebuffing&(f.owner->team == st.flags[j].team ? 8 : 32)) carrybuff = true;
+        }
+        game::addaffinitycarrier(f.owner, colours, n);
+        if(buffs && carrybuff) game::addaffinityrings(f.owner->team, effect, f.owner->feetpos(), 0, 0, f.owner->team, f.owner->feetpos(), capturebuffarea, 0);
+    }
+
     void render()
     {
         static vector<int> numflags, iterflags; // dropped/owned
@@ -207,16 +248,18 @@ namespace capture
             numflags[f.owner->clientnum]++;
         }
 
-        loopv(st.flags) if(haloallow(camera1->o, i)) // flags/bases
+        loopv(st.flags) // flags/bases
         {
             capturestate::flag &f = st.flags[i];
             modelstate mdl, basemdl;
+            bool aura = auraallow(camera1->o, i);
+            bool rimlight = rimlightallow(camera1->o, i);
             vec pos = f.pos(true);
             float blend = 1.f, wait = f.droptime ? clamp(f.dropleft(lastmillis, capturestore)/float(capturedelay), 0.f, 1.f) :
                   ((m_ctf_protect(game::gamemode, game::mutators) && f.taketime && f.owner && f.owner->team != f.team) ? clamp((lastmillis-f.taketime)/float(captureprotectdelay), 0.f, 1.f) : 0.f);
             vec effect = vec::fromcolor(TEAM(f.team, colour));
 
-            if(drawtex != DRAWTEX_HALO && !f.owner && (!f.droptime || m_ctf_defend(game::gamemode, game::mutators)) && f.team == game::focus->team)
+            if(!f.owner && (!f.droptime || m_ctf_defend(game::gamemode, game::mutators)) && f.team == game::viewer()->team)
                 blend *= camera1->o.distrange(pos, enttype[AFFINITY].radius, enttype[AFFINITY].radius/8);
 
             if(wait > 0.5f)
@@ -228,7 +271,7 @@ namespace capture
 
             loopk(MAXMDLMATERIALS) basemdl.material[k] = mdl.material[k] = bvec::fromcolor(effect);
             mdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
-            mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_HALO_TOP;
+            mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED;
 
             if(!f.owner && !f.droptime)
             {
@@ -236,7 +279,9 @@ namespace capture
                 mdl.o = flagpos;
                 mdl.color = vec4(1, 1, 1, blend);
 
-                game::haloadjust(mdl.o, mdl);
+                if(aura) game::setaura(mdl, mdl.o, effect, true);
+                if(rimlight) game::setrimlight(mdl, effect, game::affinityrimbright, game::affinityrimsharp, game::affinityrimglow);
+                game::setaffinitystreak(mdl, effect, f.interptime, false); // once as it's returned, reset or captured
                 rendermodel("props/flag", mdl);
             }
             else if(!f.owner || f.owner != game::focus || game::thirdpersonview(true))
@@ -244,7 +289,7 @@ namespace capture
                 vec flagpos = pos;
                 if(f.owner)
                 {
-                    if(f.owner == game::focus && game::thirdpersonview(true))
+                    if(f.owner == game::focus && game::thirdpersonview(true) && !game::tvmode()) // SpecTV's Subject is watched, not followed
                         blend *= f.owner != game::player1 ? game::affinityfollowblend : game::affinitythirdblend;
                     mdl.yaw = f.owner->yaw-45.f+(90/float(numflags[f.owner->clientnum]+1)*(iterflags[f.owner->clientnum]+1));
                 }
@@ -258,18 +303,23 @@ namespace capture
                 mdl.o = flagpos;
                 mdl.color = vec4(1, 1, 1, blend);
 
-                game::haloadjust(mdl.o, mdl);
+                if(aura) game::setaura(mdl, mdl.o, effect, true);
+                if(rimlight) game::setrimlight(mdl, effect, game::affinityrimbright, game::affinityrimsharp, game::affinityrimglow);
+                game::setaffinitystreak(mdl, effect, f.owner ? f.taketime : f.droptime, true); // again and again while it's taken or dropped
                 rendermodel("props/flag", mdl);
 
                 if(f.owner) iterflags[f.owner->clientnum]++;
             }
 
             basemdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
-            basemdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_HALO_TOP;
+            basemdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED;
             basemdl.o = f.render;
 
-            game::haloadjust(basemdl.o, basemdl);
+            if(aura) game::setaura(basemdl, basemdl.o, effect, true);
+            if(rimlight) game::setrimlight(basemdl, effect, game::affinityrimbright, game::affinityrimsharp, game::affinityrimglow);
             rendermodel("props/point", basemdl);
+
+            renderrings(i, effect);
         }
     }
 
@@ -292,33 +342,6 @@ namespace capture
             capturestate::flag &f = st.flags[i];
             if(!entities::ents.inrange(f.ent)) continue;
             ((gameentity *)entities::ents[f.ent])->affinity = i;
-        }
-    }
-
-    void setup()
-    {
-        loopv(entities::ents) if(entities::ents[i]->type == AFFINITY && entities::isallowed(i))
-        {
-            gameentity &e = *(gameentity *)entities::ents[i];
-            if(!isteam(game::gamemode, game::mutators, e.attrs[0], T_FIRST)) continue;
-            st.addaffinity(i, e.o, e.attrs[0], e.attrs[1], e.attrs[2]);
-            if(st.flags.length() >= MAXPARAMS) break;
-        }
-        setaffinity();
-    }
-
-    void sendaffinity(packetbuf &p)
-    {
-        putint(p, N_INITAFFIN);
-        putint(p, st.flags.length());
-        loopv(st.flags)
-        {
-            capturestate::flag &f = st.flags[i];
-            putint(p, f.ent);
-            putint(p, f.team);
-            putint(p, f.yaw);
-            putint(p, f.pitch);
-            loopj(3) putint(p, int(f.spawnloc[j]*DMF));
         }
     }
 
@@ -353,7 +376,7 @@ namespace capture
             capturestate::flag &f = st.flags[i];
             f.reset();
             f.ent = ent;
-            f.team = team;
+            f.team = clamp(team, int(T_NEUTRAL), int(T_MAX-1));
             f.yaw = yaw;
             f.pitch = pitch;
             f.setposition(spawnloc);
@@ -374,7 +397,7 @@ namespace capture
         log->addlist("args", "flags", GAMELOG_F_BROADCAST);
         log->addlist("args", "affinity", i);
         log->addlist("args", "colour", colourgrey);
-        log->addlistf("args", "console", "%s dropped the the %s flag", game::colourname(d), game::colourteam(f.team, "flagtex"));
+        log->addlistf("args", "console", "%s dropped the %s flag", game::colourname(d), game::colourteam(f.team, "flagtex"));
         log->addclient("client", d);
         if(!log->push()) DELETEP(log);
 
@@ -497,7 +520,7 @@ namespace capture
         log->addlist("args", "millis", millis);
         log->addlist("args", "taketime", f.taketime);
         log->addlist("args", "colour", colourgrey);
-        log->addlistf("args", "console", "%s captured the flag for team %s (score: \fs\fc%d\fS, time taken: \fs\fc%s\fS)", game::colourname(d), game::colourteam(d->team), score, timestr(millis, 1));
+        log->addlistf("args", "console", "%s captured the %s flag (score: \fs\fc%d\fS, time taken: \fs\fc%s\fS)", game::colourname(d), game::colourteam(f.team, "flagtex"), score, timestr(millis, 1));
         log->addclient("client", d);
         if(!log->push()) DELETEP(log);
 
@@ -517,6 +540,7 @@ namespace capture
         log->addlist("args", "action", "secure");
         log->addlist("args", "flags", GAMELOG_F_BROADCAST);
         log->addlist("args", "affinity", i);
+        log->addlist("args", "droptime", f.droptime);
         log->addlist("args", "colour", colourgrey);
         log->addlistf("args", "console", "%s %s the %s flag", game::colourname(d), f.team == d->team ? "secured" : (f.droptime ? "picked up" : "stole"), game::colourteam(f.team, "flagtex"));
         log->addclient("client", d);
@@ -634,6 +658,23 @@ namespace capture
         return false;
     }
 
+    // how far around the flag, or whoever carries it, a team is buffed by it, as the server tests it, or 0 when it isn't
+    static float aibuffarea(capturestate::flag &f, int team)
+    {
+        if(!capturebuffing || capturebuffarea <= 0 || m_insta(game::gamemode, game::mutators)) return 0;
+        if(f.owner) return f.owner->team == team && capturebuffing&(f.team == team ? 8 : 32) ? capturebuffarea : 0;
+        if(f.team != team) return 0;
+        if((capturebuffing&1 || capturebuffing&2) && (!f.droptime || m_ctf_defend(game::gamemode, game::mutators) || capturebuffing&2)) return capturebuffarea;
+        return capturebuffing&64 && !f.droptime ? capturebuffarea : 0;
+    }
+
+    // how near a human teammate must be to the flag to count as already looking after it
+    static float aihelparea(capturestate::flag &f, int team)
+    {
+        float buff = aibuffarea(f, team);
+        return buff > 0 ? max(buff, capturearea) : enttype[AFFINITY].radius*4;
+    }
+
     void aifind(gameent *d, ai::aistate &b, vector<ai::interest> &interests)
     {
         vec pos = d->feetpos();
@@ -650,7 +691,7 @@ namespace capture
             {
                 gameent *e = NULL;
                 int numdyns = game::numdynents();
-                float mindist = enttype[AFFINITY].radius*4; mindist *= mindist;
+                float mindist = aihelparea(f, d->team); mindist *= mindist;
                 loopi(numdyns) if((e = (gameent *)game::iterdynents(i)) && !e->ai && e->state == CS_ALIVE && d->team == e->team)
                 {
                     if(targets.find(e->clientnum) < 0 && (f.owner == e || e->feetpos().squaredist(aiflagpos(d, f)) <= mindist))
@@ -680,7 +721,7 @@ namespace capture
                     n.node = ai::closestwaypoint(aiflagpos(d, f), ai::CLOSEDIST, true);
                     n.target = j;
                     n.targtype = ai::AI_T_AFFINITY;
-                    n.score = pos.squaredist(aiflagpos(d, f))/(!regen ? 100.f : 1.f);
+                    n.setscore(pos.dist(aiflagpos(d, f)), G(aigoalobjective)/ai::objectivefocus(d)*(!regen ? G(aigoalheal) : 1.f));
                     n.tolerance = 0.25f;
                     n.team = true;
                     n.acttype = ai::AI_A_PROTECT;
@@ -695,7 +736,7 @@ namespace capture
                     n.node = ai::closestwaypoint(aiflagpos(d, f), ai::CLOSEDIST, true);
                     n.target = j;
                     n.targtype = ai::AI_T_AFFINITY;
-                    n.score = pos.squaredist(aiflagpos(d, f));
+                    n.setscore(pos.dist(aiflagpos(d, f)), G(aigoalobjective)/ai::objectivefocus(d));
                     n.tolerance = 0.25f;
                     n.team = true;
                 }
@@ -710,7 +751,7 @@ namespace capture
                         n.node = t->lastnode;
                         n.target = t->clientnum;
                         n.targtype = ai::AI_T_ACTOR;
-                        n.score = d->o.squaredist(t->o);
+                        n.setscore(d->o.dist(t->o), G(aigoalobjective)/ai::objectivefocus(d));
                         n.tolerance = 0.25f;
                         n.team = team;
                         if(team) n.acttype = ai::AI_A_PROTECT;
@@ -743,7 +784,7 @@ namespace capture
                         ai::checkothers(targets, d, ai::AI_S_DEFEND, ai::AI_T_AFFINITY, b.target, d->actortype < A_ENEMY);
                         gameent *e = NULL;
                         int numdyns = game::numdynents();
-                        float mindist = enttype[AFFINITY].radius*4; mindist *= mindist;
+                        float mindist = aihelparea(f, d->team); mindist *= mindist;
                         loopi(numdyns) if((e = (gameent *)game::iterdynents(i)) && !e->ai && e->state == CS_ALIVE && d->team == e->team)
                         {
                             if(targets.find(e->clientnum) < 0 && (f.owner == e || e->feetpos().squaredist(aiflagpos(d, f)) <= mindist))
@@ -778,7 +819,9 @@ namespace capture
                     }
                 }
             }
-            return ai::defense(d, b, aiflagpos(d, f), enttype[AFFINITY].radius, enttype[AFFINITY].radius*walk*8, walk);
+            // stand where the flag is taken or returned, and keep within where it buffs when it does
+            float buff = aibuffarea(f, d->team);
+            return ai::defense(d, b, aiflagpos(d, f), capturearea, buff > 0 ? max(buff, capturearea) : enttype[AFFINITY].radius*walk*8, walk);
         }
         return false;
     }
@@ -796,6 +839,26 @@ namespace capture
         return true;
     }
 
+    bool aitask(gameent *d, ai::aistate &b, vec &pos, float &radius)
+    { // where a bot taking, returning, capturing or guarding a flag has to be, and how close counts, but not escorting or chasing a carrier
+        if(!st.flags.inrange(b.target)) return false;
+        loopv(st.flags) if(st.flags[i].owner == d)
+        { // carrying, so it's bound for home
+            loopvj(st.flags) if(st.flags[j].team == d->team)
+            {
+                pos = st.flags[j].spawnloc;
+                radius = capturearea;
+                return true;
+            }
+            return false;
+        }
+        capturestate::flag &f = st.flags[b.target];
+        if(f.owner) return false;
+        pos = f.pos();
+        radius = b.type == ai::AI_S_DEFEND ? capturearea : enttype[AFFINITY].radius;
+        return true;
+    }
+
     bool aipursue(gameent *d, ai::aistate &b)
     {
         if(!st.flags.inrange(b.target) || d->actortype != A_BOT) return false;
@@ -806,7 +869,11 @@ namespace capture
             {
                 if(d == f.owner) return aihomerun(d, b);
                 else if(d->team != f.owner->team) return ai::violence(d, b, f.owner, 4);
-                else return ai::defense(d, b, aiflagpos(d, f));
+                else
+                {   // escort the carrier, within where they buff us when they do
+                    float buff = aibuffarea(f, d->team);
+                    return buff > 0 ? ai::defense(d, b, aiflagpos(d, f), min(buff, ai::CLOSEDIST), buff) : ai::defense(d, b, aiflagpos(d, f));
+                }
             }
             return ai::makeroute(d, b, aiflagpos(d, f));
         }
@@ -815,7 +882,10 @@ namespace capture
             if(f.owner && d->team != f.owner->team)
             {   // hold our base until our flag is back
                 loopv(st.flags) if(st.flags[i].owner == d && st.flags[i].team != d->team)
-                    return ai::defense(d, b, f.spawnloc, enttype[AFFINITY].radius, enttype[AFFINITY].radius*4, 0);
+                {   // stand where it's captured, within where the base buffs us when it does
+                    float buff = capturebuffing&64 && capturebuffarea > 0 && !m_insta(game::gamemode, game::mutators) ? capturebuffarea : 0;
+                    return ai::defense(d, b, f.spawnloc, capturearea, buff > 0 ? max(buff, capturearea) : enttype[AFFINITY].radius*4, 0);
+                }
                 return ai::violence(d, b, f.owner, 4);
             }
             loopv(st.flags) if(st.flags[i].owner == d && ai::makeroute(d, b, aiflagpos(d, f)))

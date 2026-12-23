@@ -189,9 +189,8 @@ bool compareentcolor(ushort entid1, ushort entid2)
             int color1 = ents[entid1]->attrs[6] > 0 ? ents[entid1]->attrs[6] : 0xFFFFFF,
                 color2 = ents[entid2]->attrs[6] > 0 ? ents[entid2]->attrs[6] : 0xFFFFFF;
             if(color1 != color2) return false;
-            int palette1 = ents[entid1]->attrs[7] || ents[entid1]->attrs[8] ? game::hexpalette(ents[entid1]->attrs[7], ents[entid1]->attrs[8]) : 0xFFFFFF,
-                palette2 = ents[entid2]->attrs[7] || ents[entid2]->attrs[8] ? game::hexpalette(ents[entid2]->attrs[7], ents[entid2]->attrs[8]) : 0xFFFFFF;
-            if(palette1 != palette2) return false;
+            // the palette is drawn from the batch's first decal and can change after building, so batch by which palette, not its colour
+            if(ents[entid1]->attrs[7] != ents[entid2]->attrs[7] || ents[entid1]->attrs[8] != ents[entid2]->attrs[8]) return false;
         }
         else if(found1 || found2) return false;
     }
@@ -218,10 +217,8 @@ int sortentcolor(ushort entid1, ushort entid2)
                     color2 = ents[entid2]->attrs[6] > 0 ? ents[entid2]->attrs[6] : 0xFFFFFF;
                 if(color1 < color2) return -1;
                 if(color1 > color2) return 1;
-                int palette1 = ents[entid1]->attrs[7] || ents[entid1]->attrs[8] ? game::hexpalette(ents[entid1]->attrs[7], ents[entid1]->attrs[8]) : 0xFFFFFF,
-                    palette2 = ents[entid2]->attrs[7] || ents[entid2]->attrs[8] ? game::hexpalette(ents[entid2]->attrs[7], ents[entid2]->attrs[8]) : 0xFFFFFF;
-                if(palette1 < palette2) return -1;
-                if(palette1 > palette2) return 1;
+                if(ents[entid1]->attrs[7] != ents[entid2]->attrs[7]) return ents[entid1]->attrs[7] < ents[entid2]->attrs[7] ? -1 : 1;
+                if(ents[entid1]->attrs[8] != ents[entid2]->attrs[8]) return ents[entid1]->attrs[8] < ents[entid2]->attrs[8] ? -1 : 1;
             }
             else if(decal1) return -1;
             else if(decal2) return 1;
@@ -415,7 +412,7 @@ struct vacollect : verthash
         loopv(texs)
         {
             const sortkey &k = texs[i];
-            if(k.layer == LAYER_BLEND || k.alpha != NO_ALPHA) continue;
+            if(k.layer == LAYER_BLEND || k.layer&LAYER_TOUCH || k.alpha != NO_ALPHA) continue;
             const sortval &t = indices[k];
             if(t.tris.empty()) continue;
             decalkey tkey(key);
@@ -570,7 +567,7 @@ struct vacollect : verthash
         va->texelems = NULL;
         va->texs = texs.length();
         va->blendtris = 0;
-        va->blends = 0;
+        va->blends = va->touchblends = va->touches = 0;
         va->alphabacktris = 0;
         va->alphaback = 0;
         va->alphafronttris = 0;
@@ -616,10 +613,11 @@ struct vacollect : verthash
                 }
                 e.length = curbuf-startbuf;
 
-                if(k.layer==LAYER_BLEND) { va->texs--; va->tris -= e.length/3; va->blends++; va->blendtris += e.length/3; }
+                if(k.layer==LAYER_BLEND || (k.layer&LAYER_TOUCH && k.alpha==NO_ALPHA)) { va->texs--; va->tris -= e.length/3; va->blends++; va->blendtris += e.length/3; if(k.layer&LAYER_TOUCH) va->touchblends++; }
                 else if(k.alpha==ALPHA_BACK) { va->texs--; va->tris -= e.length/3; va->alphaback++; va->alphabacktris += e.length/3; }
                 else if(k.alpha==ALPHA_FRONT) { va->texs--; va->tris -= e.length/3; va->alphafront++; va->alphafronttris += e.length/3; }
                 else if(k.alpha==ALPHA_REFRACT) { va->texs--; va->tris -= e.length/3; va->refract++; va->refracttris += e.length/3; }
+                if(k.layer&LAYER_TOUCH) va->touches++;
 
                 VSlot &vslot = lookupvslot(k.tex, false);
                 if(vslot.isdynamic())
@@ -679,6 +677,7 @@ struct vacollect : verthash
         {
             va->grasstris.move(grasstris);
             loadgrassshaders();
+            changedgrass();
         }
 
         if(mapmodels.length()) va->mapmodels.put(mapmodels.getbuf(), mapmodels.length());
@@ -692,7 +691,9 @@ struct vacollect : verthash
 } vc;
 
 int recalcprogress = 0;
-#define rcprogress(s)     if((recalcprogress++&0xFFF)==0) progress(recalcprogress/(float)allocnodes, s);
+// between frames it shows on the loading screen, which keeps the connection alive; an edit's update runs inside a frame, where
+// a large one would otherwise go quiet long enough for the server to drop the player
+#define rcprogress(s)     if((recalcprogress++&0xFFF)==0) { if(inbetweenframes) progress(recalcprogress/(float)allocnodes, s); else clientkeepalive(); }
 
 vector<tjoint> tjoints;
 
@@ -826,23 +827,48 @@ void addtris(VSlot &vslot, int orient, const sortkey &key, vertex *verts, int *i
     }
 }
 
-void addgrasstri(int face, vertex *verts, int numv, ushort texture, int layer)
+#define GRASSPATCHAREA 1024 // grass faces larger than this are split, so the blades of one patch stay close together
+
+static void addgrasspatch(const vec *v, int numv, const plane &surface, ushort texture, int layer, uchar orient)
 {
+    float area = vec().cross(vec(v[1]).sub(v[0]), vec(v[2]).sub(v[0])).magnitude()/2;
+    if(numv > 3) area += vec().cross(vec(v[2]).sub(v[0]), vec(v[3]).sub(v[0])).magnitude()/2;
+    if(area > GRASSPATCHAREA)
+    {
+        if(numv > 3)
+        { // halve the quad across its longer pair of opposite edges
+            vec a[4], b[4];
+            if(v[0].dist(v[1]) + v[2].dist(v[3]) >= v[1].dist(v[2]) + v[3].dist(v[0]))
+            {
+                vec m1 = vec(v[0]).add(v[1]).mul(0.5f), m2 = vec(v[2]).add(v[3]).mul(0.5f);
+                a[0] = v[0]; a[1] = m1; a[2] = m2; a[3] = v[3];
+                b[0] = m1; b[1] = v[1]; b[2] = v[2]; b[3] = m2;
+            }
+            else
+            {
+                vec m1 = vec(v[1]).add(v[2]).mul(0.5f), m2 = vec(v[3]).add(v[0]).mul(0.5f);
+                a[0] = v[0]; a[1] = v[1]; a[2] = m1; a[3] = m2;
+                b[0] = m2; b[1] = m1; b[2] = v[2]; b[3] = v[3];
+            }
+            addgrasspatch(a, 4, surface, texture, layer, orient);
+            addgrasspatch(b, 4, surface, texture, layer, orient);
+        }
+        else
+        { // halve the triangle across its longest edge
+            int e = 0;
+            float elen = v[0].dist(v[1]);
+            loopk(2) if(v[k+1].dist(v[(k+2)%3]) > elen) { e = k+1; elen = v[k+1].dist(v[(k+2)%3]); }
+            vec m = vec(v[e]).add(v[(e+1)%3]).mul(0.5f), a[3] = { v[e], m, v[(e+2)%3] }, b[3] = { m, v[(e+1)%3], v[(e+2)%3] };
+            addgrasspatch(a, 3, surface, texture, layer, orient);
+            addgrasspatch(b, 3, surface, texture, layer, orient);
+        }
+        return;
+    }
+
     grasstri &g = vc.grasstris.add();
-    int i1, i2, i3, i4;
-    if(numv <= 3 && face%2) { i1 = face+1; i2 = face+2; i3 = i4 = 0; }
-    else { i1 = 0; i2 = face+1; i3 = face+2; i4 = numv > 3 ? face+3 : i3; }
-    g.v[0] = verts[i1].pos;
-    g.v[1] = verts[i2].pos;
-    g.v[2] = verts[i3].pos;
-    g.v[3] = verts[i4].pos;
+    loopk(4) g.v[k] = v[min(k, numv-1)];
     g.numv = numv;
-
-    g.surface.toplane(g.v[0], g.v[1], g.v[2]);
-    if(g.surface.z <= 0) { vc.grasstris.pop(); return; }
-
-    g.minz = min(min(g.v[0].z, g.v[1].z), min(g.v[2].z, g.v[3].z));
-    g.maxz = max(max(g.v[0].z, g.v[1].z), max(g.v[2].z, g.v[3].z));
+    g.surface = surface;
 
     g.center = vec(0, 0, 0);
     loopk(numv) g.center.add(g.v[k]);
@@ -851,10 +877,25 @@ void addgrasstri(int face, vertex *verts, int numv, ushort texture, int layer)
     loopk(numv) g.radius = max(g.radius, g.v[k].dist(g.center));
 
     g.texture = texture;
-    g.blend = layer == LAYER_BLEND ? ((int(g.center.x)>>12)+1) | (((int(g.center.y)>>12)+1)<<8) : 0;
+    g.blend = layer == LAYER_BLEND ? 1 : 0;
+    g.orient = orient;
 }
 
-static inline void calctexgen(VSlot &vslot, int orient, vec4 &sgen, vec4 &tgen)
+void addgrasstri(int face, vertex *verts, int numv, ushort texture, int layer)
+{
+    int i1, i2, i3, i4;
+    if(numv <= 3 && face%2) { i1 = face+1; i2 = face+2; i3 = i4 = 0; }
+    else { i1 = 0; i2 = face+1; i3 = face+2; i4 = numv > 3 ? face+3 : i3; }
+    vec v[4] = { verts[i1].pos, verts[i2].pos, verts[i3].pos, verts[i4].pos };
+
+    plane surface;
+    surface.toplane(v[0], v[1], v[2]);
+    if(surface.z <= 0) return;
+
+    addgrasspatch(v, numv, surface, texture, layer, uchar(verts[i1].tc.z));
+}
+
+void calctexgen(VSlot &vslot, int orient, vec4 &sgen, vec4 &tgen)
 {
     Texture *tex = vslot.slot->sts.empty() ? notexture : vslot.slot->sts[0].t;
     const texrotation &r = texrotations[vslot.rotation];
@@ -943,7 +984,7 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
     {
         vertex &v = verts[k];
         v.pos = pos[k];
-        v.tc = vec(sgen.dot(v.pos), tgen.dot(v.pos), 0);
+        v.tc = vec(sgen.dot(v.pos), tgen.dot(v.pos), layer&LAYER_BOTTOM ? orient : 0); // blended faces pass their orientation to the blendmap lookup
         if(vinfo && vinfo[k].norm)
         {
             vec n = decodenormal(vinfo[k].norm), t = orientation_tangent[vslot.rotation][orient];
@@ -980,7 +1021,9 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
         break;
     }
 
-    sortkey key(texture, vslot.scroll.iszero() ? O_ANY : orient, layer&LAYER_BOTTOM ? layer : LAYER_TOP, envmap, alpha ? (vslot.refractscale > 0 ? ALPHA_REFRACT : (vslot.alphaback ? ALPHA_BACK : ALPHA_FRONT)) : NO_ALPHA);
+    // a touch texture's lit tiles are found by the face's orientation, so faces that have one or are one keep it
+    bool oriented = !vslot.scroll.iszero() || vslot.hastouchtex() || layer&LAYER_TOUCH;
+    sortkey key(texture, oriented ? orient : O_ANY, (layer&LAYER_TOUCH) | (layer&LAYER_BOTTOM ? layer&LAYER_BLEND : LAYER_TOP), envmap, alpha ? (vslot.refractscale > 0 ? ALPHA_REFRACT : (vslot.alphaback ? ALPHA_BACK : ALPHA_FRONT)) : NO_ALPHA);
     addtris(vslot, orient, key, verts, index, numverts, convex, tj);
 
     if(grassy)
@@ -1000,6 +1043,16 @@ void addcubeverts(VSlot &vslot, int orient, int size, vec *pos, int convex, usho
     }
 }
 
+// a face's touch texture, drawn over the layer of the face it covers, by the touch texture's own mapping and shader
+static void addtouchverts(VSlot &vslot, int orient, int size, vec *pos, int convex, vertinfo *vinfo, int numverts, int tj, bool alpha, int layer, ushort envmap)
+{
+    VSlot &touch = lookupvslot(vslot.touchtex, true);
+    if(!touch.slot->shader || !(touch.slot->shader->type&SHADER_ENVMAP)) envmap = EMID_NONE;
+    else if(touch.slot->texmask&(1<<TEX_ENVMAP)) envmap = EMID_CUSTOM;
+    else if(envmap == EMID_NONE) envmap = EMID_SKY;
+    addcubeverts(touch, orient, size, pos, convex, vslot.touchtex, vinfo, numverts, tj, envmap, 0, alpha, (layer ? layer : LAYER_TOP)|LAYER_TOUCH);
+}
+
 struct edgegroup
 {
     ivec slope, origin;
@@ -1007,8 +1060,12 @@ struct edgegroup
 };
 
 static inline uint hthash(const edgegroup &g)
-{
-    return g.slope.x^(g.slope.y<<2)^(g.slope.z<<4)^g.origin.x^g.origin.y^g.origin.z;
+{ // mixes every bit in, as edges along walls share most of their coordinates
+    uint h = uint(g.origin.x) + uint(g.origin.y)*0x9E3779B1U + uint(g.origin.z)*0x85EBCA77U + uint(g.slope.x)*0xC2B2AE3DU + uint(g.slope.y)*0x27D4EB2FU + uint(g.slope.z)*0x165667B1U;
+    h ^= h>>15;
+    h *= 0x2C1B3C6DU;
+    h ^= h>>12;
+    return h;
 }
 
 static inline bool htcmp(const edgegroup &x, const edgegroup &y)
@@ -1033,7 +1090,7 @@ struct cubeedge
 };
 
 vector<cubeedge> cubeedges;
-hashtable<edgegroup, int> edgegroups(1<<13);
+hashtable<edgegroup, int> edgegroups(1<<16); // large maps have over 100k groups
 
 void gencubeedges(cube &c, const ivec &co, int size)
 {
@@ -1190,7 +1247,7 @@ void gencubeverts(cube &c, const ivec &co, int size, int csi)
                envmap2 = layer && layer->slot->shader && layer->slot->shader->type&SHADER_ENVMAP ? (layer->slot->texmask&(1<<TEX_ENVMAP) ? EMID_CUSTOM : closestenvmap(i, co, size)) : EMID_NONE;
         while(tj >= 0 && tjoints[tj].edge < i*(MAXFACEVERTS+1)) tj = tjoints[tj].next;
         int hastj = tj >= 0 && tjoints[tj].edge < (i+1)*(MAXFACEVERTS+1) ? tj : -1;
-        int grassy = vslot.slot->grass && i!=O_BOTTOM ? (vis!=3 || convex ? 1 : 2) : 0;
+        int grassy = vslot.hasgrass() && i!=O_BOTTOM ? (vis!=3 || convex ? 1 : 2) : 0;
         if(!c.ext)
             addcubeverts(vslot, i, size, pos, convex, c.texture[i], NULL, numverts, hastj, envmap, grassy, (c.material&MAT_ALPHA)!=0);
         else
@@ -1201,6 +1258,11 @@ void gencubeverts(cube &c, const ivec &co, int size, int csi)
             if(surf.numverts&LAYER_BOTTOM)
                 addcubeverts(layer ? *layer : vslot, i, size, pos, convex, vslot.layer, verts, numverts, hastj, envmap2, 0, false, surf.numverts&LAYER_TOP ? LAYER_BOTTOM : LAYER_TOP);
         }
+        const surfaceinfo &surf = c.ext ? c.ext->surfaces[i] : topsurface;
+        if((!surf.numverts || surf.numverts&LAYER_TOP) && vslot.hastouchtex())
+            addtouchverts(vslot, i, size, pos, convex, c.ext ? verts : NULL, numverts, hastj, (c.material&MAT_ALPHA)!=0, surf.numverts&LAYER_BLEND, closestenvmap(i, co, size));
+        if(surf.numverts&LAYER_BOTTOM && layer && layer->hastouchtex())
+            addtouchverts(*layer, i, size, pos, convex, verts, numverts, hastj, false, surf.numverts&LAYER_TOP ? LAYER_BOTTOM : LAYER_TOP, closestenvmap(i, co, size));
     }
 }
 
@@ -1209,6 +1271,7 @@ void gencubeverts(cube &c, const ivec &co, int size, int csi)
 int allocva = 0;
 int wtris = 0, wverts = 0, vtris = 0, vverts = 0, glde = 0, gbatches = 0;
 vector<vtxarray *> valist, varoot;
+int touchtexfaces = 0; // how many sets of faces in the world are drawn with touch textures
 
 vtxarray *newva(const ivec &o, int size)
 {
@@ -1276,6 +1339,7 @@ void destroyva(vtxarray *va, bool reparent)
     if(va->ebuf) destroyvbo(va->ebuf);
     if(va->skybuf) destroyvbo(va->skybuf);
     if(va->decalbuf) destroyvbo(va->decalbuf);
+    if(va->grasstris.length()) changedgrass();
     if(va->texelems) delete[] va->texelems;
     if(va->decalelems) delete[] va->decalelems;
     if(va->matbuf) delete[] va->matbuf;
@@ -1455,8 +1519,10 @@ void addmergedverts(int level, const ivec &o)
             pos[i] = vec(v.x, v.y, v.z).mul(1.0f/8).add(vo);
         }
         VSlot &vslot = lookupvslot(mf.tex, true);
-        int grassy = vslot.slot->grass && mf.orient!=O_BOTTOM && mf.numverts&LAYER_TOP ? 2 : 0;
+        int grassy = vslot.hasgrass() && mf.orient!=O_BOTTOM && mf.numverts&LAYER_TOP ? 2 : 0;
         addcubeverts(vslot, mf.orient, 1<<level, pos, 0, mf.tex, mf.verts, numverts, mf.tjoints, mf.envmap, grassy, (mf.mat&MAT_ALPHA)!=0, mf.numverts&LAYER_BLEND);
+        if(vslot.hastouchtex())
+            addtouchverts(vslot, mf.orient, 1<<level, pos, 0, mf.verts, numverts, mf.tjoints, (mf.mat&MAT_ALPHA)!=0, mf.numverts&LAYER_BLEND, mf.envmap > EMID_CUSTOM ? mf.envmap : EMID_SKY);
         vahasmerges |= MERGE_USE;
     }
     mfl.setsize(0);
@@ -1760,11 +1826,12 @@ void octarender()                               // creates va s for all leaf cub
     loadprogress = 0;
     flushvbo();
 
-    explicitsky = 0;
+    explicitsky = touchtexfaces = 0;
     loopv(valist)
     {
         vtxarray *va = valist[i];
         explicitsky += va->sky;
+        touchtexfaces += va->touches;
     }
 
     visibleva = NULL;
@@ -1786,6 +1853,7 @@ void precachetextures()
                 VSlot &vslot = lookupvslot(tex, false);
                 if(vslot.layer && texs.find(vslot.layer) < 0) texs.add(vslot.layer);
                 if(vslot.detail && texs.find(vslot.detail) < 0) texs.add(vslot.detail);
+                if(vslot.touchtex && texs.find(vslot.touchtex) < 0) texs.add(vslot.touchtex);
             }
         }
     }
@@ -1797,10 +1865,26 @@ void precachetextures()
     loadprogress = 0;
 }
 
+// while deferred, rebuilding the world waits until it no longer is, then happens once however often it was asked for; a
+// full reload doesn't wait, as whatever asks for one expects it done
+static int allchangeddeferred = 0;
+static bool allchangedwanted = false;
+
+void deferallchanged(bool defer)
+{
+    if(defer) { allchangeddeferred++; return; }
+    if(allchangeddeferred > 0 && !--allchangeddeferred && allchangedwanted) allchanged();
+}
+
 void allchanged(bool load)
 {
+    if(allchangeddeferred && !load) { allchangedwanted = true; return; }
+    allchangedwanted = false;
     if(!connected()) load = false;
+    changedmapmodels();
+    changedselchild();
     progress(-20, "Recalculating world..");
+    updateworldcols(); // the shaders, envmaps and minimap below are made from them
     PROGRESS(0); if(load) initlights();
     PROGRESS(1); clearvas(worldroot);
     PROGRESS(2); resetqueries();
@@ -1823,7 +1907,7 @@ void allchanged(bool load)
         PROGRESS(17); genenvtexs();
         PROGRESS(18); drawminimap();
     }
-    PROGRESS(19); clearshadowcache();
+    PROGRESS(19); if(load) clearshadowmapcache(); else clearshadowcache(); // what loading drew shadows of is cleared, but the meshes it made are kept
     PROGRESS(20);
 }
 

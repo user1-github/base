@@ -3,10 +3,6 @@
 #include "engine.h"
 #include <signal.h>
 
-#ifdef SDL_VIDEO_DRIVER_X11
-#include "SDL_syswm.h"
-#endif
-
 void getsdlversion_compiled()
 {
     SDL_version compiled;
@@ -116,15 +112,8 @@ VARN(IDF_PERSIST, relativemouse, userelativemouse, 0, 1, 1);
 
 bool windowfocus = true, shouldgrab = false, grabinput = false, canrelativemouse = true, relativemouse = false;
 
-#ifdef SDL_VIDEO_DRIVER_X11
-VAR(0, sdl_xgrab_bug, 0, 0, 1);
-#endif
-
 void inputgrab(bool on, bool delay = false)
 {
-#ifdef SDL_VIDEO_DRIVER_X11
-    bool wasrelativemouse = relativemouse;
-#endif
     if(on)
     {
         SDL_ShowCursor(SDL_FALSE);
@@ -154,24 +143,6 @@ void inputgrab(bool on, bool delay = false)
         }
     }
     shouldgrab = false;
-
-#ifdef SDL_VIDEO_DRIVER_X11
-    if((relativemouse || wasrelativemouse) && sdl_xgrab_bug)
-    {
-        // Workaround for buggy SDL X11 pointer grabbing
-        union { SDL_SysWMinfo info; uchar buf[sizeof(SDL_SysWMinfo) + 128]; };
-        SDL_GetVersion(&info.version);
-        if(SDL_GetWindowWMInfo(screen, &info) && info.subsystem == SDL_SYSWM_X11)
-        {
-            if(relativemouse)
-            {
-                uint mask = ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask;
-                XGrabPointer(info.info.x11.display, info.info.x11.window, True, mask, GrabModeAsync, GrabModeAsync, info.info.x11.window, None, CurrentTime);
-            }
-            else XUngrabPointer(info.info.x11.display, CurrentTime);
-        }
-    }
-#endif
 }
 
 extern void cleargamma();
@@ -180,6 +151,7 @@ bool engineready = false, inbetweenframes = false, renderedframe = false;
 void cleanup()
 {
     engineready = false;
+    recorder::stop(false);
     cleanupserver();
     SDL_ShowCursor(SDL_TRUE);
     SDL_SetRelativeMouseMode(SDL_FALSE);
@@ -275,19 +247,66 @@ bool initwarning(const char *desc, int level, int type)
 VAR(IDF_PERSIST, compresslevel, 0, 9, 9);
 VAR(IDF_PERSIST, imageformat, IFMT_NONE+1, IFMT_PNG, IFMT_MAX-1);
 
-void screenshot(char *sname)
+struct screenshotinfo
 {
-    ImageData image(renderw, renderh, 3);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, renderw, renderh, GL_RGB, GL_UNSIGNED_BYTE, image.data);
+    char *name, *after;
+};
+
+// shots wait for the frame being drawn and are read just before it is swapped, as the back buffer's contents are undefined after a swap (black on Mesa)
+struct screenshotstate
+{
+    vector<screenshotinfo> pending;
+    bool quitting;
+
+    screenshotstate() : quitting(false) {}
+} screenshots;
+
+void screenshot(char *sname, char *after)
+{
     string fname;
     if(sname && *sname) copystring(fname, sname);
     else formatstring(fname, "screenshots/%s", *filetimeformat ? gettime(filetimelocal ? currenttime : clocktime, filetimeformat) : (*mapname ? mapname : "screen"));
-    saveimage(fname, image, imageformat, compresslevel, true);
+    screenshotinfo &s = screenshots.pending.add();
+    s.name = newstring(fname);
+    s.after = after && *after ? newstring(after) : NULL;
 }
 
-ICOMMAND(0, screenshot, "s", (char *s), if(!(identflags&IDF_MAP)) screenshot(s));
-ICOMMAND(IDF_NOECHO, quit, "", (void), if(!(identflags&IDF_MAP)) quit());
+static void takescreenshots()
+{
+    if(screenshots.pending.empty()) return;
+    glBindFramebuffer_(GL_FRAMEBUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    loopv(screenshots.pending)
+    {
+        ImageData image(renderw, renderh, 3);
+        glReadPixels(0, 0, renderw, renderh, GL_RGB, GL_UNSIGNED_BYTE, image.data);
+        saveimage(screenshots.pending[i].name, image, imageformat, compresslevel, true);
+    }
+}
+
+static void finishscreenshots()
+{
+    if(screenshots.pending.empty()) return;
+    vector<screenshotinfo> done;
+    done.move(screenshots.pending); // an after body may queue another shot
+    loopv(done)
+    {
+        if(done[i].after) execute(done[i].after);
+        DELETEA(done[i].name);
+        DELETEA(done[i].after);
+    }
+    if(screenshots.quitting && screenshots.pending.empty()) quit();
+}
+
+ICOMMAND(0, screenshot, "ss", (char *s, char *a), screenshot(s, a));
+
+static void quitcmd()
+{
+    // a script's "screenshot; quit" waits for the shot, unless no frame will be drawn to take it from
+    if(screenshots.pending.length() && (!minimized || renderunfocused)) screenshots.quitting = true;
+    else quit();
+}
+COMMANDN(IDF_NOECHO, quit, quitcmd, "");
 
 #define SCR_MINW 320
 #define SCR_MINH 200
@@ -318,7 +337,10 @@ void setupdisplay(bool dogl = true, bool msg = true)
     SDL_GL_GetDrawableSize(screen, &renderw, &renderh);
 
     int index = getdisplaymode();
-    if(windowfocus && SDL_GetWindowFlags(screen)&SDL_WINDOW_FULLSCREEN && (display.w != screenw || display.h != screenh))
+    int winflags = SDL_GetWindowFlags(screen);
+    // macOS puts desktop fullscreen windows below the notch, so they can come up shorter than the display, resetting would just loop
+    bool deskfull = (winflags&SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN_DESKTOP;
+    if(windowfocus && winflags&SDL_WINDOW_FULLSCREEN && (display.w != screenw || (deskfull ? display.h < screenh : display.h != screenh)))
     {
         scr_w = clamp(display.w, SCR_MINW, SCR_MAXW);
         scr_h = clamp(display.h, SCR_MINH, SCR_MAXH);
@@ -351,7 +373,7 @@ void setfullscreen(bool enable)
     wantdisplaysetup = true;
 }
 
-VARF(IDF_INIT, fullscreen, 0, 1, 1, if(!(identflags&IDF_MAP)) setfullscreen(fullscreen!=0));
+VARF(IDF_INIT, fullscreen, 0, 1, 1, setfullscreen(fullscreen!=0));
 
 void resetfullscreen()
 {
@@ -359,7 +381,7 @@ void resetfullscreen()
     setfullscreen(true);
 }
 
-VARF(IDF_INIT, fullscreendesktop, 0, 1, 1, if(!(identflags&IDF_MAP) && fullscreen) resetfullscreen());
+VARF(IDF_INIT, fullscreendesktop, 0, 1, 1, if(fullscreen) resetfullscreen());
 
 void screenres(int w, int h)
 {
@@ -542,20 +564,19 @@ void setupscreen(bool dogl = true)
     SDL_SetWindowMaximumSize(screen, SCR_MAXW, SCR_MAXH);
 
 #ifdef __APPLE__
-    static const int glversions[] = { 32, 20 };
+    static const int glversions[] = { 32 };
 #else
-    static const int glversions[] = { 40, 33, 32, 31, 30, 20 };
+    static const int glversions[] = { 40, 33 };
 #endif
     loopi(sizeof(glversions)/sizeof(glversions[0]))
     {
-        glcompat = glversions[i] <= 30 ? 1 : 0;
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, glversions[i] / 10);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, glversions[i] % 10);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, glversions[i] >= 32 ? SDL_GL_CONTEXT_PROFILE_CORE : 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
         glcontext = SDL_GL_CreateContext(screen);
         if(glcontext) break;
     }
-    if(!glcontext) fatal("Failed to create OpenGL context: %s", SDL_GetError());
+    if(!glcontext) fatal("Failed to create an OpenGL 3.3 or greater context: %s", SDL_GetError());
     setupdisplay(dogl, engineready);
 }
 
@@ -578,8 +599,9 @@ void resetgl()
     cleanuptextures();
     cleanupblendmap();
     cleanuplights();
-    halosurf.destroy();
+    aurasurf.destroy();
     hazesurf.destroy();
+    cleanupbackground();
     cleanupshaders();
     cleanupgl();
 
@@ -588,7 +610,7 @@ void resetgl()
     gl_init();
 
     inbetweenframes = false;
-    if(!reloadtexture(notexturetex) || !reloadtexture(blanktex) || !reloadtexture(logotex))
+    if(!reloadtexture(notexturetex) || !reloadtexture(blanktex) || !reloadtexture(logotex) || !reloadtexture(logotexttex))
         fatal("Failed to reload core textures");
     reloadfonts();
     inbetweenframes = true;
@@ -604,7 +626,7 @@ void resetgl()
     if(engineready) game::preload();
 }
 
-ICOMMAND(IDF_NOECHO, resetgl, "", (void), if(!(identflags&IDF_MAP)) resetgl());
+ICOMMAND(IDF_NOECHO, resetgl, "", (void), resetgl());
 
 bool warping = false, minimized = false;
 VAR(IDF_PERSIST, renderunfocused, 0, 0, 1);
@@ -745,9 +767,116 @@ static void checkmousespeed()
     mousespeed = float(sqrt(double(dx)*dx + double(dy)*dy)/elapsed);
 }
 
+// synthetic input for scripted testing, fed through the same paths as real events whatever the window focus or grab
+struct inputinjector
+{
+    struct release { int code, millis; };
+    vector<int> held;
+    vector<release> releases;
+    int movex = 0, movey = 0, movelast = 0, moveend = 0;
+
+    void key(int code, bool isdown)
+    {
+        loopvrev(releases) if(releases[i].code == code) releases.remove(i);
+        if(isdown) { if(held.find(code) < 0) held.add(code); }
+        else
+        {
+            int n = held.find(code);
+            if(n < 0) return;
+            held.remove(n);
+        }
+        processkey(code, isdown);
+    }
+
+    void press(int code, int ms)
+    {
+        key(code, true);
+        release &r = releases.add();
+        r.code = code;
+        r.millis = totalmillis + max(ms, 1); // held for at least a frame so binds see it
+    }
+
+    void releaseall()
+    {
+        releases.setsize(0);
+        while(held.length()) key(held.last(), false);
+    }
+
+    void move(int dx, int dy, int ms)
+    {
+        movex += dx;
+        movey += dy;
+        movelast = totalmillis;
+        moveend = max(moveend, totalmillis + max(ms, 0));
+    }
+
+    void update()
+    {
+        loopvrev(releases) if(totalmillis >= releases[i].millis) key(releases[i].code, false);
+        if(!movex && !movey) return;
+        int dx = movex, dy = movey;
+        if(totalmillis < moveend)
+        {
+            float step = (totalmillis - movelast) / float(moveend - movelast);
+            dx = int(roundf(movex * step));
+            dy = int(roundf(movey * step));
+        }
+        movelast = totalmillis;
+        if(!dx && !dy) return;
+        movex -= dx;
+        movey -= dy;
+        game::mousemove(dx, dy, int(cursorx * screenw), int(cursory * screenh), screenw, screenh);
+    }
+} inputinject;
+
+// the modifiers held, from the keyboard and from scripted input, which SDL's own state doesn't see
+int getmodstate()
+{
+    int mods = SDL_GetModState();
+    loopv(inputinject.held) switch(inputinject.held[i])
+    {
+        case SDLK_LCTRL: mods |= KMOD_LCTRL; break;
+        case SDLK_RCTRL: mods |= KMOD_RCTRL; break;
+        case SDLK_LSHIFT: mods |= KMOD_LSHIFT; break;
+        case SDLK_RSHIFT: mods |= KMOD_RSHIFT; break;
+        case SDLK_LALT: mods |= KMOD_LALT; break;
+        case SDLK_RALT: mods |= KMOD_RALT; break;
+        case SDLK_LGUI: mods |= KMOD_LGUI; break;
+        case SDLK_RGUI: mods |= KMOD_RGUI; break;
+    }
+    return mods;
+}
+
+static int injectkeycode(char *name)
+{
+    int code = findkeycode(name);
+    if(!code) conoutf(colourred, "Error: unknown key: %s", name);
+    return code;
+}
+
+ICOMMAND(0, inputkey, "si", (char *name, int *isdown), { int code = injectkeycode(name); if(code) inputinject.key(code, *isdown != 0); });
+ICOMMAND(0, inputpress, "si", (char *name, int *ms), { int code = injectkeycode(name); if(code) inputinject.press(code, *ms); });
+ICOMMAND(0, inputrelease, "", (), inputinject.releaseall());
+ICOMMAND(0, inputmouse, "iii", (int *dx, int *dy, int *ms), inputinject.move(*dx, *dy, *ms));
+ICOMMAND(0, inputcursor, "ff", (float *x, float *y), { cursorx = clamp(*x, 0.f, 1.f); cursory = clamp(*y, 0.f, 1.f); });
+ICOMMAND(0, inputtext, "s", (char *str), { int len = strlen(str); if(len > 0) processtextinput(str, len); });
+ICOMMAND(0, inputheld, "", (), {
+    vector<char> buf;
+    loopv(inputinject.held)
+    {
+        const char *name = getkeyname(inputinject.held[i]);
+        if(!name) continue;
+        if(buf.length()) buf.add(' ');
+        buf.put(name, strlen(name));
+    }
+    buf.add('\0');
+    result(buf.getbuf());
+});
+
 void checkinput()
 {
     checkmousespeed();
+    inputinject.update();
     if(interceptkeysym) clearinterceptkey();
     //int lasttype = 0, lastbut = 0;
     bool mousemoved = false, shouldwarp = false;
@@ -763,6 +892,18 @@ void checkinput()
             case SDL_QUIT:
                 quit();
                 return;
+
+#ifdef __APPLE__
+            case SDL_DROPFILE:
+            {
+                // macOS gives a clicked link to the running game as an AppleEvent, which SDL passes on as a dropped file
+                string host;
+                int port = 0;
+                if(event.drop.file && joinlink::parse(event.drop.file, host, port)) joinlink::queue(host, port);
+                SDL_free(event.drop.file);
+                break;
+            }
+#endif
 
             case SDL_TEXTINPUT:
                 if(textinputmask && int(event.text.timestamp-textinputtime) >= textinputfilter)
@@ -865,10 +1006,23 @@ void checkinput()
     }
 }
 
+bool pixeling = false;
+int pixelingx, pixelingy;
+bvec pixel(0, 0, 0);
+char *pixelact = NULL;
+
 void swapbuffers(bool overlay)
 {
+    recorder::capture(overlay);
+    if(overlay) takescreenshots();
+    if(overlay && pixeling && editmode) // before the swap, as the back buffer's contents are undefined after it
+    {
+        glBindFramebuffer_(GL_FRAMEBUFFER, 0);
+        glReadPixels(pixelingx, pixelingy, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, &pixel.v[0]);
+    }
     gle::disable();
     SDL_GL_SwapWindow(screen);
+    if(overlay) finishscreenshots();
 }
 
 int frameloops = 0;
@@ -1103,11 +1257,6 @@ progresskip:
 }
 
 
-bool pixeling = false;
-int pixelingx, pixelingy;
-bvec pixel(0, 0, 0);
-char *pixelact = NULL;
-
 ICOMMAND(0, printpixel, "", (void), conoutf(colourwhite, "Pixel = 0x%.6X (%d, %d, %d)", pixel.tohexcolor(), pixel.r, pixel.g, pixel.b));
 ICOMMAND(0, getpixel, "i", (int *n),
 {
@@ -1164,11 +1313,23 @@ int main(int argc, char **argv)
         // Run unit tests
         extern void testslotmanager();
         testslotmanager();
+        extern void testblendslice();
+        testblendslice();
     #endif
 
     currenttime = time(NULL); // initialise
     clocktime = mktime(gmtime(&currenttime));
     clockoffset = currenttime-clocktime;
+
+    // a Join link goes to a game already open before anything else, so this process neither empties the log it shares
+    // with that game nor spends time loading
+    for(int i = 1; i < argc; i++) if(joinlink::islink(argv[i]))
+    {
+        string host;
+        int port = 0;
+        if(joinlink::parse(argv[i], host, port) && joinlink::handoff(host, port)) return EXIT_SUCCESS;
+        break;
+    }
 
     setlogfile(NULL);
     setlocations(argv[0]);
@@ -1176,29 +1337,39 @@ int main(int argc, char **argv)
     char *initscript = NULL;
     initing = INIT_RESET;
 
-    // URI support
-    // *://password@hostname:port
-    // *://hostname:port
-    // *://hostname
-    const char reprotoprefix[] = VERSION_UNAME "://";
-    const int reprotolen = sizeof(reprotoprefix) - 1;
-    char *reprotoarg = NULL, *connectstr = NULL, *connectpassword = NULL, *connecthost = NULL;
-    int connectport = SERVER_PORT;
+    // a Join link, redeclipse://host:port, given by the desktop when one is clicked
+    string joinhost = "";
+    int joinport = 0;
+    bool joinarg = false;
+
+    // started for a link, only the home directory counts beside it, as the desktop's handler may have been given a link
+    // with quotes in it that split into options of its own, such as a script to run
+    int firstlink = 0;
+    for(int i = 1; i < argc; i++) if(joinlink::islink(argv[i])) { firstlink = i; break; }
+    bool linked = firstlink > 0;
 
     // try to parse home directory argument
     // (has to be parsed first to be able to set the logfile path correctly)
-    for(int i = 1; i < argc; i++)
+    // beside a link that's only the one the handler was registered with, which comes before the link, as anything after it
+    // could be part of the link split apart
+    for(int i = 1; i < (linked ? firstlink : argc); i++)
     {
         if(argv[i][0] == '-') switch(argv[i][1])
         {
             case 'h': serveroption(argv[i]); break;
         }
+        if(linked && argv[i][0] == '-' && argv[i][1] == 'h') break;
     }
     setlogfile(LOG_FILE);
     execfile("init.cfg", false);
 
     for(int i = 1; i < argc; i++)
     { // parse the rest of the arguments
+        if(linked && !joinlink::islink(argv[i]))
+        {
+            if(argv[i][0] != '-' || argv[i][1] != 'h' || i > firstlink) conoutf(colouryellow, "Ignoring %s beside a link", argv[i]);
+            continue;
+        }
         if(argv[i][0] == '-') switch(argv[i][1])
         { // switches that can modify both server and client behavior
             case 'h': /* parsed first */ break;
@@ -1226,32 +1397,18 @@ int main(int argc, char **argv)
                 if(!serveroption(argv[i])) gameargs.add(argv[i]);
                 break;
         }
-        else if(!strncmp(argv[i], reprotoprefix, reprotolen) && !reprotoarg)
-        { // will only parse the first argument that is possibly a *:// URL argument and ignore any following
-            reprotoarg = newstring(argv[i]);
-            connectstr = newstring(reprotoarg + reprotolen);
-            if(!*connectstr) continue; // check if there's actually text after the protocol prefix
-            char *slashchr = strchr(connectstr, '/'); // skip trailing slashes (if any)
-            if(slashchr) *slashchr = '\0';
-            connecthost = strchr(connectstr, '@');
-            if(connecthost)
-            {
-                connectpassword = connectstr;
-                *connecthost++ = '\0';
-            }
-            else connecthost = connectstr;
-            char *portbuf = strchr(connecthost, ':');
-            if(portbuf)
-            {
-                *portbuf++ = '\0';
-                connectport = parseint(portbuf);
-                if(!connectport) connectport = SERVER_PORT;
-            }
+        else if(joinlink::islink(argv[i]))
+        { // only the first link counts
+            if(joinarg) continue;
+            joinarg = true;
+            if(!joinlink::parse(argv[i], joinhost, joinport)) conoutf(colourred, "Malformed link: %s", argv[i]);
         }
         else gameargs.add(argv[i]);
     }
 
     initing = NOT_INITING;
+
+    if(joinport) joinlink::queue(joinhost, joinport);
 
     numcpus = clamp(SDL_GetCPUCount(), 1, 16);
 
@@ -1259,13 +1416,6 @@ int main(int argc, char **argv)
     int sdlflags = SDL_INIT_TIMER|SDL_INIT_VIDEO;
     if(SDL_Init(sdlflags) < 0)
         fatal("Unable to initialize SDL: %s", SDL_GetError());
-
-#ifdef SDL_VIDEO_DRIVER_X11
-    SDL_version version;
-    SDL_GetVersion(&version);
-    if (SDL_VERSIONNUM(version.major, version.minor, version.patch) <= SDL_VERSIONNUM(2, 0, 12))
-        sdl_xgrab_bug = 1;
-#endif
 
     setcaption("Loading, please wait..");
 
@@ -1338,10 +1488,21 @@ int main(int argc, char **argv)
     progress(0, "Loading config..");
     initing = INIT_LOAD;
     rehash(false);
+    // apply the first run's settings, like the graphics preset, while still loading so they take effect as everything loads
+    // rather than queueing changes that would reset and reload it all once it has
+    if(shouldload && (firstrun || noconfigfile))
+    {
+        conoutf(colourwhite, "First run!");
+        firstrun = 0;
+        initing = INIT_LOAD; // rehash is done with it, but nothing these settings affect has been loaded yet
+        triggereventcallbacks(CMD_EVENT_FIRSTRUN);
+    }
     if(shouldload) smartmusic(0, true);
     mapslots();
 
     initing = NOT_INITING;
+
+    joinlink::start(); // after the config, so joinlinks 0 keeps a test client from taking the scheme
 
     if(shouldload)
     {
@@ -1356,35 +1517,20 @@ int main(int argc, char **argv)
         initparticles();
         initstains();
 
-        if(firstrun || noconfigfile)
-        {
-            conoutf(colourwhite, "First run!");
-            firstrun = 0;
-            triggereventcallbacks(CMD_EVENT_FIRSTRUN);
-        }
-
         conoutf(colourwhite, "Loading main..");
         progress(0, "Loading main..");
 
-        capslockon = capslocked();
-        numlockon = numlocked();
         ignoremousemotion();
         engineready = true;
 
         localconnect(false);
         resetfps();
 
-        if(reprotoarg)
+        if(initscript)
         {
-            if(connecthost && *connecthost) connectserv(connecthost, connectport, connectpassword);
-            else conoutf(colourred, "Malformed commandline argument: %s", reprotoarg);
+            scriptscope scope(SCRIPT_STARTUP);
+            execute(initscript, true);
         }
-
-        // housekeeping
-        DELETEA(connectstr);
-        DELETEA(reprotoarg);
-
-        if(initscript) execute(initscript, true);
 
         for(frameloops = 0; ; frameloops = frameloops >= INT_MAX-1 ? MAXFPSHISTORY+1 : frameloops+1)
         {
@@ -1398,10 +1544,12 @@ int main(int argc, char **argv)
             cdpi::runframe();
             UI::poke();
             checkinput();
+            joinlink::update();
             tryedit();
 
-            checksleep(lastmillis);
+            checksleep();
             serverslice();
+            checkserverlist();
             ircslice();
 
             if(frameloops)
@@ -1412,13 +1560,15 @@ int main(int argc, char **argv)
 
                 game::recomputecamera();
                 setviewcell(camera1->o);
-                if(!hasnoview()) halosurf.render(); // need halos to be first in pipline..
+                aurasurf.reset();
+                if(!hasnoview()) rendertags(); // tags need to be up to date before anything else uses them
 
                 cleardynlights();
 
                 fx::update();
                 updatewind();
                 UI::update();
+                modeledit::update();
                 updatetextures();
                 updateparticles();
                 updatesounds();
@@ -1441,11 +1591,7 @@ int main(int argc, char **argv)
 
                     if(pixeling)
                     {
-                        if(editmode)
-                        {
-                            glReadPixels(pixelingx, pixelingy, 1, 1, GL_RGB, GL_UNSIGNED_BYTE, &pixel.v[0]);
-                            if(pixelact) execute(pixelact);
-                        }
+                        if(editmode && pixelact) execute(pixelact);
                         if(pixelact) delete[] pixelact;
                         pixelact = NULL;
                         pixeling = false;

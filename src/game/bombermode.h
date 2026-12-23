@@ -153,7 +153,7 @@ struct bomberservmode : bomberstate, servmode
         if(m_bb_hold(gamemode, mutators) || (G(bomberbasketonly) && m_bb_basket(gamemode, mutators))) return;
 
         loopv(flags) if(isbomberaffinity(flags[i]) && flags[i].owner == ci->clientnum) loopvk(flags)
-            if(isbombertarg(flags[k], ci->team) && newpos.dist(flags[k].spawnloc) <= enttype[AFFINITY].radius/2) scorebomb(ci, i, k);
+            if(isbombertarg(flags[k], ci->team) && newpos.dist(flags[k].spawnloc) <= G(bomberarea)) scorebomb(ci, i, k);
     }
 
     void returnaffinity(int i, bool enabled)
@@ -416,7 +416,7 @@ struct bomberservmode : bomberstate, servmode
 
         if(!m_bb_hold(gamemode, mutators) && m_bb_basket(gamemode, mutators)) loopv(flags)
         {
-            if(isbomberaffinity(flags[i]) || f.droploc.dist(flags[i].spawnloc) > enttype[AFFINITY].radius/2) continue;
+            if(isbomberaffinity(flags[i]) || f.droploc.dist(flags[i].spawnloc) > G(bomberarea)) continue;
             if(G(bomberbasketmindist) > 0 && !flags[id].travel(flags[i].spawnloc, G(bomberbasketmindist))) continue;
             scorebomb(ci, id, i);
             break;
@@ -424,26 +424,25 @@ struct bomberservmode : bomberstate, servmode
         //sendf(-1, 1, "ri9", N_MOVEAFFIN, ci->clientnum, id, int(f.droploc.x*DMF), int(f.droploc.y*DMF), int(f.droploc.z*DMF), int(f.inertia.x*DMF), int(f.inertia.y*DMF), int(f.inertia.z*DMF));
     }
 
-    void parseaffinity(ucharbuf &p)
+    void setupaffinity()
     {
-        int numflags = getint(p);
-        if(numflags <= 0) return;
-
-        loopi(numflags)
+        bool first = !hasflaginfo;
+        bomberstate::reset();
+        loopv(sents) if(checkaffinity(i) && isteam(gamemode, mutators, sents[i].attrs[0], T_NEUTRAL))
         {
-            int ent = getint(p), team = getint(p), yaw = getint(p), pitch = getint(p);
-            vec o;
-            loopj(3) o[j] = getint(p)/DMF;
-            if(p.overread()) break;
-            if(!hasflaginfo && i < MAXPARAMS) addaffinity(ent, o, team, yaw, pitch);
+            int team = sents[i].attrs[0];
+            if(m_bb_assault(gamemode, mutators)) switch(team)
+            { // attack
+                case T_ALPHA: break; // goal
+                case T_OMEGA: team = T_NEUTRAL; break; // ball
+                default: continue; // remove
+            }
+            addaffinity(i, sents[i].o, team, sents[i].attrs[1], sents[i].attrs[2]);
+            if(flags.length() >= MAXPARAMS) break;
         }
-
-        if(!hasflaginfo)
-        {
-            hasflaginfo = true;
-            sendaffinity();
-            loopv(clients) if(clients[i]->state == CS_ALIVE) entergame(clients[i]);
-        }
+        hasflaginfo = true;
+        sendaffinity();
+        if(first) loopv(clients) if(clients[i]->state == CS_ALIVE) entergame(clients[i]);
     }
 
     int points(clientinfo *m, clientinfo *v)
@@ -452,5 +451,18 @@ struct bomberservmode : bomberstate, servmode
         int p = isteam ? -1 : (m_team(gamemode, mutators) ? 1 : 0), q = p;
         if(p) { loopv(flags) if(flags[i].owner == m->clientnum) p += q; }
         return p;
+    }
+
+    // the ball, which waits to be reset while it's off
+    void objectives(jsonwriter &w)
+    {
+        w.beginarray("balls");
+        loopv(flags) if(isbomberaffinity(flags[i]))
+        {
+            w.beginobject();
+            webapi::writeaffinity(w, flags[i].owner, flags[i].droptime != 0);
+            w.endobject();
+        }
+        w.endarray();
     }
 } bombermode;

@@ -4,7 +4,8 @@ extern int verbose, curtime, lastmillis, totalmillis, elapsedtime, timescale, pa
 extern float mousespeed;
 extern uint totalsecs;
 extern time_t clocktime, currenttime, clockoffset;
-extern int servertype, serverport, serverlanport, servermasterport;
+extern int servertype, serverport, serverlanport, servermasterport, servermasterlinkport, servermasterlinktls;
+namespace master { extern int masterserver; }
 extern char *servermaster, *serverip;
 #ifdef STANDALONE
 #define servercheck(x) (x)
@@ -35,6 +36,33 @@ extern void lightent(extentity &e, float height = 8);
 
 enum { RAY_BB = 1, RAY_POLY = 3, RAY_ALPHAPOLY = 7, RAY_ENTS = 9, RAY_CLIPMAT = 16, RAY_SKIPFIRST = 32, RAY_EDITMAT = 64, RAY_PASS = 128 };
 
+// what a shot is made of
+enum { ELEMENT_NONE = 0, ELEMENT_FIRE, ELEMENT_ENERGY, ELEMENT_ACID, ELEMENT_MAX };
+
+extern void grassblast(const vec &o, float radius, bool pull = false);
+extern void grassscorch(const vec &o, float radius, int element);
+
+#define MAXNAMELEN 32 // a player's name, and an account's display name
+
+// Privileges, an account's or player's standing, shared by the game, its servers and the master
+#define PRIV_ENUM(en, um) \
+    en(um, None, NONE) en(um, Player, PLAYER) en(um, Supporter, SUPPORTER) en(um, Moderator, MODERATOR) \
+    en(um, Administrator, ADMINISTRATOR) en(um, Developer, DEVELOPER) en(um, Founder, FOUNDER) en(um, Max, MAX)
+ENUM_DLN(PRIV);
+ENUM_VAR(PRIV_START, PRIV_PLAYER);
+ENUM_VAR(PRIV_ELEVATED, PRIV_MODERATOR);
+ENUM_VAR(PRIV_LAST, PRIV_FOUNDER);
+ENUM_VAR(PRIV_TYPE, 0xFF);
+ENUM_VAR(PRIV_LOCAL, 1<<8);
+
+// what can light the tiles of a touch texture
+#define TOUCHTEX_ENUM(en, um) \
+    en(um, Alive, ALIVE, 1<<0) en(um, Dead, DEAD, 1<<1) en(um, Item, ITEM, 1<<2) en(um, Shot, SHOT, 1<<3) \
+    en(um, All, ALL, um##_ALIVE|um##_DEAD|um##_ITEM|um##_SHOT)
+ENUM_ALN(TOUCHTEX);
+
+extern void touchtex(const vec &o, const vec &ray, float maxdist, int kind);
+
 extern float raycube   (const vec &o, const vec &ray,           float radius = 0, int mode = RAY_CLIPMAT, int size = 0, vector<int> *t = NULL);
 extern float rayent    (const vec &o, const vec &ray,           float radius,     int mode,               int size, int &orient, vector<int> &ents, vector<int> *filter);
 extern float raycubepos(const vec &o, const vec &ray, vec &hit, float radius = 0, int mode = RAY_CLIPMAT, int size = 0);
@@ -51,6 +79,7 @@ extern bool emptymap(int scale, bool force = false, const char *mname = NULL, bo
 extern bool enlargemap(bool split = false, bool force = false);
 extern int findentity(int type, int index, vector<int> &attr);
 extern void mpeditent(int i, const vec &o, int type, attrvector &attr, bool local = true);
+extern void changedmapmodels(int ent = -1); // what shadows hold of map models across frames, for one entity or all of them
 
 // octa
 extern int lookupmaterial(const vec &o);
@@ -69,7 +98,7 @@ static inline bool insideworld(const ivec &o)
 
 // octaedit
 
-enum { EDIT_FACE = 0, EDIT_TEX, EDIT_MAT, EDIT_FLIP, EDIT_COPY, EDIT_PASTE, EDIT_ROTATE, EDIT_REPLACE, EDIT_DELCUBE, EDIT_CALCLIGHT, EDIT_REMIP, EDIT_VSLOT, EDIT_UNDO, EDIT_REDO };
+enum { EDIT_FACE = 0, EDIT_TEX, EDIT_MAT, EDIT_FLIP, EDIT_COPY, EDIT_PASTE, EDIT_ROTATE, EDIT_REPLACE, EDIT_DELCUBE, EDIT_CALCLIGHT, EDIT_REMIP, EDIT_VSLOT, EDIT_UNDO, EDIT_REDO, EDIT_CUBES, EDIT_SHRINKMAP, EDIT_COMPACTVSLOTS, EDIT_FIXINSIDEFACES, EDIT_PRUNEBLENDMAP };
 
 struct selinfo
 {
@@ -120,6 +149,9 @@ extern void mpedittex(int tex, int allfaces, selinfo &sel, bool local);
 extern bool mpedittex(int tex, int allfaces, selinfo &sel, ucharbuf &buf);
 extern void mpeditmat(int matid, int filter, int style, selinfo &sel, bool local);
 extern void mpflip(selinfo &sel, bool local);
+extern void mpeditblend(const int *args);
+extern void deferallchanged(bool defer);
+extern bool unpackblendpaint(const uchar *inbuf, int inlen, int outlen);
 extern void mpcopy(editinfo *&e, selinfo &sel, bool local);
 extern void mppaste(editinfo *&e, selinfo &sel, bool local);
 extern void mprotate(int cw, selinfo &sel, bool local);
@@ -127,6 +159,11 @@ extern void mpreplacetex(int oldtex, int newtex, bool insel, selinfo &sel, bool 
 extern bool mpreplacetex(int oldtex, int newtex, bool insel, selinfo &sel, ucharbuf &buf);
 extern void mpdelcube(selinfo &sel, bool local);
 extern void mpremip(bool local);
+extern void mpshrinkmap(bool local);
+extern void mpcompactvslots(int cull, int from, int to, bool local);
+extern void mpfixinsidefaces(int tex, bool local);
+extern bool mpfixinsidefaces(int tex, ucharbuf &buf);
+extern void mppruneblendmap(bool local);
 extern bool mpeditvslot(int delta, int allfaces, selinfo &sel, ucharbuf &buf);
 extern void mpcalclight(bool local);
 extern void filltexlist();
@@ -142,7 +179,6 @@ extern void complete(char *str, bool reverse);
 extern const char *searchbind(const char *action, int type, int modifiers = 0);
 extern void searchbindlist(const char *action, int type, int modifiers, int limit, const char *s1, const char *s2, const char *sep1, const char *sep2, vector<char> &names, bool force = true);
 
-extern bool capslockon, numlockon;
 extern bool capslocked();
 extern bool numlocked();
 
@@ -174,7 +210,7 @@ extern void packvslot(vector<uchar> &buf, const VSlot *vs);
 
 // renderlights
 
-enum { L_NOSHADOW = 1<<0, L_NODYNSHADOW = 1<<1, L_VOLUMETRIC = 1<<2, L_NOSPEC = 1<<3, L_SMALPHA = 1<<4, L_DYNWORLDCHECK = 1<<5, L_ALL = L_NOSHADOW|L_NODYNSHADOW|L_VOLUMETRIC|L_NOSPEC|L_SMALPHA|L_DYNWORLDCHECK };
+enum { L_NOSHADOW = 1<<0, L_NODYNSHADOW = 1<<1, L_VOLUMETRIC = 1<<2, L_NOSPEC = 1<<3, L_SMALPHA = 1<<4, L_DYNWORLDCHECK = 1<<5, L_COLOURONLY = 1<<6, L_ALL = L_NOSHADOW|L_NODYNSHADOW|L_VOLUMETRIC|L_NOSPEC|L_SMALPHA|L_DYNWORLDCHECK|L_COLOURONLY };
 
 // dynlight
 enum
@@ -276,6 +312,7 @@ enum
     en(um, Bubble Soft, BUBBLE_SOFT) en(um, Bubble, BUBBLE) \
     en(um, Splash Soft, SPLASH_SOFT) en(um, Splash, SPLASH) \
     en(um, Bubble Haze, BUBBLE_HAZE) en(um, Bubble Material, BUBBLE_MATERIAL) \
+    en(um, Ring Soft, RING_SOFT) en(um, Ring, RING) \
     en(um, Text, TEXT) en(um, Text Ontop, TEXT_ONTOP) \
     en(um, Explosion, EXPLOSION) en(um, Shockwave, SHOCKWAVE) en(um, Shockball, SHOCKBALL) en(um, Glimmery, GLIMMERY) \
     en(um, Lightning, LIGHTNING) en(um, Lightzap, LIGHTZAP) \
@@ -284,10 +321,21 @@ enum
 ENUM_DLN(PART);
 ENUM_VAR(PART_LAST, PART_TEXT - 1);
 
+// how a haze particle bends what lies behind it unless it sets its own: how strongly, how large its ripple is and how fast
+// the ripple drifts, as a fraction of the haze texture a second; each can be set up to its limit
+#define PART_HAZE_REFRACT       3.0f
+#define PART_HAZE_REFRACT_MAX   10.0f
+#define PART_HAZE_SCALE         1.0f
+#define PART_HAZE_SCALE_MAX     4.0f
+#define PART_HAZE_SCROLLX       0.0f
+#define PART_HAZE_SCROLLY       -0.5f
+#define PART_HAZE_SCROLL_MAX    2.0f
+
 struct particle
 {
     vec o, d, m, prev;
     int collide, fade, gravity, millis, inmaterial;
+    bvec4 haze; // the bend of a haze particle, packed as a vertex attribute
     bvec color, hintcolor, envcolor;
     uchar flags;
     windprobe wind;
@@ -306,6 +354,7 @@ struct particle
     physent *owner;
 };
 
+extern void setparticlehaze(float refract = PART_HAZE_REFRACT, float scale = PART_HAZE_SCALE, float scrollx = PART_HAZE_SCROLLX, float scrolly = PART_HAZE_SCROLLY);
 extern void removetrackedparticles(physent *pl = NULL);
 extern int particletext, maxparticledistance, flarelights;
 
@@ -341,10 +390,14 @@ static inline void addstain(int type, const vec &center, const vec &surface, flo
 }
 
 // worldio
+extern const char *striptempname(const char *name);
+extern char *findmapcrc(char *name);
 extern void setnames(const char *fname, int crc = 0);
-extern bool load_world(const char *mname, int crc = 0, int variant = MPV_DEFAULT);
+extern bool load_world(const char *mname, int crc = 0, int variant = MPV_DEFAULT, stream *snapmap = NULL, const char *snapcfg = NULL, const char *snaptxt = NULL);
+extern void savemapsnapshot(stream *map, stream *cfg);
 extern void save_world(const char *mname, bool nodata = false, bool forcesave = false);
 extern char *mapctitle(const char *s);
+extern int mapccrc(const char *s);
 extern char *mapcauthor(const char *s);
 extern char *mapcdesc(const char *s);
 
@@ -377,8 +430,8 @@ extern void interpolateorientation(dynent *d, float &interpyaw, float &interppit
 extern void setbbfrommodel(dynent *d, const char *mdl, float size = 1);
 extern const char *mapmodelname(int i);
 extern model *loadmodel(const char *name, int i = -1, bool msg = false, model *parent = NULL);
-extern model *loadbestlod(model *m, const vec &center, float radius = 1, float offset = 0, bool lodvis = true);
-extern void preloadmodel(const char *name);
+extern void preloadmodel(const char *name, bool quiet = false);
+extern int modelanimlength(const char *name, int anim, dynent *d = NULL, int basetime = 0);
 extern void flushpreloadedmodels(bool msg = true);
 extern void resetmapmodels(int n = 0);
 
@@ -400,14 +453,38 @@ extern const char *gethostip(int i);
 extern void sendf(int cn, int chan, const char *format, ...);
 extern void sendfile(int cn, int chan, stream *file, const char *format = "", ...);
 extern void sendpacket(int cn, int chan, ENetPacket *packet, int exclude = -1);
+enum { TRANSFER_MAP = 0, TRANSFER_DEMO, TRANSFER_MAX }; // each kind of file a client is sent is counted on its own
+extern void sendtransfer(int cn, int chan, ENetPacket *packet, int kind);
+extern int clienttransfers(int cn, int kind);
 extern void flushserver(bool force);
 extern int getservermtu();
 extern int getnumclients();
+extern int freeconnections();
 extern uint getclientip(int n);
+extern int getclientrtt(int n);
 extern bool filterword(char *src, const char *list);
-extern bool filterstring(char *dst, const char *src, bool newline, bool colour, bool whitespace, bool wsstrip, size_t len);
-template<size_t N> static inline bool filterstring(char (&dst)[N], const char *src, bool newline = true, bool colour = true, bool whitespace = true, bool wsstrip = false) { return filterstring(dst, src, newline, colour, whitespace, wsstrip, N-1); }
+extern bool filterstring(char *dst, const char *src, bool newline, bool colour, bool whitespace, bool wsstrip, bool namechars, size_t len); // namechars drops the characters names may not hold
+template<size_t N> static inline bool filterstring(char (&dst)[N], const char *src, bool newline = true, bool colour = true, bool whitespace = true, bool wsstrip = false, bool namechars = false) { return filterstring(dst, src, newline, colour, whitespace, wsstrip, namechars, N-1); }
 extern void disconnect_client(int n, int reason);
+#define PACKBLOCK_MAXSIZE (1<<20) // the most cells a packed block may have
+#define PACKBLOCK_MAXGRID (1<<12) // the largest grid size a packed block may have
+#define PACKEDIT_MAXLEN (1<<20)   // the most bytes a packed edit may unpack to
+#define PACKEDIT_CUBELEN 26       // the bytes of one packed cube without children
+#define BM_SCALE 1 // a blendmap sample covers 1<<BM_SCALE world units on a side
+#define BLENDEDIT_ARGS 15 // ints in a blendmap edit, see blend.cpp: the edit, then a box from and to with its grid size, or a move
+enum { BLENDEDIT_CLEARSEL = 0, BLENDEDIT_INVERTSEL, BLENDEDIT_INVERT, BLENDEDIT_CLEAR, BLENDEDIT_MOVE };
+#define PACKEDIT_ENTRANGE (1<<17) // the farthest from the origin on any axis an entity in an undo record may lie, twice the largest world
+struct undoenthdr // an entity in a packed undo record, followed by its attributes after the last of them
+{
+    ushort i;
+    entbase e;
+    uchar numattrs;
+};
+extern bool checkundoent(int idx, const entbase &e, int numattrs);
+extern bool checkpackededit(const uchar *data, int len, bool undo);
+enum { PACKEDIT_PAINT = 0, PACKEDIT_COPY, PACKEDIT_UNDO }; // what a packed edit holds: blend paint, a copied block, or an undo record
+extern int uncompressedit(const uchar *inbuf, int inlen, int outlen, int kind);
+extern const char *serveraddressip();
 extern void kicknonlocalclients(int reason);
 extern bool hasnonlocalclients();
 extern bool haslocalclients();
@@ -416,8 +493,14 @@ extern void sendqueryreply(ucharbuf &p);
 extern bool resolverwait(const char *name, ENetAddress *address);
 extern int connectwithtimeout(ENetSocket sock, const char *hostname, const ENetAddress &address);
 extern bool connectedmaster();
+extern bool masterlinked();
+extern bool masterlinksecure();
+extern bool masterlinksend(const char *data, int len, bool binary = false);
+extern void (*serverlinkjson)(const char *data, int len);
 extern ENetSocket connectmaster(bool reuse = true);
 extern void disconnectmaster();
+extern void writemastersignin(stream *f); // the client's remembered sign-in on the master, for auth.cfg
+extern void masteraccountchanged();
 extern bool requestmaster(const char *req);
 extern bool requestmasterf(const char *fmt, ...) PRINTFARGS(1, 2);
 extern void flushmasteroutput();
@@ -435,18 +518,22 @@ struct serverinfo
         WAITING = INT_MAX
     };
     enum { UNRESOLVED = 0, RESOLVING, RESOLVED };
+    enum { MANUAL = 0, MASTER, LAN }; // where it came from, master ones are kept only while the master lists them
 
-    string name, map, sdesc, authhandle, flags, branch;
-    int numplayers, lastping, lastinfo, nextping, ping, resolved, port, priority;
+    string name, map, sdesc, authhandle, flags, branch, fingerprint, maptitle, mapauthor, lastmatch, url, motd, channel; // the map's title and author when its status gives them, who won the last match there, and what the operator wrote about it; channel: the Matchmaking queue's, devel or release, that it takes pops for
+    uint mapcrc; // the map's crc when the server can send its preview
+    int numplayers, lastping, lastinfo, nextping, ping, resolved, port, priority, source, statusends, stateends, webport, relay, lastended;
+    bool listed, inlist, purge, hasstatus, polled; // inlist: the last Server list has it, whatever added it; hasstatus: what it's playing comes from the Server list, and queries only ask for a ping; polled: the list has the master's own query of it, so it is only a start
     int pings[MAXPINGS];
     vector<int> attr;
     vector<char *> players, handles;
+    vector<int> cns; // each player's cn when a Reported status gives them, negated while they spectate
     ENetAddress address;
 
-    serverinfo(uint ip, int port, int priority = 0)
-     : numplayers(0), resolved(ip==ENET_HOST_ANY ? UNRESOLVED : RESOLVED), port(port), priority(priority)
+    serverinfo(uint ip, int port, int priority = 0, int source = MANUAL)
+     : mapcrc(0), numplayers(0), resolved(ip==ENET_HOST_ANY ? UNRESOLVED : RESOLVED), port(port), priority(priority), source(source), statusends(-1), stateends(0), webport(0), relay(0), lastended(0), listed(true), inlist(false), purge(false), hasstatus(false), polled(false)
     {
-        name[0] = map[0] = sdesc[0] = authhandle[0] = flags[0] = branch[0] = '\0';
+        name[0] = map[0] = sdesc[0] = authhandle[0] = flags[0] = branch[0] = fingerprint[0] = maptitle[0] = mapauthor[0] = lastmatch[0] = url[0] = motd[0] = channel[0] = '\0';
         address.host = ip;
         address.port = port+1;
         clearpings();
@@ -467,7 +554,11 @@ struct serverinfo
         attr.setsize(0);
         players.deletearrays();
         handles.deletearrays();
+        cns.setsize(0);
         numplayers = 0;
+        maptitle[0] = mapauthor[0] = lastmatch[0] = url[0] = motd[0] = '\0';
+        mapcrc = 0;
+        lastended = 0;
     }
 
     void reset()
@@ -478,7 +569,16 @@ struct serverinfo
     void checkdecay(int decay)
     {
         if(lastping >= 0 && totalmillis - lastping >= decay)
-            cleanup();
+        {
+            if(hasstatus || polled)
+            {
+                ping = WAITING;
+                loopk(MAXPINGS) pings[k] = WAITING;
+                nextping = 0;
+                lastping = -1;
+            }
+            else cleanup();
+        }
         if(lastping < 0) lastping = totalmillis ? totalmillis : 1;
     }
 
@@ -499,15 +599,24 @@ struct serverinfo
 };
 
 extern vector<serverinfo *> servers;
+extern bool sortedservers;
 
 extern void sendclientpacket(ENetPacket *packet, int chan);
 extern void flushclient();
 extern void disconnect(bool onlyclean = false, bool async = false);
+extern const ENetAddress *connectedpeer();
 extern bool multiplayer(bool msg = true);
 extern void neterr(const char *s);
 extern void gets2c();
 
 // crypto
+#define AUTH_SIGNINLABEL "Master Sign-in "
+#define AUTH_GAMELABEL "Game Auth "
+#define AUTH_SERVERLABEL "Server Auth "
+#define AUTH_LEGACYVER 297
+#define AUTH_HASHANSWER 65
+#define AUTH_SIGNINANSWER 113
+
 extern void genprivkey(const char *seed, vector<char> &privstr, vector<char> &pubstr);
 extern bool calcpubkey(const char *privstr, vector<char> &pubstr);
 extern bool hashstring(const char *str, char *result, int maxlen);
@@ -517,11 +626,24 @@ extern void freepubkey(void *pubkey);
 extern void *genchallenge(void *pubkey, const void *seed, int seedlen, vector<char> &challengestr);
 extern void freechallenge(void *answer);
 extern bool checkchallenge(const char *answerstr, void *correct);
+extern void challengeanswer(void *correct, vector<char> &answerstr);
+extern bool signmaster(const char *privstr, const char *name, const char *challenge, char *out, const uchar *randseed = NULL, int randlen = 0);
+extern bool checkmastersignin(void *pubkey, const char *name, const char *challenge, const char *answer);
+extern bool answergamechallenge(const char *privstr, const char *challenge, const char *name, const char *target, char *out);
+extern bool checkgamechallenge(const char *answer, void *correct, const char *name, const char *host, int port);
+extern bool answerserverchallenge(const char *privstr, const char *challenge, const char *name, char *out);
+extern bool checkserverchallenge(const char *answer, void *correct, const char *name);
 
 // UI
-struct editor;
-enum { EDITORFOCUSED = 1, EDITORUSED, EDITORFOREVER, EDITORREADONLY };
 enum { CURSOR_DEFAULT = 0, CURSOR_HOVER, CURSOR_HIDDEN, CURSOR_MAX };
+
+// events scripts can follow with onevent: the engine's, then the game's
+#define CMD_EVENT_ENUM(en, um) \
+    en(um, mapload, MAPLOAD) en(um, firstrun, FIRSTRUN) en(um, setupdisplay, SETUPDISPLAY) \
+    en(um, vote, GAME_VOTE) en(um, loadout, GAME_LOADOUT) en(um, guidelines, GAME_GUIDELINES) en(um, disconnect, GAME_DISCONNECT) \
+    en(um, leave, GAME_LEAVE) en(um, joinlink, GAME_JOINLINK) en(um, queuepop, GAME_QUEUEPOP) \
+    en(um, gameevent, GAME_EVENT) en(um, gamedeath, GAME_DEATH) en(um, maximum, MAX)
+ENUM_DLN(CMD_EVENT);
 
 #define SURFACE_ENUM(en, um) \
     en(um, Visor, VISOR) en(um, Background, BACKGROUND) en(um, Foreground, FOREGROUND) en(um, World, WORLD) \
@@ -557,12 +679,15 @@ namespace UI
     extern bool hasmenu(bool pass = true, int stype = -1);
     extern bool keypress(int code, bool isdown);
     extern bool textinput(const char *str, int len);
+    extern void consolefocus(bool on);
+    extern void consolekey(int code, bool isdown);
 
     extern void closedynui(const char *name, int stype = -1, bool mapdef = false);
     extern void cleardynui(const char *name, int stype = -1, bool mapdef = false);
     extern void closemapuis(int n, int stype = -1);
 
     extern Texture *composite(const char *name, int tclamp = 0, bool mipit = true, bool msg = true, bool gc = false, Texture *tex = NULL, bool reload = false);
+    extern void removecomposite(Texture *t);
 
     extern void mousetrack(float dx, float dy);
     extern bool cursorlock();
@@ -597,6 +722,8 @@ struct clientdata
     ENetPeer *peer;
     string hostip;
     void *info;
+    int transfers[TRANSFER_MAX]; // file-sized packets queued to this client and not yet acknowledged or dropped, by kind
+    uint session; // which connection in this slot a queued transfer belongs to
 };
 
 extern void process(ENetPacket *packet, int sender, int chan);

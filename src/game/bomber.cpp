@@ -3,17 +3,35 @@ namespace bomber
 {
     bomberstate st;
 
-    VAR(IDF_PERSIST, bomberhalos, 0, 1, 1);
+    VAR(IDF_PERSIST, bomberauras, 0, 1, 1);
 
     ICOMMAND(0, getbombernum, "b", (int *n), intret(*n >= 0 ? (st.flags.inrange(*n) ? 1 : 0) : st.flags.length()));
     ICOMMAND(0, getbomberenabled, "i", (int *n), intret(st.flags.inrange(*n) && st.flags[*n].enabled ? 1 : 0));
     ICOMMAND(0, getbomberteam, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].team : -1));
     ICOMMAND(0, getbomberdroptime, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].droptime : -1));
+    ICOMMAND(0, getbombercarrytime, "", (), intret(carrytime)); // how long the bomb can be carried before it explodes, 0 for no limit
     ICOMMAND(0, getbombertaketime, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].taketime : -1));
     ICOMMAND(0, getbomberdisptime, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].displaytime : -1));
     ICOMMAND(0, getbombertarget, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].target : -1));
     ICOMMAND(0, getbomberowner, "i", (int *n), intret(st.flags.inrange(*n) && st.flags[*n].owner ? st.flags[*n].owner->clientnum : -1));
     ICOMMAND(0, getbomberlastowner, "i", (int *n), intret(st.flags.inrange(*n) && st.flags[*n].lastowner ? st.flags[*n].lastowner->clientnum : -1));
+
+    // whether a player is in the area around a bomb nobody carries, where they'd take it, or around a goal, where they'd score, as the server tests it from the feet
+    ICOMMAND(0, getbomberinside, "is", (int *n, const char *who),
+    {
+        gameent *d = game::getclient(client::parseplayer(who));
+        if(!d || !d->isalive() || !st.flags.inrange(*n) || st.flags[*n].owner) { intret(0); return; }
+        bomberstate::flag &f = st.flags[*n];
+        intret(vec(isbomberaffinity(f) ? f.pos() : f.spawnloc).dist(d->feetpos()) <= bomberarea ? 1 : 0);
+    });
+    // how far across a bomb's streak has swept, as its model shows it, -1 when it isn't, as goals have none
+    ICOMMAND(0, getbomberstreak, "i", (int *n),
+    {
+        if(!st.flags.inrange(*n) || !isbomberaffinity(st.flags[*n])) { floatret(-1); return; }
+        bomberstate::flag &f = st.flags[*n];
+        if(f.owner || f.droptime) floatret(game::affinitystreak(f.owner ? f.taketime : f.droptime, true)); // again and again while it's taken or dropped
+        else floatret(game::affinitystreak(f.interptime, false)); // once as it's reset
+    });
 
     bool radarallow(const vec &o, int id, int render, vec &dir, float &dist, bool justtest = false)
     {
@@ -25,17 +43,25 @@ namespace bomber
         return true;
     }
 
-    bool haloallow(const vec &o, int id, int render, bool justtest)
+    bool auraallow(const vec &o, int id, int render, bool justtest)
     {
-        if(drawtex != DRAWTEX_HALO) return true;
-        if(!bomberhalos || !halosurf.check()) return false;
+        if(!bomberauras || !aurasurf.check()) return false;
 
         vec dir(0, 0, 0);
         float dist = -1;
         if(!radarallow(o, id, render, dir, dist, justtest)) return false;
-        if(dist > halodist) return false;
+        if(dist > auradist) return false;
 
         return true;
+    }
+
+    bool rimlightallow(const vec &o, int id, int render, bool justtest)
+    {
+        if(!rimlights || game::affinityrimbright <= 0) return false;
+
+        vec dir(0, 0, 0);
+        float dist = -1;
+        return radarallow(o, id, render, dir, dist, true); // seen at any distance, unlike the radar
     }
 
     ICOMMAND(0, getbomberradarallow, "ibi", (int *n, int *v, int *q),
@@ -216,32 +242,21 @@ namespace bomber
     }
     ICOMMANDV(0, bombercurtarget, curtarget());
 
-    void checkcams(vector<cament *> &cameras)
+    void spectvobjectives(vector<spectv::objective> &objs)
     {
-        loopv(st.flags) // flags/bases
+        loopv(st.flags)
         {
             bomberstate::flag &f = st.flags[i];
-            cament *c = cameras.add(new cament(cameras.length(), cament::AFFINITY, i));
-            c->o = f.pos(true);
-            c->o.z += enttype[AFFINITY].radius / 2;
-            c->player = f.owner;
-        }
-    }
-
-    void updatecam(cament *c)
-    {
-        switch(c->type)
-        {
-            case cament::AFFINITY:
-            {
-                if(!st.flags.inrange(c->id)) break;
-                bomberstate::flag &f = st.flags[c->id];
-                c->o = f.pos(true);
-                c->o.z += enttype[AFFINITY].radius / 2;
-                c->player = f.owner;
-                break;
-            }
-            default: break;
+            bool goal = f.team != T_NEUTRAL;
+            if(!goal && !f.enabled) continue;
+            spectv::objective &o = objs.add();
+            o.o = f.pos(true);
+            o.index = i;
+            o.team = f.team;
+            if(goal) continue; // only for a Tour to show, as nobody carries or throws it
+            o.owner = f.owner;
+            o.lastowner = f.lastowner;
+            o.loose = !f.owner && f.droptime;
         }
     }
 
@@ -271,10 +286,13 @@ namespace bomber
 
     void render()
     {
-        loopv(st.flags) if(haloallow(camera1->o, i)) // flags/bases
+        loopv(st.flags) // flags/bases
         {
             bomberstate::flag &f = st.flags[i];
             modelstate mdl, basemdl;
+            bool aura = auraallow(camera1->o, i);
+            bool rimlight = rimlightallow(camera1->o, i);
+            vec basecolour(1, 1, 1);
             float trans = 1.0f;
             int millis = lastmillis - f.displaytime;
             if(millis <= 1000) trans *= float(millis) / 1000.f;
@@ -282,7 +300,8 @@ namespace bomber
             if(!f.enabled)
             {
                 basemdl.color.a = trans * 0.5f;
-                loopk(MAXMDLMATERIALS) basemdl.material[k] = bvec(255, 255, 255).mul(trans * 0.5f);
+                basecolour.mul(trans * 0.5f);
+                loopk(MAXMDLMATERIALS) basemdl.material[k] = bvec::fromcolor(basecolour);
             }
             else if(isbomberaffinity(f))
             {
@@ -290,7 +309,7 @@ namespace bomber
                 if(!f.owner && !f.droptime) above.z += enttype[AFFINITY].radius * 0.25f * trans;
 
                 mdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
-                mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_HALO_TOP;
+                mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED;
                 mdl.o = above;
                 mdl.size = trans;
                 mdl.yaw = !f.owner && f.proj ? f.proj->yaw : (lastmillis / 4) % 360;
@@ -306,42 +325,51 @@ namespace bomber
                     flashcolour(effect.r, effect.g, effect.b, 1.f, 0.f, 0.f, amt);
                 }
 
+                basecolour = effect;
                 loopk(MAXMDLMATERIALS) basemdl.material[k] = mdl.material[k] = bvec::fromcolor(effect);
                 basemdl.color.a *= trans;
 
                 if(f.owner != game::focus || game::thirdpersonview(true))
                 {
-                    if(f.owner == game::focus)
+                    if(f.owner == game::focus && !game::tvmode()) // SpecTV's Subject is watched, not followed
                         trans *= game::focus != game::player1 ? game::affinityfollowblend : game::affinitythirdblend;
                     mdl.color.a *= trans;
 
-                    game::haloadjust(mdl.o, mdl);
+                    if(aura) game::setaura(mdl, mdl.o, effect, true);
+                    if(rimlight) game::setrimlight(mdl, effect, game::affinityrimbright, game::affinityrimsharp, game::affinityrimglow);
+                    if(f.owner || f.droptime) game::setaffinitystreak(mdl, effect, f.owner ? f.taketime : f.droptime, true); // again and again while it's taken or dropped
+                    else game::setaffinitystreak(mdl, effect, f.interptime, false); // once as it's reset
                     rendermodel("props/ball", mdl);
                 }
+                if(f.owner) game::addaffinitycarrier(f.owner, &effect, 1);
+                else game::addaffinityrings(T_NEUTRAL, effect, f.pos(true), bomberarea, 0); // where it's taken, as the feet are tested, where it's seen
             }
             else if(!m_bb_hold(game::gamemode, game::mutators))
             {
                 vec effect = vec::fromcolor(TEAM(f.team, colour)).mul(trans);
+                basecolour = effect;
                 loopk(MAXMDLMATERIALS) basemdl.material[k] = mdl.material[k] = bvec::fromcolor(effect);
                 basemdl.color.a *= trans;
 
-                if(drawtex != DRAWTEX_HALO)
-                {
-                    int pcolour = effect.tohexcolor();
-                    float blend = camera1->o.distrange(f.spawnloc, game::affinityfadeat, game::affinityfadecut);
-                    part_explosion(f.spawnloc, 3, PART_GLIMMERY, 1, pcolour, 1, trans * blend);
-                    part_create(PART_HINT_SOFT, 1, f.spawnloc, pcolour, 6, trans * blend);
-                }
+                int pcolour = effect.tohexcolor();
+                float blend = camera1->o.distrange(f.spawnloc, game::affinityfadeat, game::affinityfadecut);
+                part_explosion(f.spawnloc, 3, PART_GLIMMERY, 1, pcolour, 1, trans * blend);
+                part_create(PART_HINT_SOFT, 1, f.spawnloc, pcolour, 6, trans * blend);
+
+                // where the bomb is scored and where the base buffs its team, as the server tests them from the feet
+                bool buffs = bomberbuffing&1 && !m_insta(game::gamemode, game::mutators);
+                game::addaffinityrings(f.team, effect, f.spawnloc, bomberarea, 0, buffs ? f.team : 0, f.spawnloc, bomberbuffarea, 0);
             }
 
             if(!m_bb_hold(game::gamemode, game::mutators))
             {
                 basemdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
-                basemdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_HALO_TOP;
+                basemdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED;
                 basemdl.o = f.render;
                 basemdl.yaw = f.yaw;
 
-                game::haloadjust(basemdl.o, basemdl);
+                if(aura) game::setaura(basemdl, basemdl.o, basecolour, true);
+                if(rimlight) game::setrimlight(basemdl, basecolour, game::affinityrimbright, game::affinityrimsharp, game::affinityrimglow);
                 rendermodel("props/point", basemdl);
             }
         }
@@ -377,40 +405,6 @@ namespace bomber
         }
     }
 
-    void setup()
-    {
-        loopv(entities::ents) if(entities::ents[i]->type == AFFINITY)
-        {
-            gameentity &e = *(gameentity *)entities::ents[i];
-            if(!isteam(game::gamemode, game::mutators, e.attrs[0], T_NEUTRAL) || !entities::isallowed(e)) continue;
-            int team = e.attrs[0];
-            if(m_bb_assault(game::gamemode, game::mutators)) switch(team)
-            { // attack
-                case T_ALPHA: break; // goal
-                case T_OMEGA: team = T_NEUTRAL; break; // ball
-                default: continue; // remove
-            }
-            st.addaffinity(i, e.o, team, e.attrs[1], e.attrs[2]);
-            if(st.flags.length() >= MAXPARAMS) break;
-        }
-        setaffinity();
-    }
-
-    void sendaffinity(packetbuf &p)
-    {
-        putint(p, N_INITAFFIN);
-        putint(p, st.flags.length());
-        loopv(st.flags)
-        {
-            bomberstate::flag &f = st.flags[i];
-            putint(p, f.ent);
-            putint(p, f.team);
-            putint(p, f.yaw);
-            putint(p, f.pitch);
-            loopj(3) putint(p, int(f.spawnloc[j]*DMF));
-        }
-    }
-
     void setscore(int team, int total)
     {
         hud::teamscore(team).total = total;
@@ -442,7 +436,7 @@ namespace bomber
             bomberstate::flag &f = st.flags[i];
             f.reset();
             f.ent = ent;
-            f.team = team;
+            f.team = clamp(team, int(T_NEUTRAL), int(T_MAX-1));
             f.yaw = yaw;
             f.pitch = pitch;
             f.enabled = enabled != 0;
@@ -532,7 +526,7 @@ namespace bomber
             log->addlist("args", "affinity", i);
             log->addlist("args", "value", value);
             log->addlist("args", "concol", colourgrey);
-            log->addlistf("args", "console", "The \fs\fzwvbomb\fS has been spawned");
+            log->addlistf("args", "console", "The \fs\fzwvbomb\fS has spawned");
             if(!log->push()) DELETEP(log);
         }
 
@@ -568,7 +562,7 @@ namespace bomber
         log->addlist("args", "score", score);
         log->addlist("args", "millis", millis);
         log->addlist("args", "colour", colourgrey);
-        log->addlistf("args", "console", "%s completed a bombing for team %s%s (score: \fs\fc%d\fS, time taken: \fs\fc%s\fS)", game::colourname(d), game::colourteam(d->team), extra, score, timestr(millis, 1));
+        log->addlistf("args", "console", "%s bombed the %s base%s (score: \fs\fc%d\fS, time taken: \fs\fc%s\fS)", game::colourname(d), game::colourteam(g.team, "pointtex"), extra, score, timestr(millis, 1));
         log->addclient("client", d);
         if(!log->push()) DELETEP(log);
 
@@ -590,7 +584,7 @@ namespace bomber
         log->addlist("args", "affinity", i);
         log->addlist("args", "droptime", f.droptime);
         log->addlist("args", "colour", colourgrey);
-        log->addlistf("args", "console", "%s secured the \fs\fzwv\f($bombtex)bomb\fS", game::colourname(d));
+        log->addlistf("args", "console", "%s picked up the \fs\fzwv\f($bombtex)bomb\fS", game::colourname(d));
         log->addclient("client", d);
         log->addclient("client", f.lastowner);
         if(!log->push()) DELETEP(log);
@@ -599,13 +593,6 @@ namespace bomber
         st.takeaffinity(i, d, lastmillis);
 
         if(d->ai) aihomerun(d, d->ai->state.last());
-    }
-
-    static inline bool pointinsidecylinder(vec pt, const vec center, float height, float radius)
-    {
-        if(pt.z < center.z-height/2 || pt.z > center.z+height/2) return false;
-        pt.sub(center);
-        return pt.x*pt.x + pt.y*pt.y <= radius*radius;
     }
 
     void checkaffinity(gameent *d, int i)
@@ -649,8 +636,7 @@ namespace bomber
         }
         if(!f.droptime && m_bb_assault(game::gamemode, game::mutators) && d->team == T_ALPHA && bomberassaultreset) return;
         if(f.lastowner == d && f.droptime && lastmillis-f.droptime <= bomberpickupdelay) return;
-        float radius = enttype[AFFINITY].radius;
-        if(pointinsidecylinder(f.pos(), d->center(), d->height+radius/2, radius/2))
+        if(f.pos().dist(d->feetpos()) <= bomberarea)
             client::addmsg(N_TAKEAFFIN, "ri2", d->clientnum, i);
     }
 
@@ -736,6 +722,19 @@ namespace bomber
         return false;
     }
 
+    // how far around a base its team is buffed by it, as the server tests it, or 0 when it isn't
+    static float aibuffarea(bomberstate::flag &f, int team)
+    {
+        return bomberbuffing&1 && isbomberhome(f, team) && !m_insta(game::gamemode, game::mutators) ? bomberbuffarea : 0;
+    }
+
+    // how near a human teammate must be to count as already looking after it
+    static float aihelparea(bomberstate::flag &f, int team)
+    {
+        float buff = aibuffarea(f, team);
+        return buff > 0 ? max(buff, bomberarea) : enttype[AFFINITY].radius*4;
+    }
+
     void aifind(gameent *d, ai::aistate &b, vector<ai::interest> &interests)
     {
         vec pos = d->feetpos();
@@ -753,7 +752,7 @@ namespace bomber
             {
                 gameent *e = NULL;
                 int numdyns = game::numdynents();
-                float mindist = enttype[AFFINITY].radius*4; mindist *= mindist;
+                float mindist = aihelparea(f, d->team); mindist *= mindist;
                 loopi(numdyns) if((e = (gameent *)game::iterdynents(i)) && !e->ai && e->state == CS_ALIVE && d->team == e->team)
                 {
                     if(targets.find(e->clientnum) < 0 && (f.owner == e || e->feetpos().squaredist(f.pos()) <= mindist))
@@ -783,7 +782,7 @@ namespace bomber
                     n.node = ai::closestwaypoint(f.pos(), ai::CLOSEDIST, true);
                     n.target = j;
                     n.targtype = ai::AI_T_AFFINITY;
-                    n.score = pos.squaredist(f.pos())/(!regen ? 100.f : 1.f);
+                    n.setscore(pos.dist(f.pos()), G(aigoalobjective)/ai::objectivefocus(d)*(!regen ? G(aigoalheal) : 1.f));
                     n.tolerance = f.team != d->team ? 0.5f : 0.25f;
                     n.team = true;
                     n.acttype = ai::AI_A_PROTECT;
@@ -798,7 +797,7 @@ namespace bomber
                     n.node = ai::closestwaypoint(f.pos(), ai::CLOSEDIST, true);
                     n.target = j;
                     n.targtype = ai::AI_T_AFFINITY;
-                    n.score = pos.squaredist(f.pos());
+                    n.setscore(pos.dist(f.pos()), G(aigoalobjective)/ai::objectivefocus(d));
                     n.tolerance = 0.5f;
                     n.team = true;
                 }
@@ -814,7 +813,7 @@ namespace bomber
                         n.node = t->lastnode;
                         n.target = t->clientnum;
                         n.targtype = ai::AI_T_ACTOR;
-                        n.score = d->o.squaredist(t->o);
+                        n.setscore(d->o.dist(t->o), G(aigoalobjective)/ai::objectivefocus(d));
                         n.tolerance = 0.5f;
                         n.team = team;
                         if(team) n.acttype = ai::AI_A_PROTECT;
@@ -847,7 +846,7 @@ namespace bomber
                         ai::checkothers(targets, d, ai::AI_S_DEFEND, ai::AI_T_AFFINITY, b.target, d->actortype < A_ENEMY);
                         gameent *e = NULL;
                         int numdyns = game::numdynents();
-                        float mindist = enttype[AFFINITY].radius*4; mindist *= mindist;
+                        float mindist = aihelparea(f, d->team); mindist *= mindist;
                         loopi(numdyns) if((e = (gameent *)game::iterdynents(i)) && !e->ai && e->state == CS_ALIVE && d->team == e->team)
                         {
                             if(targets.find(e->clientnum) < 0 && (f.owner == e || e->feetpos().squaredist(f.pos()) <= mindist))
@@ -871,7 +870,9 @@ namespace bomber
                     }
                 }
             }
-            return ai::defense(d, b, f.pos(), enttype[AFFINITY].radius, enttype[AFFINITY].radius*walk*8, walk);
+            // stand where the bomb is taken or scored, and keep within where the base buffs us when it does
+            float buff = aibuffarea(f, d->team);
+            return ai::defense(d, b, f.pos(), bomberarea, buff > 0 ? max(buff, bomberarea) : enttype[AFFINITY].radius*walk*8, walk);
         }
         return false;
     }
@@ -892,6 +893,24 @@ namespace bomber
             d->ai->spot = f.spawnloc;
         }
         d->ai->targnode = -1;
+        return true;
+    }
+
+    bool aitask(gameent *d, ai::aistate &b, vec &pos, float &radius)
+    { // where a bot taking the bomb, scoring it or guarding a base has to be, and how close counts, but not escorting or chasing a carrier
+        if(!st.flags.inrange(b.target)) return false;
+        bomberstate::flag &f = st.flags[b.target];
+        if(!f.enabled) return false;
+        if(isbomberaffinity(f))
+        {
+            if(f.owner) return false;
+            pos = f.pos();
+            radius = enttype[AFFINITY].radius;
+            return true;
+        }
+        if(hasaffinity(d) ? !isbombertarg(f, d->team) : b.type != ai::AI_S_DEFEND) return false;
+        pos = f.spawnloc;
+        radius = bomberarea;
         return true;
     }
 

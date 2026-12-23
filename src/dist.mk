@@ -2,9 +2,21 @@
 ifneq (,$(APPBRANCH))
 appbranch=$(APPBRANCH)
 else
-appbranch=stable
+appbranch=master
 endif
 appnamefull=$(shell sed -n 's/.define VERSION_NAME *"\([^"]*\)"/\1/p' engine/version.h)
+appauthors=$(shell sed -n 's/.define VERSION_AUTHORS *"\([^"]*\)".*/\1/p' engine/version.h)
+apppublisher=$(shell sed -n 's/.define VERSION_PUBLISHER *"\([^"]*\)"/\1/p' engine/version.h)
+appcopy=$(shell sed -n 's/.define VERSION_COPY *"\([^"]*\)"/\1/p' engine/version.h)
+appurl=$(shell sed -n 's/.define VERSION_URL *"\([^"]*\)"/\1/p' engine/version.h)
+apprdns=$(shell sed -n 's/.define VERSION_RDNS *"\([^"]*\)"/\1/p' engine/version.h)
+appuname=$(shell sed -n 's/.define VERSION_UNAME *"\([^"]*\)"/\1/p' engine/version.h)
+# a value as a sed replacement inside single quotes, as XML text, as a desktop entry value, as roff text, and as an NSIS string
+sedesc=$(subst ','\'',$(subst |,\|,$(subst &,\&,$(subst \,\\,$(1)))))
+xmlesc=$(subst >,&gt;,$(subst <,&lt;,$(subst &,&amp;,$(1))))
+deskesc=$(subst \,\\,$(1))
+roffesc=$(subst ",\[dq],$(subst \,\e,$(1)))
+nsiesc=$(subst ",$$\",$(subst $$,$$$$,$(1)))
 apprelease=$(shell sed -n 's/.define VERSION_RELEASE *"\([^"]*\)"/\1/p' engine/version.h)
 appvermaj=$(shell sed -n 's/.define VERSION_MAJOR \([0-9]*\)/\1/p' engine/version.h)
 appvermin=$(shell sed -n 's/.define VERSION_MINOR \([0-9]*\)/\1/p' engine/version.h)
@@ -20,26 +32,29 @@ zipname=$(appname)_$(appversion)_win.zip
 tarname=$(appname)_$(appversion)_nix.tar
 tarname-combined=$(appname)_$(appversion)_combined.tar
 
-torrent-trackers-url="udp://tracker.openbittorrent.com:80,udp://tracker.publicbt.com:80,udp://open.demonii.com:1337,udp://tracker.coppersurfer.tk:6969,udp://tracker.leechers-paradise.org:6969"
-torrent-webseed-baseurl="https://www.redeclipse.net/files/releases"
+torrent-trackers-url="udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce"
+torrent-webseed-baseurl="https://github.com/redeclipse/base/releases/download/v$(appversion)"
 
-DISTFILES=$(shell cd ../ && find . -not -iname . -not -iname *.lo -not -iname *.gch -not -iname *.o || echo "")
 CURL=curl --location --insecure --fail
+DISTBZIP2?=bzip2
 
 ../$(dirname):
 	rm -rfv $@
-	tar --exclude=.git --exclude=$(dirname) \
-		-cf - $(DISTFILES:%=../%) | (mkdir $@/; cd $@/ ; tar -xpf -)
+	mkdir $@
+	tar -C .. --exclude=.git --exclude=./$(dirname) --exclude=./$(dirname-win) \
+		--exclude='*.lo' --exclude='*.gch' --exclude='*.o' -cf - . | tar -xpf - -C $@
 	echo $(appbranch) > $@/branch.txt
-	$(CURL) $(appfiles)/base.txt --output $@/version.txt
-	$(CURL) $(appfiles)/bins.txt --output $@/bin/version.txt
-	for i in `curl --silent --location --insecure --fail $(appfiles)/mods.txt`; do if [ "$${i}" != "base" ]; then mkdir -p $@/data/$${i}; $(CURL) $(appfiles)/$${i}.txt --output $@/data/$${i}/version.txt; fi; done
+ifneq (,$(DISTBINS))
+	unzip -o $(DISTBINS)/windows.zip -d $@
+	tar --gzip --extract --verbose --overwrite --file=$(DISTBINS)/linux.tar.gz --directory=$@
+else
 	$(CURL) $(appfiles)/windows.zip --output windows.zip
 	unzip -o windows.zip -d $@
 	rm -fv windows.zip
 	$(CURL) $(appfiles)/linux.tar.gz --output linux.tar.gz
 	tar --gzip --extract --verbose --overwrite --file=linux.tar.gz --directory=$@
 	rm -fv linux.tar.gz
+endif
 	$(MAKE) -C $@/src clean
 	$(MAKE) -C $@/src/enet clean
 
@@ -75,7 +90,7 @@ distdir-win: ../$(dirname-win)
 dist-gz: ../$(tarname).gz
 
 ../$(tarname).bz2: ../$(tarname)
-	bzip2 -c < $< > $@
+	$(DISTBZIP2) -c < $< > $@
 	rm -fv ../$(tarname)
 
 dist-bz2: ../$(tarname).bz2
@@ -95,7 +110,7 @@ dist-xz: ../$(tarname).xz
 dist-gz-combined: ../$(tarname-combined).gz
 
 ../$(tarname-combined).bz2: ../$(tarname-combined)
-	bzip2 -c < $< > $@
+	$(DISTBZIP2) -c < $< > $@
 	rm -fv ../$(tarname-combined)
 
 dist-bz2-combined: ../$(tarname-combined).bz2
@@ -109,9 +124,9 @@ dist-combined: ../$(tarname-combined).bz2
 dist-xz-combined: ../$(tarname-combined).xz
 
 ../$(exename): ../$(dirname-win)
-	sed "s/~REPVERSION~/$(appversion)/g;s/~REPOUTFILE~/$(exename)/g" $</src/install/win/$(appname).nsi > $</src/install/win/$(appname)_$(appversion).nsi
+	sed 's|~REPVERSION~|$(appversion)|g;s|~REPOUTFILE~|$(exename)|g;s|~REPNAME~|$(call sedesc,$(call nsiesc,$(appnamefull)))|g;s|~REPUNAME~|$(call sedesc,$(call nsiesc,$(appuname)))|g;s|~REPAUTHORS~|$(call sedesc,$(call nsiesc,$(appauthors)))|g;s|~REPPUBLISHER~|$(call sedesc,$(call nsiesc,$(apppublisher)))|g;s|~REPCOPY~|$(call sedesc,$(call nsiesc,$(appcopy)))|g;s|~REPURL~|$(call sedesc,$(call nsiesc,$(appurl)))|g' $</src/install/win/$(appname).nsi > $</src/install/win/$(appname)_$(appversion).nsi
 	cat $</src/install/win/$(appname)_$(appversion).nsi
-	makensis -V4 $</src/install/win/$(appname)_$(appversion).nsi
+	makensis -V4 -INPUTCHARSET UTF8 $</src/install/win/$(appname)_$(appversion).nsi
 	$(MV) $</src/install/win/$(exename) ../
 	rm -fv $</src/install/win/$(appname)_$(appversion).nsi
 	rm -rfv ../$(dirname-win)
@@ -133,7 +148,7 @@ dist: dist-clean dist-bz2 dist-bz2-combined dist-win dist-zip
 		-a $(torrent-trackers-url) \
 		-w $(torrent-webseed-baseurl)/$(tarname).bz2 \
 		-n $(tarname).bz2 \
-		-c "Red Eclipse v$(appversion) ($(apprelease)) GNU/Linux" \
+		-c "$(appnamefull) v$(appversion) ($(apprelease)) GNU/Linux" \
 		$(tarname).bz2
 
 dist-torrent-nix: ../$(tarname).bz2.torrent
@@ -189,13 +204,13 @@ dist-clean: dist-mostlyclean
 	rm -fv ../$(tarname-combined)*
 	rm -fv ../$(exename)*
 
-../doc/tessfont.txt: ../doc/man/tessfont.1
+doc/tessfont.txt: doc/man/tessfont.1
 	scripts/tessfont-txt $< $@
 
-tessfont-txt: ../doc/tessfont.txt
+tessfont-txt: doc/tessfont.txt
 
-../doc/examples/servinit.cfg: ../config/usage.cfg install-server
+doc/examples/servinit.cfg: ../config/usage.cfg install-server
 	scripts/servinit-defaults $@
 	scripts/servinit-comments $< $@
 
-update-servinit: ../doc/examples/servinit.cfg
+update-servinit: doc/examples/servinit.cfg

@@ -4,7 +4,7 @@
 #include "engine.h"
 
 #define VERSION_GAMEID "fps"
-#define VERSION_GAME 282
+#define VERSION_GAME 299
 #define VERSION_DEMOMAGIC "RED_ECLIPSE_DEMO"
 
 #define MAXAI 256
@@ -66,7 +66,7 @@ enum { CAMERA_F_STATIC = 0, CAMERA_F_MAX, CAMERA_F_ALL = (1<<CAMERA_F_STATIC)};
 enum { CP_RESPAWN = 0, CP_START, CP_FINISH, CP_LAST, CP_MAX, CP_ALL = (1<<CP_RESPAWN)|(1<<CP_START)|(1<<CP_FINISH)|(1<<CP_LAST) };
 
 enum { TELE_NOAFFIN = 0, TELE_MAX };
-enum { MDLF_HIDE = 0, MDLF_NOCLIP, MDLF_NOSHADOW, MDLF_NOTRIGCOL, MDLF_MAX };
+enum { MDLF_HIDE = 0, MDLF_NOCLIP, MDLF_NOSHADOW, MDLF_NOTRIGCOL, MDLF_FULLBRIGHT, MDLF_NOLOD, MDLF_ONLYSHADOW, MDLF_STATICSHADOW, MDLF_MAX };
 
 struct enttypes
 {
@@ -90,10 +90,10 @@ extern const enttypes enttype[] = {
                 "light",        "Light",            { "radius", "red", "green", "blue", "flare", "fscale", "flags", "palette", "palindex", "modes", "muts", "variant", "fxlevel"  }
     },
     {
-        MAPMODEL,       1,          58,     0,      EU_NONE,    22,             8,          13,         -1,     15,     16,         1,          2,
+        MAPMODEL,       1,          58,     0,      EU_NONE,    23,             8,          13,         -1,     15,     16,         1,          2,
             (1<<TRIGGER)|(1<<RAIL), (1<<TRIGGER), 0,
             false,  false,  false,      false,      false,
-                "mapmodel",     "Map Model",        { "type", "yaw", "pitch", "roll", "blend", "scale", "flags", "colour", "palette", "palindex", "spinyaw", "spinpitch", "spinroll", "modes", "muts", "variant", "fxlevel", "lodoff", "anim", "aspeed", "aoffset", "shadowdist" }
+                "mapmodel",     "Map Model",        { "type", "yaw", "pitch", "roll", "blend", "scale", "flags", "colour", "palette", "palindex", "spinyaw", "spinpitch", "spinroll", "modes", "muts", "variant", "fxlevel", "lodscale", "anim", "aspeed", "aoffset", "shadowdist", "windscale" }
     },
     {
         PLAYERSTART,    1,          59,     0,      EU_NONE,    7,              -1,         3,          5,      6,      -1,         1,          2,
@@ -110,12 +110,12 @@ extern const enttypes enttype[] = {
                 "envmap",       "Envrionment Map",  { "radius", "size", "blur" }
     },
     {
-        PARTICLES,      1,          59,     0,      EU_NONE,    19,             -1,         13,         -1,     15,     16,         -1,         -1,
+        PARTICLES,      1,          59,     0,      EU_NONE,    23,             -1,         13,         -1,     15,     16,         -1,         -1,
             (1<<TELEPORT)|(1<<TRIGGER)|(1<<PUSHER)|(1<<PLAYERSTART)|(1<<CHECKPOINT)|(1<<RAIL),
             (1<<TRIGGER)|(1<<PUSHER)|(1<<PLAYERSTART)|(1<<CHECKPOINT),
             0,
             false,  false,  false,      false,      false,
-                "particles",    "Particles",        { "type", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "millis", "modes", "muts", "variant", "fxlevel", "hintcolour", "hintblend" }
+                "particles",    "Particles",        { "type", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "millis", "modes", "muts", "variant", "fxlevel", "hintcolour", "hintblend", "hazerefract", "hazescale", "hazescrollx", "hazescrolly" }
     },
     {
         MAPSOUND,       1,          58,     0,      EU_NONE,    12,             -1,         7,          -1,     9,      -1,         -1,         -1,
@@ -167,10 +167,10 @@ extern const enttypes enttype[] = {
                 "physics",      "Physics",          { "type", "value", "width", "length", "height", "falloff", "modes", "muts", "variant" }
     },
     {
-        WORLDCOL,       1,          282,    0,      EU_NONE,    6,              -1,          3,         -1,     5,      -1,             -1,         -1,
+        WORLDCOL,       1,          282,    0,      EU_NONE,    7,              -1,          4,         -1,     6,      -1,             -1,         -1,
             (1<<LIGHT), 0, 0,
             false,  false,  false,      false,      false,
-                "worldcol",    "World Colour",      { "type", "flags", "value", "modes", "muts", "variant" }
+                "worldcol",    "World Colour",      { "type", "flags", "value", "select", "modes", "muts", "variant" }
     },
     {
         WEAPON,         2,          59,     16,     EU_ITEM,    6,              -1,         2,          4,      5,      -1,             -1,         -1,
@@ -212,10 +212,10 @@ extern const enttypes enttype[] = {
                 "pusher",       "Pusher",           { "yaw", "pitch", "force", "maxrad", "minrad", "type", "modes", "muts", "id", "variant", "sdelay" }
     },
     {
-        AFFINITY,       1,          48,     32,     EU_NONE,    7,              -1,         3,          5,      6,      -1,             1,          2,
+        AFFINITY,       1,          48,     32,     EU_NONE,    8,              -1,         3,          5,      6,      -1,             1,          2,
             0, 0, 0,
-            false,  false,  false,      false,      false,
-                "affinity",     "Affinity",         { "team", "yaw", "pitch", "modes", "muts", "id", "variant" }
+            false,  true,   false,      true,       false,
+                "affinity",     "Affinity",         { "team", "yaw", "pitch", "modes", "muts", "id", "variant", "name" }
     },
     {
         CHECKPOINT,     1,          48,     16,     EU_AUTO,    8,              -1,         3,          5,      7,      -1,             1,          2,
@@ -253,21 +253,39 @@ namespace entities
 }
 #endif
 #define isent(a) (a >= NOTUSED && a < MAXENTTYPES)
-
-#define MAXNAMELEN 24
+#define AFFINITYCARRYMAX 8 // the most objectives a carrier's ring shifts between the colours of
 
 #define SAY_ENUM(en, um) en(um, Message, MESSAGE, 1<<0) en(um, Action, ACTION, 1<<1) en(um, Team, TEAM, 1<<2) en(um, Whisper, WHISPER, 1<<3)
 ENUM_ALN(SAY);
+#define SAY_ACCOUNT (1<<8) // in N_BRIDGETEXT: the handle is the bridged sender's own account, not the bridge's
 
-#define PRIV_ENUM(en, um) \
-    en(um, None, NONE) en(um, Player, PLAYER) en(um, Supporter, SUPPORTER) en(um, Moderator, MODERATOR) \
-    en(um, Administrator, ADMINISTRATOR) en(um, Developer, DEVELOPER) en(um, Creator, CREATOR) en(um, Max, MAX)
-ENUM_DLN(PRIV);
-ENUM_VAR(PRIV_START, PRIV_PLAYER);
-ENUM_VAR(PRIV_ELEVATED, PRIV_MODERATOR);
-ENUM_VAR(PRIV_LAST, PRIV_CREATOR);
-ENUM_VAR(PRIV_TYPE, 0xFF);
-ENUM_VAR(PRIV_LOCAL, 1<<8);
+// a map's name is a path below maps/, so it may not climb out of it or name a place of its own
+static inline bool validmapname(const char *s)
+{
+    return s && *s && *s != '/' && !strchr(s, '\\') && !strchr(s, ':') && !strstr(s, "..");
+}
+
+// cuts a chat message to fit messagelength as copystring would, ending it with ... so the cut shows; true when it was cut
+static inline bool cutmessage(char *s, int len)
+{
+    if(len < 4 || (int)strlen(s) < len) return false;
+    memcpy(&s[len-4], "...", 3);
+    s[len-1] = '\0';
+    return true;
+}
+
+// these mirror ipinfo's types, flags and sources for scripts
+#define CONTROL_ENUM(en, um) \
+    en(um, Allow, ALLOW) en(um, Ban, BAN) en(um, Mute, MUTE) en(um, Limit, LIMIT) en(um, Except, EXCEPT) en(um, Max, MAX)
+ENUM_DLN(CONTROL);
+
+#define CSCOPE_ENUM(en, um) \
+    en(um, Temporary, TEMPORARY) en(um, Automatic, INTERNAL) en(um, Local, LOCAL) en(um, Global, GLOBAL) en(um, Max, MAX)
+ENUM_DLN(CSCOPE);
+
+#define CSRC_ENUM(en, um) \
+    en(um, Server, SERVER) en(um, Player, PLAYER) en(um, Automatic, AUTO) en(um, Master, MASTER) en(um, Max, MAX)
+ENUM_DLN(CSRC);
 
 #define MASTERMODE_ENUM(en, um) \
     en(um, Open, OPEN) en(um, Veto, VETO) en(um, Locked, LOCKED) en(um, Private, PRIVATE) en(um, Password, PASSWORD) en(um, Max, MAX)
@@ -282,7 +300,7 @@ ENUM_VAR(MASTERMODE_OPENSERV, (MASTERMODE_AUTOAPPROVE|(1<<MASTERMODE_OPEN)));
 #define SINFO_ENUM(en, um) \
     en(um, None, NONE) en(um, Status, STATUS) en(um, Name, NAME) en(um, Port, PORT) en(um, Query Port, QPORT) en(um, Description, DESC) \
     en(um, Mode, MODE) en(um, Mutators, MUTS) en(um, Map, MAP) en(um, Time, TIME) en(um, Num Players, NUMPLRS) en(um, Max Players, MAXPLRS) \
-    en(um, Ping, PING) en(um, Priority, PRIO) en(um, Max, MAX)
+    en(um, Ping, PING) en(um, Priority, PRIO) en(um, Version, VERSION) en(um, Max, MAX)
 ENUM_DLN(SINFO);
 
 #define SSTAT_ENUM(en, um) \
@@ -324,9 +342,9 @@ ENUM_VAR(IM_T_ROLLER, (1<<IM_T_JUMP)|(1<<IM_T_WALLRUN)|(1<<IM_T_VAULT));
 #define SPHY_ENUM(en, um) \
     en(um, Jump, JUMP) en(um, Boost, BOOST) en(um, Dash, DASH) en(um, Slide, SLIDE) en(um, Launch, LAUNCH) en(um, Melee, MELEE) en(um, Kick, KICK) en(um, Grab, GRAB) \
     en(um, Wallrun, WALLRUN) en(um, Vault, VAULT) en(um, Pound, POUND) en(um, Material, MATERIAL) en(um, Prize, PRIZE) en(um, Switch, SWITCH) en(um, Extinguish, EXTINGUISH) \
-    en(um, Buff, BUFF) en(um, Hacked, HACKED) en(um, Max, MAX)
+    en(um, Buff, BUFF) en(um, Hacked, HACKED) en(um, Arm, ARM) en(um, Evade, EVADE) en(um, Lock, LOCK) en(um, Spot, SPOT) en(um, Max, MAX)
 ENUM_DLN(SPHY);
-ENUM_VAR(SPHY_SERVER, (1<<SPHY_EXTINGUISH)|(1<<SPHY_BUFF)|(1<<SPHY_HACKED));
+ENUM_VAR(SPHY_SERVER, (1<<SPHY_EXTINGUISH)|(1<<SPHY_BUFF)|(1<<SPHY_HACKED)|(1<<SPHY_ARM));
 
 #define CROUCHLOW 0.7f
 #define CROUCHHIGH 0.9f
@@ -355,6 +373,7 @@ enum
     ANIM_ZAPPER, ANIM_ZAPPER_PRIMARY, ANIM_ZAPPER_SECONDARY, ANIM_ZAPPER_RELOAD, ANIM_ZAPPER_POWER, ANIM_ZAPPER_ZOOM,
     ANIM_RIFLE, ANIM_RIFLE_PRIMARY, ANIM_RIFLE_SECONDARY, ANIM_RIFLE_RELOAD, ANIM_RIFLE_POWER, ANIM_RIFLE_ZOOM,
     ANIM_CORRODER, ANIM_CORRODER_PRIMARY, ANIM_CORRODER_SECONDARY, ANIM_CORRODER_RELOAD, ANIM_CORRODER_POWER, ANIM_CORRODER_ZOOM,
+    ANIM_TRIDENT, ANIM_TRIDENT_PRIMARY, ANIM_TRIDENT_SECONDARY, ANIM_TRIDENT_RELOAD, ANIM_TRIDENT_POWER, ANIM_TRIDENT_ZOOM,
     ANIM_GRENADE, ANIM_GRENADE_PRIMARY, ANIM_GRENADE_SECONDARY, ANIM_GRENADE_RELOAD, ANIM_GRENADE_POWER, ANIM_GRENADE_ZOOM,
     ANIM_MINE, ANIM_MINE_PRIMARY, ANIM_MINE_SECONDARY, ANIM_MINE_RELOAD, ANIM_MINE_POWER, ANIM_MINE_ZOOM,
     ANIM_ROCKET, ANIM_ROCKET_PRIMARY, ANIM_ROCKET_SECONDARY, ANIM_ROCKET_RELOAD, ANIM_ROCKET_POWER, ANIM_ROCKET_ZOOM,
@@ -362,8 +381,16 @@ enum
     ANIM_JETSAW, ANIM_JETSAW_PRIMARY, ANIM_JETSAW_SECONDARY, ANIM_JETSAW_RELOAD, ANIM_JETSAW_POWER, ANIM_JETSAW_ZOOM,
     ANIM_ECLIPSE, ANIM_ECLIPSE_PRIMARY, ANIM_ECLIPSE_SECONDARY, ANIM_ECLIPSE_RELOAD, ANIM_ECLIPSE_POWER, ANIM_ECLIPSE_ZOOM,
     ANIM_SWITCH, ANIM_USE, ANIM_SPRINT,
+    ANIM_EMOTE_WAVE, ANIM_EMOTE_SHRUG, ANIM_EMOTE_NEKO, ANIM_EMOTE_POINT, ANIM_EMOTE_WAG,
+    ANIM_EMOTE_HEADBANG, ANIM_EMOTE_JUMP, ANIM_EMOTE_GUITAR, ANIM_EMOTE_CLAP, ANIM_EMOTE_PUNCH, ANIM_EMOTE_STOMP, ANIM_EMOTE_HANDS, ANIM_EMOTE_SPIN,
+    ANIM_EMOTE_DRUM, ANIM_EMOTE_MARCH, ANIM_EMOTE_TWIST,
+    ANIM_EMOTE_TAP, ANIM_EMOTE_SNAP, ANIM_EMOTE_LIGHTER, ANIM_EMOTE_NOD, ANIM_EMOTE_LOOK,
     ANIM_MAX
 };
+
+#define EMOTE_ANIM ANIM_EMOTE_WAVE // emotes are the emote animations in order, from this one
+#define EMOTE_MAX (ANIM_EMOTE_LOOK-EMOTE_ANIM+1)
+#define EMOTE_LENGTH 4000 // used when the player model's emote animation length is unknown
 
 #define RESIDUALS \
     RESIDUAL(burn, BURN, BURN); \
@@ -381,10 +408,12 @@ enum
     en(um, MULTI, um##_MKILL1|um##_MKILL2|um##_MKILL3)
 ENUM_AL(FRAG);
 
+enum { SNAPSHOT_FIRST = 1<<0, SNAPSHOT_LAST = 1<<1, SNAPSHOT_ABORT = 1<<2 };
+
 enum
 {
     SENDMAP_MPZ = 0, SENDMAP_CFG, SENDMAP_PNG, SENDMAP_TXT, SENDMAP_GAME, SENDMAP_WPT = SENDMAP_GAME, SENDMAP_MAX,
-    SENDMAP_MIN = SENDMAP_PNG, SENDMAP_HAS = SENDMAP_MIN+1, SENDMAP_EDIT = SENDMAP_CFG+1, SENDMAP_ALL = SENDMAP_MAX-1
+    SENDMAP_HAS = SENDMAP_CFG+1, SENDMAP_EDIT = SENDMAP_CFG+1, SENDMAP_ALL = SENDMAP_MAX-1 // a map needs only its .mpz and .cfg
 };
 #ifdef CPP_GAME_SERVER
 extern const char * const sendmaptypes[SENDMAP_MAX] = { "mpz", "cfg", "png", "txt", "wpt" };
@@ -426,6 +455,14 @@ extern const char * const sendmaptypes[SENDMAP_MAX];
 #define PRCOMMANDM(name, fmt, args, body) PRCOMMANDMK(name, fmt, args, body,)
 #endif
 
+#define CTONE_ENUM(en, um) \
+    en(um, Team, TEAM) en(um, Body, BODY) en(um, Accent, ACCENT) en(um, Combined, COMBINED) \
+    en(um, Body Team, BODY_TEAM) en(um, Body Alone, BODY_ALONE) en(um, Body Mix, BODY_MIX) en(um, Body Team Mix, BODY_TEAM_MIX) en(um, Body Alone Mix, BODY_ALONE_MIX) \
+    en(um, Accent Team, ACCENT_TEAM) en(um, Accent Alone, ACCENT_ALONE) en(um, Accent Mix, ACCENT_MIX) en(um, Accent Team Mix, ACCENT_TEAM_MIX) en(um, Accent Alone Mix, ACCENT_ALONE_MIX) \
+    en(um, Combined Team, COMBINED_TEAM) en(um, Combined Alone, COMBINED_ALONE) en(um, Combined Mix, COMBINED_MIX) en(um, Combined Team Mix, COMBINED_TEAM_MIX) en(um, Combined Alone Mix, COMBINED_ALONE_MIX) \
+    en(um, Maximum, MAX)
+ENUM_DLN(CTONE);
+
 #include "gamemode.h"
 #include "weapons.h"
 
@@ -435,19 +472,21 @@ enum
     N_CONNECT = 0, N_SERVERINIT, N_WELCOME, N_CLIENTINIT, N_POS, N_SPHY, N_TEXT, N_COMMAND, N_GAMELOG, N_DISCONNECT,
     N_SHOOT, N_DESTROY, N_STICKY, N_SUICIDE, N_DIED, N_POINTS,
     N_DAMAGE, N_BURNRES, N_BLEEDRES, N_SHOCKRES, N_CORRODERES,
-    N_SHOTFX, N_LOADOUT, N_TRYSPAWN, N_SPAWNSTATE, N_SPAWN, N_WEAPDROP, N_WEAPSELECT, N_WEAPCOOK,
+    N_SHOTFX, N_LOADOUT, N_TRYSPAWN, N_SPAWNSTATE, N_SPAWN, N_WEAPDROP, N_WEAPSELECT, N_WEAPCOOK, N_WEAPAMMO,
     N_MAPCHANGE, N_MAPVOTE, N_CLEARVOTE, N_CHECKPOINT, N_ITEMSPAWN, N_ITEMUSE, N_TRIGGER, N_EXECLINK,
     N_PING, N_PONG, N_CLIENTPING, N_TICK, N_ITEMACC, N_SERVMSG, N_GETGAMEINFO, N_GAMEINFO, N_GAMESERVINFO, N_ATTRMAP, N_RESUME,
     N_EDITMODE, N_EDITENT, N_EDITLINK, N_EDITVAR, N_EDITF, N_EDITT, N_EDITM, N_FLIP,
     N_COPY, N_PASTE, N_ROTATE, N_REPLACE, N_DELCUBE,
-    N_CALCLIGHT, N_REMIP, N_EDITVSLOT, N_UNDO, N_REDO, N_CLIPBOARD, N_NEWMAP,
-    N_GETMAP, N_SENDMAP, N_FAILMAP, N_SENDMAPFILE,
+    N_CALCLIGHT, N_REMIP, N_EDITVSLOT, N_UNDO, N_REDO, N_CLIPBOARD, N_NEWMAP, N_EDITBLEND, N_EDITPAINT,
+    N_EDITBLOCK, N_SHRINKMAP, N_COMPACTVSLOTS, N_FIXINSIDEFACES, N_PRUNEBLENDMAP,
+    N_GETMAP, N_SENDMAP, N_FAILMAP, N_SENDMAPFILE, N_SNAPSHOT, N_SNAPSHOTDATA,
     N_MASTERMODE, N_ADDCONTROL, N_CLRCONTROL, N_CURRENTPRIV, N_SPECTATOR, N_WAITING, N_SETPRIV, N_SETTEAM, N_ADDPRIV,
     N_SETUPAFFIN, N_INFOAFFIN, N_MOVEAFFIN,
     N_TAKEAFFIN, N_RETURNAFFIN, N_RESETAFFIN, N_DROPAFFIN, N_SCOREAFFIN, N_INITAFFIN, N_SCORE,
     N_LISTDEMOS, N_SENDDEMOLIST, N_GETDEMO, N_SENDDEMO, N_DEMOREADY, N_DEMOPLAYBACK, N_RECORDDEMO, N_STOPDEMO, N_CLEARDEMOS,
     N_CLIENT, N_RELOAD, N_REGEN, N_INITAI, N_MAPCRC,
-    N_SETPLAYERINFO, N_SWITCHTEAM, N_AUTHTRY, N_AUTHCHAL, N_AUTHANS, N_QUEUEPOS, N_STEAMCHAL, N_STEAMANS, N_STEAMFAIL,
+    N_SETPLAYERINFO, N_SWITCHTEAM, N_AUTHTRY, N_AUTHCHAL, N_AUTHANS, N_QUEUEPOS, N_STEAMCHAL, N_STEAMANS, N_STEAMFAIL, N_EMOTE,
+    N_GETCONTROLS, N_CONTROLS, N_DELCONTROL, N_BRIDGETEXT,
     NUMMSG
 };
 
@@ -466,13 +505,14 @@ char msgsizelookup(int msg)
         N_CONNECT, 0, N_SERVERINIT, 0, N_WELCOME, 0, N_CLIENTINIT, 0, N_POS, 0, N_SPHY, 0, N_TEXT, 0, N_COMMAND, 0, N_GAMELOG, 0, N_DISCONNECT, 3,
         N_SHOOT, 0, N_DESTROY, 0, N_STICKY, 0, N_SUICIDE, 4, N_DIED, 0, N_POINTS, 5,
         N_DAMAGE, 16, N_BURNRES, 0, N_BLEEDRES, 0, N_SHOCKRES, 0, N_CORRODERES, 0,
-        N_SHOTFX, 0, N_LOADOUT, 0, N_TRYSPAWN, 2, N_SPAWNSTATE, 0, N_SPAWN, 0, N_WEAPDROP, 0, N_WEAPSELECT, 0, N_WEAPCOOK, 0,
+        N_SHOTFX, 0, N_LOADOUT, 0, N_TRYSPAWN, 2, N_SPAWNSTATE, 0, N_SPAWN, 0, N_WEAPDROP, 0, N_WEAPSELECT, 0, N_WEAPCOOK, 0, N_WEAPAMMO, 5,
         N_MAPCHANGE, 0, N_MAPVOTE, 0, N_CLEARVOTE, 0, N_CHECKPOINT, 0, N_ITEMSPAWN, 4, N_ITEMUSE, 0, N_TRIGGER, 0, N_EXECLINK, 3,
         N_PING, 2, N_PONG, 2, N_CLIENTPING, 2, N_TICK, 5, N_ITEMACC, 0, N_SERVMSG, 0, N_GETGAMEINFO, 0, N_GAMEINFO, 0, N_GAMESERVINFO, 2, N_ATTRMAP, 0, N_RESUME, 0,
         N_EDITMODE, 2, N_EDITENT, 0, N_EDITLINK, 4, N_EDITVAR, 0, N_EDITF, 16, N_EDITT, 16, N_EDITM, 17, N_FLIP, 14,
         N_COPY, 14, N_PASTE, 14, N_ROTATE, 15, N_REPLACE, 17, N_DELCUBE, 14,
-        N_CALCLIGHT, 1, N_REMIP, 1, N_EDITVSLOT, 16, N_UNDO, 0, N_REDO, 0, N_CLIPBOARD, 0, N_NEWMAP, 0,
-        N_GETMAP, 0, N_SENDMAP, 0, N_FAILMAP, 0, N_SENDMAPFILE, 0,
+        N_CALCLIGHT, 1, N_REMIP, 1, N_EDITVSLOT, 16, N_UNDO, 0, N_REDO, 0, N_CLIPBOARD, 0, N_NEWMAP, 0, N_EDITBLEND, 1+BLENDEDIT_ARGS, N_EDITPAINT, 0,
+        N_EDITBLOCK, 0, N_SHRINKMAP, 1, N_COMPACTVSLOTS, 2, N_FIXINSIDEFACES, 2, N_PRUNEBLENDMAP, 1,
+        N_GETMAP, 0, N_SENDMAP, 0, N_FAILMAP, 0, N_SENDMAPFILE, 0, N_SNAPSHOT, 0, N_SNAPSHOTDATA, 0,
         N_MASTERMODE, 0, N_ADDCONTROL, 0, N_CLRCONTROL, 2, N_CURRENTPRIV, 3, N_SPECTATOR, 3, N_WAITING, 2, N_SETPRIV, 0, N_SETTEAM, 0, N_ADDPRIV, 0,
         N_SETUPAFFIN, 0, N_INFOAFFIN, 0, N_MOVEAFFIN, 0,
         N_TAKEAFFIN, 0, N_RETURNAFFIN, 0, N_RESETAFFIN, 0, N_DROPAFFIN, 0, N_SCOREAFFIN, 0, N_INITAFFIN, 0, N_SCORE, 0,
@@ -480,7 +520,8 @@ char msgsizelookup(int msg)
         N_DEMOPLAYBACK, 3, N_RECORDDEMO, 2, N_STOPDEMO, 1, N_CLEARDEMOS, 2,
         N_CLIENT, 0, N_RELOAD, 0, N_REGEN, 0, N_INITAI, 0, N_MAPCRC, 0,
         N_SETPLAYERINFO, 0, N_SWITCHTEAM, 0, N_AUTHTRY, 0, N_AUTHCHAL, 0, N_AUTHANS, 0, N_QUEUEPOS, 0,
-        N_STEAMCHAL, 0, N_STEAMANS, 0, N_STEAMFAIL, 0,
+        N_STEAMCHAL, 0, N_STEAMANS, 0, N_STEAMFAIL, 0, N_EMOTE, 3,
+        N_GETCONTROLS, 1, N_CONTROLS, 0, N_DELCONTROL, 2, N_BRIDGETEXT, 0,
         -1
     };
     static int sizetable[NUMMSG] = { -1 };
@@ -506,6 +547,46 @@ struct demoheader
 #ifndef CPP_GAME_SERVER
 #include "ai.h"
 #endif
+
+// what a map edit costs against the server's editcost, the same on the client that paces its edits and the server that
+// counts them: a cube costs 1, so an edit over a selection costs its cells, or the grid 1 cubes it covers for one that copies
+// what is under them, a packed edit its
+// unpacked bytes over those of one packed cube, and a command that goes over the whole map a second of editcost; applying an
+// entity or link edit takes about as long as pasting a cube, and a map variable a few hundred (fog took 0.48 ms), as receivers
+// put off the work a variable's change hook does, such as loading a skybox or rebuilding the world, to once a second
+#define EDITCOST_ENT 1
+#define EDITCOST_VAR 256
+static inline int64_t editpackedcost(int len) { return max((int64_t(len) + PACKEDIT_CUBELEN - 1) / PACKEDIT_CUBELEN, int64_t(1)); }
+#define EDITCOST_MIN 65536 // the least editcost counts as, so a variable or the largest packed part fits in what can be saved up
+static inline int64_t editcostrate() { return G(editcost) ? max(int64_t(G(editcost)), int64_t(EDITCOST_MIN)) : 0; }
+static inline int64_t editmapcost() { return max(editcostrate(), int64_t(1)); }
+#define EDITCOST_MAXSIDE (1<<16) // the most cubes a selection can span on a side, the width of the largest map at grid 1
+// a selection costs its cells, so blocking out at a coarse grid stays cheap; a deep edit (copy, flip or rotate) copies
+// everything under its cells, so it costs the grid 1 cubes it covers, up to the whole map, the most receivers can be made to
+// go over; each side is capped at the largest map before they are multiplied so it never wraps, and a grid that isn't a
+// power of two up to that width costs the whole map
+static inline int64_t editselcost(int sx, int sy, int sz, int grid, bool deep)
+{
+    if(grid <= 0 || grid > EDITCOST_MAXSIDE || (grid & (grid - 1))) return editmapcost();
+    if(sx <= 0 || sy <= 0 || sz <= 0) return 1;
+    int scale = deep ? grid : 1;
+    int64_t cost = min(int64_t(sx) * scale, int64_t(EDITCOST_MAXSIDE)) * min(int64_t(sy) * scale, int64_t(EDITCOST_MAXSIDE)) * min(int64_t(sz) * scale, int64_t(EDITCOST_MAXSIDE));
+    return deep ? min(cost, editmapcost()) : cost;
+}
+// a blend edit over the whole map costs as such a command does, and one over a selection the blendmap samples its box spans on
+// each side, as receivers walk it whatever grid was sent; the box is clamped to the largest map and an empty or inverted side
+// still counts its span, and no box costs more than the whole map, which is the most receivers can be made to go over
+static inline int64_t editblendcost(const int *args)
+{
+    if(args[0] != BLENDEDIT_CLEARSEL && args[0] != BLENDEDIT_INVERTSEL) return editmapcost();
+    int64_t cost = 1;
+    loopi(3)
+    {
+        int lo = clamp(args[1+i], 0, EDITCOST_MAXSIDE), hi = clamp(args[4+i], 0, EDITCOST_MAXSIDE);
+        cost *= max(abs(hi - lo)>>BM_SCALE, 1);
+    }
+    return min(cost, editmapcost());
+}
 
 template<class T>
 static inline void adjustscaled(T &n, T &d, int s)
@@ -706,7 +787,7 @@ struct clientstate
 {
     int health, colours[2], model, checkpointspawn;
     int weapselect, weapammo[W_MAX][W_A_MAX], weapload[W_MAX][W_A_MAX], weapent[W_MAX], weapshot[W_MAX], weapstate[W_MAX], weapwait[W_MAX], weaptime[W_MAX], prevstate[W_MAX], prevtime[W_MAX];
-    int lastdeath, lastspawn, lastpain, lastregen, lastregenamt, lastbuff, lastshoot, lastcook, lastaffinity, lastres[W_R_MAX], lastrestime[W_R_MAX], lasthacker;
+    int lastdeath, lastspawn, lastpain, lastregen, lastregenamt, lastbuff, lastshoot, lastcook, lastaffinity, lastarm, lastres[W_R_MAX], lastrestime[W_R_MAX], lasthacker;
     int burntime, burndelay, burndamage, bleedtime, bleeddelay, bleeddamage, shocktime, shockdelay, shockdamage, shockstun, shockstuntime, corrodetime, corrodedelay, corrodedamage;
     float shockstunscale, shockstunfall;
     int actortype, spawnpoint, ownernum, skill, points, frags, deaths, totalpoints, totalfrags, totaldeaths, spree, lasttimeplayed, timeplayed, cpmillis, cptime, queuepos, hasprize;
@@ -715,7 +796,7 @@ struct clientstate
     vector<int> loadweap, lastweap, randweap, cpnodes;
     verinfo version;
 
-    clientstate() : model(-1), checkpointspawn(1), weapselect(W_CLAW), lastdeath(0), lastspawn(0), lastpain(0), lastregen(0), lastregenamt(0), lastbuff(0), lastshoot(0), lastcook(0), lastaffinity(0), lasthacker(-1),
+    clientstate() : model(-1), checkpointspawn(1), weapselect(W_CLAW), lastdeath(0), lastspawn(0), lastpain(0), lastregen(0), lastregenamt(0), lastbuff(0), lastshoot(0), lastcook(0), lastaffinity(0), lastarm(0), lasthacker(-1),
         actortype(A_PLAYER), spawnpoint(-1), ownernum(-1), skill(0), points(0), frags(0), deaths(0), totalpoints(0), totalfrags(0), totaldeaths(0), spree(0), lasttimeplayed(0), timeplayed(0),
         cpmillis(0), cptime(0), queuepos(-1), hasprize(0), quarantine(false)
     {
@@ -932,8 +1013,12 @@ struct clientstate
         if(!(A(actortype, abilities)&(WS(flags) ? (1<<A_A_SECONDARY) : (1<<A_A_PRIMARY)))) return false;
 
         if(weap == weapselect || weap == W_MELEE)
-            if(hasweap(weap, sweap) && getammo(weap, millis) >= (W2(weap, cooktime, WS(flags)) ? 1 : W2(weap, ammosub, WS(flags))) && weapwaited(weap, millis, W_S_INTERRUPT|skip))
+        { // weapons without a store can only be refilled by pickups, so they need ammo in every fire mode
+            int need = W2(weap, cooktime, WS(flags)) ? 1 : W2(weap, ammosub, WS(flags));
+            if(!W(weap, ammostore)) need = max(need, 1);
+            if(hasweap(weap, sweap) && getammo(weap, millis) >= need && weapwaited(weap, millis, W_S_INTERRUPT|skip))
                 return true;
+        }
         return false;
     }
 
@@ -1025,7 +1110,7 @@ struct clientstate
     {
         loopi(2) if(colours[i] < 0) colours[i] = rnd(0xFFFFFF);
         if(model < 0) model = rnd(PLAYERTYPES);
-        spree = lastdeath = lastpain = lastregen = lastregenamt = lastbuff = lastshoot = lastcook = lastaffinity = hasprize = 0;
+        spree = lastdeath = lastpain = lastregen = lastregenamt = lastbuff = lastshoot = lastcook = lastaffinity = lastarm = hasprize = 0;
         queuepos = lasthacker = -1;
         resetresidual();
     }
@@ -1191,6 +1276,18 @@ struct clientstate
     #define RESIDUAL(name, type, pulse) bool name##func(int millis, int len) { return len && lastres[W_R_##type] && millis-lastres[W_R_##type] <= len; }
     RESIDUALS
     #undef RESIDUAL
+
+    int residuals(int millis)
+    { // the residual effects on this actor now, as bits
+        int r = 0;
+        if(burnfunc(millis, burntime)) r |= WR(BURN);
+        if(bleedfunc(millis, bleedtime)) r |= WR(BLEED);
+        if(shockfunc(millis, shocktime)) r |= WR(SHOCK);
+        if(corrodefunc(millis, corrodetime)) r |= WR(CORRODE);
+        return r;
+    }
+
+    bool undoes(int millis, int weap, int flags) { return isweap(weap) && (WF(WK(flags), weap, residualundo, WS(flags))&residuals(millis)) != 0; } // a shot of this kind would put out something on this actor
 };
 
 
@@ -1312,13 +1409,18 @@ static const char * const animnames[] =
     "zapper", "zapper primary", "zapper secondary", "zapper reload", "zapper power", "zapper zoom",
     "rifle", "rifle primary", "rifle secondary", "rifle reload", "rifle power", "rifle zoom",
     "corroder", "corroder primary", "corroder secondary", "corroder reload", "corroder power", "corroder zoom",
+    "trident", "trident primary", "trident secondary", "trident reload", "trident power", "trident zoom",
     "grenade", "grenade primary", "grenade secondary", "grenade reload", "grenade power", "grenade zoom",
     "mine", "mine primary", "mine secondary", "mine reload", "mine power", "mine zoom",
     "rocket", "rocket primary", "rocket secondary", "rocket reload", "rocket power", "rocket zoom",
     "minigun", "minigun primary", "minigun secondary", "minigun reload", "minigun power", "minigun zoom",
     "jetsaw", "jetsaw primary", "jetsaw secondary", "jetsaw reload", "jetsaw power", "jetsaw zoom",
     "eclipse", "eclipse primary", "eclipse secondary", "eclipse reload", "eclipse power", "eclipse zoom",
-    "switch", "use", "sprint"
+    "switch", "use", "sprint",
+    "emote wave", "emote shrug", "emote neko", "emote point", "emote wag",
+    "emote headbang", "emote jump", "emote guitar", "emote clap", "emote punch", "emote stomp", "emote hands", "emote spin",
+    "emote drum", "emote march", "emote twist",
+    "emote tap", "emote snap", "emote lighter", "emote nod", "emote look",
     ""
 };
 
@@ -1358,11 +1460,11 @@ struct gameent : dynent, clientstate
 {
     editinfo *edit;
     ai::aiinfo *ai;
-    int team, clientnum, privilege, seqid[SEQ_MAX], lastnode, cplast, respawned, suicided, lastupdate, lastpredict, plag, ping, lastflag, totaldamage,
+    int team, clientnum, privilege, seqid[SEQ_MAX], lastnode, cplast, respawned, suicided, lastarmflash, lastevade, lockmillis, locktarget, lastlockfire, lastupdate, lastpredict, plag, ping, lastflag, totaldamage,
         actiontime[AC_MAX], impulse[IM_MAX], impulsetime[IM_T_MAX], smoothmillis, turnside, turnmillis[3], turntime[3], plchan[PLCHAN_MAX], wschan[WS_CHANS], sschan[2],
-        lasthit, lastteamhit, lastkill, lastattacker, lastpoints, quake, wasfiring, lastfoot, lastdir, sprinttime;
+        lasthit, lastteamhit, lastkill, lastattacker, lastpoints, quake, wasfiring, lastfoot, lastdir, sprinttime, emote, emotetime, emoteend;
     float deltayaw, deltapitch, newyaw, newpitch, stunscale, stungravity, turnangle[3], lastyaw, lastpitch;
-    bool action[AC_MAX], conopen, k_up, k_down, k_left, k_right, obliterated, headless;
+    bool action[AC_MAX], conopen, k_up, k_down, k_left, k_right, obliterated, headless, blockedworld; // blockedworld: slid against the world this move, not only against players
     vec tag[TAG_MAX];
     vec2 rotvel;
     string hostip, name, handle, steamid, info, obit;
@@ -1370,7 +1472,7 @@ struct gameent : dynent, clientstate
     vector<stunevent> stuns;
     vector<recoilevent> recoils;
     vector<int> vitems;
-    fx::emitter *weaponfx, *impulsefx, *flashlightfx, *prizefx, *envfx;
+    fx::emitter *weaponfx, *impulsefx, *flashlightfx, *prizefx, *envfx, *armfx, *movefx, *lockfx;
     projent *projchain;
 
     struct collectlist
@@ -1382,8 +1484,8 @@ struct gameent : dynent, clientstate
     vector<collectlist> collects;
 
     gameent() : edit(NULL), ai(NULL), team(T_NEUTRAL), clientnum(-1), privilege(PRIV_NONE), cplast(0), lastupdate(0), lastpredict(0), plag(0), ping(0),
-        totaldamage(0), smoothmillis(-1), lastattacker(-1), lastpoints(0), quake(0), wasfiring(-1), conopen(false), k_up(false), k_down(false), k_left(false), k_right(false), obliterated(false),
-        weaponfx(NULL), impulsefx(NULL), flashlightfx(NULL), prizefx(NULL), envfx(NULL), projchain(NULL)
+        totaldamage(0), smoothmillis(-1), lastattacker(-1), lastpoints(0), quake(0), wasfiring(-1), conopen(false), k_up(false), k_down(false), k_left(false), k_right(false), obliterated(false), blockedworld(false),
+        weaponfx(NULL), impulsefx(NULL), flashlightfx(NULL), prizefx(NULL), envfx(NULL), armfx(NULL), movefx(NULL), lockfx(NULL), projchain(NULL)
     {
         type = ENT_PLAYER;
         loopi(SEQ_MAX) seqid[i] = 0;
@@ -1718,6 +1820,9 @@ struct gameent : dynent, clientstate
         if(flashlightfx) fx::stopfx(flashlightfx);
         if(prizefx) fx::stopfx(prizefx);
         if(envfx) fx::stopfx(envfx);
+        if(armfx) fx::stopfx(armfx);
+        if(movefx) fx::stopfx(movefx);
+        if(lockfx) fx::stopfx(lockfx);
     }
 
     void removesounds(bool init = false)
@@ -1761,6 +1866,32 @@ struct gameent : dynent, clientstate
         loopi(IM_T_MAX) if(reset < 0 || (reset&(1<<i))) impulsetime[i] = 0;
     }
 
+    void setemote(int n, int millis, int len)
+    {
+        emote = n;
+        emotetime = millis;
+        emoteend = millis+len;
+    }
+
+    void stopemote(int millis)
+    {
+        if(emote >= 0 && millis < emoteend) emoteend = max(millis, emotetime);
+    }
+
+    bool emoting(int millis) const { return emote >= 0 && state == CS_ALIVE && millis < emoteend; }
+
+    // still emoting or blending back out of it
+    bool emotebusy(int millis, int blend) const { return emote >= 0 && state == CS_ALIVE && millis < emoteend+blend; }
+
+    // how far the body is into the emote, blending in from its start and out from its end
+    float emoteblend(int millis, int blend) const
+    {
+        if(!emotebusy(millis, blend)) return 0;
+        float amt = millis < emoteend ? 1.f : 1.f-(millis-emoteend)/float(blend);
+        if(millis-emotetime < blend) amt = min(amt, (millis-emotetime)/float(blend));
+        return clamp(amt, 0.f, 1.f);
+    }
+
     void clearstate(int millis, int gamemode, int mutators)
     {
         inmaterial = lasthit = lastkill = quake = turnside = 0;
@@ -1769,8 +1900,11 @@ struct gameent : dynent, clientstate
             turnmillis[i] = turntime[i] = 0;
             turnangle[i] = 0.0f;
         }
-        sprinttime = 0;
+        sprinttime = emotetime = emoteend = 0;
+        emote = -1;
         lastteamhit = lastflag = respawned = suicided = lastnode = lastfoot = wasfiring = lastdir = -1;
+        lastarmflash = lastevade = lockmillis = lastlockfire = 0;
+        locktarget = -1;
         lastyaw = lastpitch = 0;
         rotvel = vec2(0);
         obit[0] = '\0';
@@ -2197,6 +2331,60 @@ struct gameent : dynent, clientstate
         return 0;
     }
 
+    int impulsewait(int type = -1)
+    {
+        if(type < 0 || type >= IM_T_MAX) type = impulse[IM_TYPE];
+
+        switch(type)
+        {
+            case IM_T_JUMP: return impulsejumpwait;
+            case IM_T_BOOST: return impulseboostwait;
+            case IM_T_DASH: return impulsedashwait;
+            case IM_T_SLIDE: return impulseslidewait;
+            case IM_T_LAUNCH: return impulselaunchwait;
+            case IM_T_MELEE: return impulsemeleewait;
+            case IM_T_KICK: return impulsekickwait;
+            case IM_T_GRAB: return impulsegrabwait;
+            case IM_T_WALLRUN: return impulsewallrunwait;
+            case IM_T_VAULT: return impulsevaultwait;
+            case IM_T_POUND: return impulsepoundwait;
+            default: break;
+        }
+        return 0;
+    }
+
+    int impulsewaitmask(int type = -1)
+    {
+        if(type < 0 || type >= IM_T_MAX) type = impulse[IM_TYPE];
+
+        switch(type)
+        {
+            case IM_T_JUMP: return impulsejumpwaitmask;
+            case IM_T_BOOST: return impulseboostwaitmask;
+            case IM_T_DASH: return impulsedashwaitmask;
+            case IM_T_SLIDE: return impulseslidewaitmask;
+            case IM_T_LAUNCH: return impulselaunchwaitmask;
+            case IM_T_MELEE: return impulsemeleewaitmask;
+            case IM_T_KICK: return impulsekickwaitmask;
+            case IM_T_GRAB: return impulsegrabwaitmask;
+            case IM_T_WALLRUN: return impulsewallrunwaitmask;
+            case IM_T_VAULT: return impulsevaultwaitmask;
+            case IM_T_POUND: return impulsepoundwaitmask;
+            default: break;
+        }
+        return 0;
+    }
+
+    int impulsewaiting(int type = -1)
+    {   // time left until the moves in the wait mask have been finished for long enough
+        if(type < 0 || type >= IM_T_MAX) type = impulse[IM_TYPE];
+        int wait = impulsewait(type), mask = impulsewaitmask(type), left = 0;
+        if(!wait) return 0;
+
+        loopi(IM_T_MAX) if(mask&(1<<i) && impulsetime[i]) left = max(left, impulsetime[i] + impulselen(i) + wait - lastmillis);
+        return left;
+    }
+
     int impulselen(int type = -1)
     {
         if(type < 0 || type >= IM_T_MAX) type = impulse[IM_TYPE];
@@ -2323,6 +2511,7 @@ struct gameent : dynent, clientstate
         if(!(A(actortype, impulse)&(1<<type))) return false;
         if(PHYS(gravity) != 0 && impulsetouchmasks&(1<<type) && !(impulsetouchtypes&(1<<impulse[IM_TYPE]))) return false;
         if(impulsecounttypes&(1<<type) && impulse[IM_COUNT] >= impulsecount) return false;
+        if(impulsewaiting(type) > 0) return false;
         return impulseready(impulsemask(type));
     }
 
@@ -2564,7 +2753,7 @@ struct projent : dynent
     projent *prev, *next;
 
     vec from, dest, norm, inertia, sticknrm, stickpos, effectpos, trailpos, lastgood;
-    int addtime, lifetime, lifemillis, waittime, spawntime, fadetime, lastradial, lasteffect, lastbounce, beenused, extinguish, stuck;
+    int addtime, lifetime, lifemillis, waittime, spawntime, fadetime, lastradial, lastgrass, lasteffect, lastbounce, beenused, extinguish, stuck;
     float movement, distance, lifespan, lifesize, speedmin, speedmax;
     bool local, limited, escaped, child, bounced;
     int projtype, projcollide, interacts;
@@ -2613,7 +2802,7 @@ struct projent : dynent
         norm = vec(0, 0, 1);
         inertia = sticknrm = stickpos = lastgood = vec(0, 0, 0);
         effectpos = vec(-1e16f, -1e16f, -1e16f);
-        addtime = lifetime = lifemillis = waittime = spawntime = fadetime = lastradial = lasteffect = lastbounce = beenused = flags = fromflags = 0;
+        addtime = lifetime = lifemillis = waittime = spawntime = fadetime = lastradial = lastgrass = lasteffect = lastbounce = beenused = flags = fromflags = 0;
         seqid = schan = id = weap = fromweap = value = -1;
         movement = distance = lifespan = speedmin = speedmax = 0;
         curscale = lifesize = 1;
@@ -2671,75 +2860,45 @@ struct projent : dynent
     }
 };
 
-struct cament
+namespace spectv
 {
-    enum { ENTITY = 0, PLAYER, AFFINITY, MAX };
+    struct objective
+    {
+        vec o;
+        gameent *owner, *lastowner;
+        bool loose, contested; // loose: nobody carries it, as it was dropped or thrown; contested: a point being fought over
+        float radius;
+        int team;  // whose it is, as a flag is a team's
+        int index; // the mode's own number for it, as the HUD names it
 
-    int cn, type, id, inview[MAX], lastinview[MAX], lastyawtime, lastpitchtime;
-    vec o, dir;
-    float dist, lastyaw, lastpitch;
-    gameent *player;
-    bool ignore, chase, flagged, checked, visible;
+        objective() : o(0, 0, 0), owner(NULL), lastowner(NULL), loose(false), contested(false), radius(0), team(T_NEUTRAL), index(-1) {}
+    };
 
-    cament(int p, int t) : cn(p), type(t), id(-1), o(0, 0, 0), dir(0, 0, 0), player(NULL), ignore(false), chase(true), flagged(false), checked(false), visible(false)
-    {
-        reset();
-        resetlast();
-    }
-    cament(int p, int t, int n) : cn(p), type(t), id(n), o(0, 0, 0), dir(0, 0, 0), player(NULL), ignore(false), chase(true), flagged(false), checked(false), visible(false)
-    {
-        reset();
-        resetlast();
-    }
-    cament(int p, int t, int n, const vec &d) : cn(p), type(t), id(n), o(0, 0, 0), dir(0, 0, 0), player(NULL), ignore(false), chase(true), flagged(false), checked(false), visible(false)
-    {
-        reset();
-        resetlast();
-        o = d;
-    }
-    cament(int p, int t, int n, const vec &c, gameent *d) : cn(p), type(t), id(n), o(0, 0, 0), dir(0, 0, 0), player(d), ignore(false), chase(true), flagged(false), checked(false), visible(false)
-    {
-        reset();
-        resetlast();
-        o = c;
-    }
-    ~cament() {}
-
-    void reset()
-    {
-        loopi(MAX) inview[i] = lastinview[i] = 0;
-        if(dir.iszero()) dir = vec(float(rnd(360)), float(rnd(91)-45));
-    }
-
-    void resetlast()
-    {
-        lastyawtime = lastpitchtime = totalmillis;
-        lastyaw = lastpitch = 0;
-    }
-
-    static bool compare(const cament *a, const cament *b)
-    {
-        if(!a->ignore && b->ignore) return true;
-        if(a->ignore && !b->ignore) return false;
-        if(a->inview[cament::PLAYER] > b->inview[cament::PLAYER]) return true;
-        if(a->inview[cament::PLAYER] < b->inview[cament::PLAYER]) return false;
-        if(a->inview[cament::AFFINITY] > b->inview[cament::AFFINITY]) return true;
-        if(a->inview[cament::AFFINITY] < b->inview[cament::AFFINITY]) return false;
-        return !rnd(a->player ? 2 : 3);
-    }
-};
+    extern void aimreset(const vec &point);
+    extern void aimclear();
+    extern void aimupdate(const vec &from, const vec &target, float &yaw, float &pitch);
+    extern void damaged(gameent *d, gameent *v, int damage);
+    extern void killed(gameent *d, gameent *v);
+    extern void removeplayer(gameent *d);
+    extern void reset();
+    extern bool update();
+    extern vec camvel();
+}
 
 namespace client
 {
+    extern void addeditcost(int64_t cost);
     extern bool demoplayback, isready, loadedmap;
-    extern int showpresence, showpresencehostinfo, showteamchange, needsmap, gettingmap, triggerid, playercolour, playercolour2, playermodel;
+    extern int showpresence, showpresencehostinfo, showteamchange, needsmap, gettingmap, triggerid, playercolourbody, playercolouraccent, playermodel;
     extern vector<uchar> messages;
-    extern bool radarallow(const vec &o, gameent *d, vec &dir, float &dist, bool self = false);
+    extern bool radarallow(const vec &o, gameent *d, vec &dir, float &dist, bool self = false, bool limit = true);
+    extern float radarfade(gameent *d);
     extern void clearvotes(gameent *d, bool msg = false);
     extern void ignore(int cn);
     extern void unignore(int cn);
     extern bool isignored(int cn);
     extern bool addmsg(int type, const char *fmt = NULL, ...);
+    extern float snapshotprogress();
     extern void saytext(gameent *f, gameent *t, int flags, char *text);
     extern void c2sinfo(bool force = false);
     extern bool haspriv(gameent *d, int priv = PRIV_NONE);
@@ -2749,13 +2908,16 @@ namespace physics
 {
     extern int smoothmove, smoothdist, physframetime, grabstyle, grabplayerstyle;
     extern float getdeathplane();
-    extern bool isghost(gameent *d, gameent *e, bool proj = false);
+    extern bool isghost(gameent *d, gameent *e, bool proj = false, bool team = true);
+    extern bool douses(gameent *d, gameent *e, int weap, int flags);
     extern bool sticktospecial(physent *d, bool parkour = true);
     extern float liquidmerge(physent *d, float from, float to);
+    extern float coastfactor(float coast, float exponent);
     extern int hasaffinity(gameent *d);
     extern bool secondaryweap(gameent *d);
     extern float impulsevelocity(physent *d, float amt, int &cost, int type, float redir, vec &keep);
     extern bool movepitch(physent *d, bool onlyfloat = false);
+    extern bool laddercheck(physent *d);
     extern bool movecamera(physent *d, const vec &dir, float dist, float stepdist);
     extern void smoothplayer(gameent *d, int res, bool local);
     extern void update();
@@ -2798,10 +2960,11 @@ namespace projs
     extern void preload();
     extern void removeplayer(gameent *d);
     extern void updateattract(gameent *d, gameent *v, int weap, int flags);
-    extern void destruct(gameent *d, int targ, int id, bool all = false);
+    extern void destruct(gameent *d, int targ, int id, bool all = false, const vec *nearest = NULL);
     extern void sticky(gameent *d, int id, vec &norm, vec &pos, gameent *f = NULL);
     extern void shootv(int weap, int flags, int sub, int offset, float scale, vec &from, vec &dest, vector<shotmsg> &shots, gameent *d, bool local, gameent *v = NULL);
     extern void drop(gameent *d, int weap, int ent, int ammo = -1, bool local = true, int targ = -1, int index = 0, int count = 1, gameent *target = NULL);
+    extern projent *dropat(gameent *d, int weap, int ent, int ammo, bool local, const vec &pos, const vec &vel);
     extern void render();
 }
 
@@ -2833,46 +2996,41 @@ namespace weapons
 #define CLEARUI(name, id, nottype) \
    for(int mui_scount = 0; mui_scount < SURFACE_ALL; ++mui_scount) if(mui_scount != nottype) UI::hideui(#name, mui_scount, id);
 
-#define MAKEUI(name, id, cansee, pos) do { \
+#define MAKEUIDIST(name, id, cansee, pos, maxdist) do { \
     int _makeui_type = (cansee) ? name##ui : SURFACE_WORLD; \
     if(_makeui_type >= 0) \
-        UI::pokeui(#name, _makeui_type, id, pos, name##uimaxdist, name##uiyaw, name##uipitch, _makeui_type == SURFACE_WORLD ? name##uiworld : name##uiscale, name##uidetentyaw, name##uidetentpitch); \
+        UI::pokeui(#name, _makeui_type, id, pos, maxdist, name##uiyaw, name##uipitch, _makeui_type == SURFACE_WORLD ? name##uiworld : name##uiscale, name##uidetentyaw, name##uidetentpitch); \
 } while(0);
+#define MAKEUI(name, id, cansee, pos) MAKEUIDIST(name, id, cansee, pos, name##uimaxdist)
 
 namespace hud
 {
     extern char *chattex, *playertex, *deadtex, *waitingtex, *spectatortex, *editingtex, *dominatingtex, *dominatedtex, *inputtex,
         *pointtex, *flagtex, *bombtex, *arrowtex, *arrowrighttex, *arrowdowntex, *arrowlefttex, *alerttex, *questiontex, *flagdroptex,
-        *flagtakentex, *bombdroptex, *bombtakentex, *attacktex, *warningtex, *indicatortex, *crosshairtex, *hithairtex;
+        *flagtakentex, *bombdroptex, *bombtakentex, *attacktex, *warningtex;
     extern int hudwidth, hudheight, hudsize;
     extern float radaraffinityblend, radarblipblend, radaraffinitysize;
     extern bool scoreson, scoresoff, shownscores;
     extern const char *teamtexname(int team = T_NEUTRAL);
     extern const char *itemtex(int type, int stype);
+    extern const char *itemtexname(int type, int stype);
     extern const char *privtex(int priv = PRIV_NONE, int actortype = A_PLAYER);
     extern bool canshowscores();
     extern void showscores(bool on, bool interm = false, bool onauto = true, bool ispress = false);
     extern score &teamscore(int team);
     extern void resetscores();
+    extern void podium(vector<gameent *> &list, int count);
     extern void removeplayer(gameent *d);
 }
 
-#define CTONE_ENUM(en, um) \
-    en(um, Team, TEAM) en(um, Primary, PRIMARY) en(um, Secondary, SECONDARY) en(um, Combined, COMBINED) \
-    en(um, Primary Team, PRIMARY_TEAM) en(um, Primary Alone, PRIMARY_ALONE) en(um, Primary Mix, PRIMARY_MIX) en(um, Primary Team Mix, PRIMARY_TEAM_MIX) en(um, Primary Alone Mix, PRIMARY_ALONE_MIX) \
-    en(um, Secondary Team, SECONDARY_TEAM) en(um, Secondary Alone, SECONDARY_ALONE) en(um, Secondary Mix, SECONDARY_MIX) en(um, Secondary Team Mix, SECONDARY_TEAM_MIX) en(um, Secondary Alone Mix, SECONDARY_ALONE_MIX) \
-    en(um, Combined Team, COMBINED_TEAM) en(um, Combined Alone, COMBINED_ALONE) en(um, Combined Mix, COMBINED_MIX) en(um, Combined Team Mix, COMBINED_TEAM_MIX) en(um, Combined Alone Mix, COMBINED_ALONE_MIX) \
-    en(um, Maximum, MAX)
-ENUM_DLN(CTONE);
-
 namespace game
 {
-    extern int nextmode, nextmuts, lastzoom, lasttvcam, lasttvchg, spectvtime, waittvtime,
+    extern int nextmode, nextmuts, lastzoom,
             maptime, mapstart, timeremaining, timeelapsed, timelast, timesync, bloodfade, bloodsize, bloodsparks, damageinteger,
-            announcefilter, dynlighteffects, followthirdperson, nogore, playertoneprimary, playertonesecondary, playertonedisplay, playerhalotone, playertoneteam,
+            announcefilter, dynlighteffects, followthirdperson, specfov, nogore, playertonebody, playertoneaccent, playertonedisplay, playerauratone, playertoneteam,
             follow, specmode, spectvfollow, clientcrc;
-    extern float bloodscale, aboveitemiconsize, playertoneprimarylevel, playertonesecondarylevel, playertonedisplaylevel, playerhalotonelevel, playertoneteamlevel,
-            playertoneprimarymix, playertonesecondarymix, playertonedisplaymix, playerhalotonemix, playertoneteammix, affinityfadeat, affinityfadecut, affinityfollowblend, affinitythirdblend, damagedivisor, damagecritical,
+    extern float bloodscale, aboveitemiconsize, playertonebodylevel, playertoneaccentlevel, playertonedisplaylevel, playerauratonelevel, playertoneteamlevel,
+            playertonebodymix, playertoneaccentmix, playertonedisplaymix, playerauratonemix, playertoneteammix, affinityfadeat, affinityfadecut, affinityfollowblend, affinitythirdblend, damagedivisor, damagecritical,
             playerrotdecay, playerrotinertia, playerrotmaxinertia;
     extern bool zooming, wantsloadoutmenu;
     extern vec swaypush, swaydir;
@@ -2893,7 +3051,6 @@ namespace game
     extern bool needname(gameent *d);
     extern const char *vanityfname(gameent *d, int n, int head = -1, bool proj = false);
     extern void followswitch(int n, bool other = false);
-    extern vector<cament *> cameras;
     extern gameent *newclient(int cn);
     extern gameent *getclient(int cn);
     extern gameent *intersectclosest(vec &from, vec &to, gameent *at);
@@ -2910,10 +3067,18 @@ namespace game
     extern float protectfade(gameent *d);
     extern float opacity(gameent *d, bool third = true, bool effect = false);
     extern void respawn(gameent *d);
+    extern void startemote(gameent *d, int emote);
+    extern bool emotecamera();
     extern void respawned(gameent *d, bool local, int ent = -1);
     extern void spawneffect(int type, const vec &pos, float radius, int colour, float size);
     extern void impulseeffect(gameent *d, float gain = 1, int effect = 0);
     extern void suicide(gameent *d, int flags = 0);
+    extern void arm(gameent *d);
+    extern void evade(gameent *d, gameent *e);
+    extern void evadeeffect(gameent *d);
+    extern bool lockready(gameent *d, gameent *e);
+    extern void spot(gameent *d, gameent *e);
+    extern void spoteffect(gameent *d);
     extern void getyawpitch(const vec &from, const vec &pos, float &yaw, float &pitch);
     extern void scaleyawpitch(float &yaw, float &pitch, float targyaw, float targpitch, float yawspeed = 1, float pitchspeed = 1, float rotate = 0);
     extern bool allowmove(physent *d);
@@ -2922,10 +3087,15 @@ namespace game
     extern float zoomscale();
     extern float mapreveal();
     extern bool camcheck(vec &pos, int csize);
-    extern bool tvmode(bool check = true);
-    extern float cameradist();
+    extern bool tvmode();
+    extern gameent *viewer();
+    extern bool viewall();
+    extern bool cuefocus(gameent *d);
     extern void resetcamera(bool cam = true, bool input = true);
     extern void resetsway();
+    extern void jolt(gameent *d, const vec &dir, float amount);
+    extern void joltland(gameent *d, float speed);
+    extern vec2 joltoffset();
     extern void resetworld();
     extern void resetstate();
     extern gameent *bestdamagemerge(gameent *d);
@@ -2935,20 +3105,33 @@ namespace game
     extern void killed(int weap, int flags, int fromweap, int fromflags, int damage, gameent *d, gameent *v, vector<gameent*> &log, int style, int material);
     extern void timeupdate(int state, int remain, int elapsed, int wait = 0);
     extern void footstep(gameent *d, int curfoot = -1);
+    extern int mixerresolve(const char *id);
     extern void getplayermixer(gameent *d, modelstate &mdl, int third = 0);
     extern void getplayermaterials(gameent *d, modelstate &mdl);
     extern const char *getplayerstate(gameent *d, modelstate &mdl, int third = 1, float size = 1, int flags = 0, modelattach *mdlattach = NULL, bool vanitypoints = false);
-    extern void haloadjust(const vec &o, modelstate &mdl);
-    extern bool haloallow(const vec &o, gameent *d, bool justtest = false);
+    extern void setaura(modelstate &mdl, const vec &o, const vec &colour, bool ontop, float blend = 1);
+    extern bool auraallow(const vec &o, gameent *d, bool firstperson = false);
+    extern float affinityrimbright, affinityrimsharp, affinityrimglow;
+    extern void setrimlight(modelstate &mdl, const vec &colour, float bright, float sharp, float glow, float blend = 1);
+    extern void setstreak(modelstate &mdl, const vec &colour, float progress, float bright, float sharp, float glow);
+    extern void setaffinitystreak(modelstate &mdl, const vec &colour, int start, bool repeat);
+    extern float affinitystreak(int start, bool repeat);
+    extern int playerstreak(gameent *d, float &progress);
+    extern void addaffinitycarrier(gameent *d, const vec *colours, int n);
+    extern void addaffinityrings(int team, const vec &colour, const vec &o, float radius, float height, int buffteam = 0, const vec &buffo = vec(0, 0, 0), float buffradius = 0, float buffheight = 0);
+    extern bool rimlightallow(const vec &o, gameent *d, bool firstperson = false);
 }
 
 namespace entities
 {
     extern vector<inanimate *> inanimates;
-    extern int showentfull, showentweapons, entityeffect;
-    extern float showentavailable, showentunavailable, entityeffecttime, entityeffectblend, entityeffectfade, entityeffectslice, entityeffectbright;
+    extern int showentfull, showentweapons;
+    extern float showentavailable, showentunavailable, entityrimbright, entityrimsharp, entityrimglow;
+    extern float itemstreak(int millis);
+    extern void setitemstreak(modelstate &mdl, int millis, int colour);
     extern void physents(physent *d);
     extern void runrails();
+    extern bool railpredict(int n, int ahead, vec &pos, float &yaw, float &pitch);
     extern void updaterails();
     extern void localpassenger(inanimate *m, physent *d);
     extern inanimate *remotepassenger(int ent, physent *d, const vec &offset);
@@ -2963,7 +3146,9 @@ namespace entities
     extern bool tryspawn(dynent *d, const vec &o, float yaw = 0, float pitch = 0);
     extern void spawnplayer(gameent *d, int ent = -1, bool suicide = false);
     extern void useeffects(gameent *d, int cn, int ent, int ammoamt, bool spawn, int weap, int drop, int ammo = -1, int delay = 0);
-    extern bool haloallow(const vec &o, int id, bool justtest = false);
+    extern int getweapent(gameent *d, int weap);
+    extern bool auraallow(const vec &o, int id, bool justtest = false, const vec *pos = NULL);
+    extern bool rimlightallow(const vec &o, int id, bool justtest = false);
     extern void checkui();
     extern void render();
     extern void update();

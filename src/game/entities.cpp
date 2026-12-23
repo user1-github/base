@@ -1,5 +1,7 @@
 #include "game.h"
 
+#define MAPMODELLODOFFDIST 384.f // about the middle of the distances models switched at, for importing lodoff
+
 namespace entities
 {
     int firstenttype[MAXENTTYPES], firstusetype[EU_MAX], lastenttype[MAXENTTYPES], lastusetype[EU_MAX], numactors = 0, lastroutenode = -1, lastroutefloor = -1, lastroutetime = 0;
@@ -23,15 +25,20 @@ namespace entities
     FVAR(IDF_PERSIST, showentunavailable, 0, 0.5f, 1);
 
     DEFUIVARS(entityedit, SURFACE_WORLD, -1.f, 0.f, 1.f, 4.f, 256.f, 0.f, 0.f);
+    FVAR(IDF_PERSIST, entityedituiselmaxdist, 0, 512, FVAR_MAX); // selected entities can be seen from further away
     DEFUIVARS(entityitem, SURFACE_WORLD, -1.f, 0.f, 1.f, 4.f, 512.f, 0.f, 0.f);
     DEFUIVARS(entityproj, SURFACE_WORLD, -1.f, 0.f, 1.f, 4.f, 512.f, 0.f, 0.f);
 
     VAR(IDF_PERSIST, entityicons, 0, 1, 1);
-    VAR(IDF_PERSIST, entityhalos, 0, 1, 1);
-    FVAR(IDF_PERSIST, entselblend, 0, 1, 1);
-    FVAR(IDF_PERSIST, entselblendtop, 0, 1, 1);
-    FVAR(IDF_PERSIST, entselsize, 0, 0.75f, FVAR_MAX);
-    FVAR(IDF_PERSIST, entselsizetop, 0, 1, FVAR_MAX);
+    VAR(IDF_PERSIST, entityauras, 0, 1, 1);
+    FVAR(IDF_PERSIST, entityrimbright, 0, 0.75f, 4); // strength of the rim light on items, 0 turns it off
+    FVAR(IDF_PERSIST, entityrimsharp, 0.5f, 3, 16); // how tightly it hugs the edges
+    FVAR(IDF_PERSIST, entityrimglow, 0, 0.75f, 1); // how much it glows, too much and it blooms to white
+    FVAR(IDF_PERSIST, enticonblend, 0, 0.5f, 1);
+    FVAR(IDF_PERSIST, enticonblendtop, 0, 1, 1);
+    FVAR(IDF_PERSIST, enticonsize, 0, 0.75f, FVAR_MAX);
+    FVAR(IDF_PERSIST, enticonsizetop, 0, 1.5f, FVAR_MAX);
+    FVAR(IDF_PERSIST, enticonoutline, 0, 0.075f, 0.45f); // the width of the dark edge around entity icons in edit mode, 0 = none
     FVAR(IDF_PERSIST, entdirsize, 0, 10, FVAR_MAX);
     FVAR(IDF_PERSIST, entrailoffset, 0, 0.1f, FVAR_MAX);
 
@@ -39,12 +46,11 @@ namespace entities
     FVAR(IDF_PERSIST, entityshowmaxdist, 0, 512, FVAR_MAX);
     FVAR(IDF_PERSIST, entityiconmaxdist, 0.f, 256, FVAR_MAX);
 
-    VAR(IDF_PERSIST, entityeffect, 0, 1, 1);
-    FVAR(IDF_PERSIST, entityeffecttime, 0, 1.5f, FVAR_MAX);
-    FVAR(IDF_PERSIST, entityeffectfade, 0, 1.0f, 16);
-    FVAR(IDF_PERSIST, entityeffectslice, 0, 0.125f, 1);
-    FVAR(IDF_PERSIST, entityeffectblend, 0, 1.0f, 1);
-    FVAR(IDF_PERSIST, entityeffectbright, -16, 1.0f, 16);
+    VAR(IDF_PERSIST, entitystreak, 0, 1, 1);
+    FVAR(IDF_PERSIST, entitystreaktime, 0, 1.5f, FVAR_MAX);
+    FVAR(IDF_PERSIST, entitystreakbright, 0, 1, 4); // strength of the line of light across items as they appear, 0 turns it off
+    FVAR(IDF_PERSIST, entitystreaksharp, 0.5f, 4, 64); // how thin it is
+    FVAR(IDF_PERSIST, entitystreakglow, 0, 0.65f, 1); // how much it glows, too much and it blooms to white
 
     VAR(IDF_PERSIST|IDF_HEX, entselcolour, 0, 0xFFFFFF, 0xFFFFFF);
     VAR(IDF_PERSIST|IDF_HEX, entselcolourtop, 0, 0xFF88FF, 0xFFFFFF);
@@ -333,6 +339,49 @@ namespace entities
             }
         }
 
+        // where the line is at a time: the rail it's on (or -1 at a station), with the offset from the first rail and the aim
+        int locate(int secs, int &iter, vec &off, vec &aim)
+        {
+            int elapsed = secs, start = 0;
+            iter = 0;
+            if(elapsed >= length[0])
+            { // allow the loop point to be different from the start
+                elapsed -= length[0];
+                start = retpoint;
+                iter++;
+            }
+
+            int ms = elapsed%max(length[iter], 1), span = 0;
+            off = rails[0].pos;
+            if(flags&(1<<RAIL_YAW) || flags&(1<<RAIL_PITCH)) aim = rails[0].dir;
+            for(int i = start; i < rails.length(); i++)
+            { // look for the station on the timetable
+                rail &r = rails[i];
+                if(r.length > 0 && ms <= span+r.length)
+                { // interpolate toward the next station
+                    int step = ms-span;
+                    generate(i, iter, step/float(r.length), step, off, aim);
+                    off.sub(rails[0].pos); // all coordinates translate based on first rail
+                    return i;
+                }
+                span += r.length;
+            }
+            off.sub(rails[0].pos);
+            return -1;
+        }
+
+        bool predict(int secs, vec &off, float &pyaw, float &ppitch)
+        {
+            if(rails.empty()) return false;
+            int iter = 0;
+            vec aim = dir;
+            locate(secs, iter, off, aim);
+            pyaw = yaw;
+            ppitch = pitch;
+            if(flags&(1<<RAIL_YAW) || flags&(1<<RAIL_PITCH)) vectoyawpitch(aim, pyaw, ppitch);
+            return true;
+        }
+
         bool run(int secs)
         {
             if(rails.empty()) return false;
@@ -360,14 +409,6 @@ namespace entities
                 return true;
             }
 
-            int elapsed = secs, start = 0, iter = 0;
-            if(elapsed >= length[0])
-            { // allow the loop point to be different from the start
-                elapsed -= length[0];
-                start = retpoint;
-                iter++;
-            }
-
             curstep = lastsecs ? secs-lastsecs : 0;
             lastpoint = curpoint;
             lastyaw = yaw;
@@ -375,36 +416,18 @@ namespace entities
             lastoffset = offset;
             lastdir = dir;
 
-            millis = elapsed%max(length[iter], 1);
-            offset = rails[0].pos;
-            if(flags&(1<<RAIL_YAW) || flags&(1<<RAIL_PITCH)) dir = rails[0].dir;
-
-            int span = 0, anim = rails[0].animtype;
+            int iter = 0, at = locate(secs, iter, offset, dir), anim = rails[0].animtype;
             float aspeed = rails[0].animspeed;
-            bool moved = false;
-            for(int i = start; i < rails.length(); i++)
-            { // look for the station on the timetable
-                rail &r = rails[i];
-
-                if(r.length > 0 && millis <= span+r.length)
-                { // interpolate toward the next station
-                    int step = millis-span;
-                    float amt = step/float(r.length);
-
-                    moved = true;
-                    curpoint = i;
-                    anim = r.animtype;
-                    aspeed = r.animspeed;
-                    generate(i, iter, amt, step, offset, dir);
-
-                    break;
-                }
-
-                span += r.length;
+            bool moved = at >= 0;
+            millis = (secs >= length[0] ? secs - length[0] : secs)%max(length[iter], 1);
+            if(moved)
+            {
+                curpoint = at;
+                anim = rails[at].animtype;
+                aspeed = rails[at].animspeed;
             }
             if(lastpoint != curpoint && rails.inrange(curpoint)) execlink(NULL, rails[curpoint].ent, false);
 
-            offset.sub(rails[0].pos); // all coordinates translate based on first rail
             if(flags&(1<<RAIL_YAW) || flags&(1<<RAIL_PITCH)) vectoyawpitch(dir, yaw, pitch);
 
             if(anim != animtype)
@@ -693,6 +716,24 @@ namespace entities
         railbuilt = totalmillis ? totalmillis : 1;
     }
 
+    // where an entity carried by a rail will be this many milliseconds from now, and which way the rail turns it
+    bool railpredict(int n, int ahead, vec &pos, float &yaw, float &pitch)
+    {
+        if(!ents.inrange(n)) return false;
+        int w = -1;
+        loopv(railways) if(railways[i].findparent(n) >= 0) { w = i; break; }
+        if(w < 0) return false;
+        gameentity &e = *(gameentity *)ents[n];
+        railway &r = railways[w];
+        vec off;
+        float ryaw = e.yaw, rpitch = e.pitch;
+        if(!r.predict(game::gettimesync() + ahead, off, ryaw, rpitch)) return false;
+        pos = vec(e.o).add(off);
+        yaw = r.flags&(1<<RAIL_YAW) ? ryaw : e.yaw;
+        pitch = r.flags&(1<<RAIL_PITCH) ? rpitch : e.pitch;
+        return true;
+    }
+
     void runrails()
     {
         int secs = game::gettimesync();
@@ -801,11 +842,30 @@ namespace entities
     int numattrs(int type, bool unused) { return clamp(type >= 0 && type < MAXENTTYPES ? enttype[type].numattrs : 0, unused ? 5 : 0, MAXENTATTRS); }
     ICOMMAND(0, entityattrs, "bb", (int *n, int *used), intret(numattrs(*n, !*used)));
 
+    // whether the map has the entity in this match, by its modes, mutators and variant, whatever the player's settings
+    bool isallowedmap(const extentity &e)
+    {
+        if(enttype[e.type].modesattr >= 0 && !m_check(e.attrs[enttype[e.type].modesattr], e.attrs[enttype[e.type].modesattr+1], game::gamemode, game::mutators)) return false;
+        if(enttype[e.type].mvattr >= 0 && !checkmapvariant(e.attrs[enttype[e.type].mvattr])) return false;
+        return true;
+    }
+
+    bool inlayout(const extentity &e)
+    { // whether it belongs to the layout the server picked for the match, or to every layout
+        if(m_edit(game::gamemode)) return true;
+        switch(e.type)
+        {
+            case PLAYERSTART: case WEAPON: case ACTOR: case AFFINITY: case CHECKPOINT: break;
+            default: return true;
+        }
+        int id = e.attrs[enttype[e.type].idattr];
+        return id <= 0 || id > TRIGGERIDS || id == client::triggerid;
+    }
+
     bool isallowed(const extentity &e)
     {
         if(m_dark(game::gamemode, game::mutators) && e.type == LIGHT) return false;
-        if(enttype[e.type].modesattr >= 0 && !m_check(e.attrs[enttype[e.type].modesattr], e.attrs[enttype[e.type].modesattr+1], game::gamemode, game::mutators)) return false;
-        if(enttype[e.type].mvattr >= 0 && !checkmapvariant(e.attrs[enttype[e.type].mvattr])) return false;
+        if(!isallowedmap(e) || !inlayout(e)) return false;
         if(enttype[e.type].fxattr >= 0 && !checkmapeffects(e.attrs[enttype[e.type].fxattr])) return false;
         return true;
     }
@@ -872,12 +932,16 @@ namespace entities
             case -1: break; // not given
             case 0:  switch(attr) { case 0: break; case 1: attrname = "length"; break; case 2: attrname = "height"; break; case 3: attrname = "colour"; break; case 4: attrname = "fade"; break; case 5: attrname = "palette"; break; case 6: attrname = "palindex"; break; case 7: attrname = "size"; break; case 8: attrname = "blend"; break; case 9: attrname = "gravity"; break; case 10: attrname = "velocity"; break; default: attrname = ""; break; } break;
             case 1:  switch(attr) { case 0: break; case 1: attrname = "dir"; break; break; default: attrname = ""; } break;
-            case 2:  switch(attr) { case 0: break; case 1: attrname = "dir"; break; break; default: attrname = ""; } break;
-            case 3:  switch(attr) { case 0: break; case 1: attrname = "size"; break; case 2: attrname = "colour"; break; case 3: attrname = "palette"; break; case 4: attrname = "palindex"; break; break; default: attrname = ""; } break;
-            case 5:  switch(attr) { case 0: break; case 1: attrname = "amt"; break; case 2: attrname = "colour"; break; case 3: attrname = "palette"; break; case 4: attrname = "palindex"; break; break; default: attrname = ""; } break;
+            case 2:  switch(attr) { case 0: break; case 1: attrname = "dir"; break; case 2: attrname = "material"; break; default: attrname = ""; } break;
+            case 3:  switch(attr) { case 0: break; case 1: attrname = "size"; break; case 2: attrname = "colour"; break; case 3: attrname = "style"; break; case 4: attrname = "blend"; break; case 5: attrname = "palette"; break; case 6: attrname = "palindex"; break; default: attrname = ""; } break;
+            case 5:  switch(attr) { case 0: break; case 1: attrname = "amt"; break; case 2: attrname = "colour"; break; case 4: attrname = "palette"; break; case 5: attrname = "palindex"; break; default: attrname = ""; } break;
             case 6:  switch(attr) { case 0: break; case 1: attrname = "amt"; break; case 2: attrname = "colour"; break; case 3: attrname = "colour2"; break; case 4: attrname = "palette1"; break; case 5: attrname = "palindex1"; break; case 6: attrname = "palette2"; break; case 7: attrname = "palindex2"; break; break; default: attrname = ""; } break;
             case 4:
-            case 7:  switch(attr) { case 0: break; case 1: attrname = "dir"; break; case 2: attrname = "length"; break; case 3: attrname = "colour"; break; case 4: attrname = "fade"; break; case 5: attrname = "size"; break; case 6: attrname = "palette"; break; case 7: attrname = "palindex"; break; default: attrname = ""; break; } break;
+            case 7:
+            case 18:
+            case 20:
+            case 21:
+            case 22: switch(attr) { case 0: break; case 1: attrname = "dir"; break; case 2: attrname = "length"; break; case 3: attrname = "colour"; break; case 4: attrname = "fade"; break; case 5: attrname = "size"; break; case 6: attrname = "palette"; break; case 7: attrname = "palindex"; break; case 11: attrname = "blend"; break; default: attrname = ""; break; } break;
             case 8:
             case 9:
             case 10:
@@ -886,7 +950,10 @@ namespace entities
             case 13:
             case 16:
             case 17:
-            case 18: switch(attr) {case 0: break; case 1: attrname = "dir"; break; case 2: attrname = "length"; break; case 3: attrname = "colour"; break; case 4: attrname = "fade"; break; case 5: attrname = "size"; break; case 6: attrname = "decal"; break; case 7: attrname = "gravity"; break; case 8: attrname = "velocity"; break; case 9: attrname = "palette"; break; case 10: attrname = "palindex"; break; case 11: attrname = "blend"; break; default: attrname = ""; break; } break;
+            case 19:
+            case 23:
+            case 24:
+            case 25: switch(attr) {case 0: break; case 1: attrname = "dir"; break; case 2: attrname = "length"; break; case 3: attrname = "colour"; break; case 4: attrname = "fade"; break; case 5: attrname = "size"; break; case 6: attrname = "decal"; break; case 7: attrname = "gravity"; break; case 8: attrname = "velocity"; break; case 9: attrname = "palette"; break; case 10: attrname = "palindex"; break; case 11: attrname = "blend"; break; default: attrname = ""; break; } break;
             case 14:
             case 15: switch(attr) {case 0: break; case 1: attrname = "radius"; break; case 2: attrname = "height"; break; case 3: attrname = "colour"; break; case 4: attrname = "fade"; break; case 5: attrname = "size"; break; case 6: attrname = "gravity"; break; case 7: attrname = "velocity"; break; case 8: attrname = "palette"; break; case 9: attrname = "palindex"; break; case 10: attrname = "blend"; break; default: attrname = ""; break; } break;
             case 32:
@@ -1207,6 +1274,7 @@ namespace entities
                     if(attr[6]&L_VOLUMETRIC) addentinfo("volumetric");
                     if(attr[6]&L_NOSPEC) addentinfo("no-specular");
                     if(attr[6]&L_SMALPHA) addentinfo("color-shadow");
+                    if(attr[6]&L_COLOURONLY) addentinfo("colour-only");
 
                 }
                 break;
@@ -1254,7 +1322,15 @@ namespace entities
             }
             case WORLDCOL:
             {
-                loopj(WORLDCOL_MAX) if(attr[0]&(1<<j)) addentinfo(WORLDCOL_STR[j]);
+                if(attr[0] < 0 || attr[0] >= WORLDCOL_MAX) break;
+                addentinfo(WORLDCOL_STR[attr[0]]);
+                if(full)
+                {
+                    loopj(WORLDCOL_F_MAX) if(j != WORLDCOL_F_PALETTE && attr[1]&(1<<j)) addentinfo(WORLDCOL_F_STR[j]);
+                    if(attr[1]&(1<<WORLDCOL_F_PALETTE)) loopj(WORLDCOL_S_PALETTES) if(attr[3]&(1<<(WORLDCOL_SEL_PALETTE1+j))) addentinfo(WORLDCOL_SEL_STR[WORLDCOL_SEL_PALETTE1+j]);
+                    if(attr[1]&(WORLDCOL_F_ALL&~((1<<WORLDCOL_F_MATERIAL)-1)))
+                        loopj(WORLDCOL_MATINDEXES) if(attr[3]&(1<<(WORLDCOL_SEL_MATERIAL1+j))) addentinfo(WORLDCOL_SEL_STR[WORLDCOL_SEL_MATERIAL1+j]);
+                }
                 break;
             }
             case ACTOR:
@@ -1271,7 +1347,7 @@ namespace entities
                 int wattr = m_attr(type, attr[0]);
                 if(isweap(wattr))
                 {
-                    defformatstring(str, "\fs\f[%d]%s%s%s%s\fS", W(wattr, colour), icon ? "\f(" : "", icon ? hud::itemtex(type, wattr) : W(wattr, name), icon ? ")" : "", icon ? W(wattr, longname) : "");
+                    defformatstring(str, "\fs\f[%d]%s%s%s%s\fS", W(wattr, colour), icon ? "\f($" : "", icon ? hud::itemtexname(type, wattr) : W(wattr, name), icon ? ")" : "", icon ? W(wattr, longname) : "");
                     addentinfo(str);
                     if(full)
                     {
@@ -1290,6 +1366,10 @@ namespace entities
                     if(attr[6]&(1<<MDLF_HIDE)) addentinfo("hide");
                     if(attr[6]&(1<<MDLF_NOCLIP)) addentinfo("no-clip");
                     if(attr[6]&(1<<MDLF_NOSHADOW)) addentinfo("no-shadow");
+                    if(attr[6]&(1<<MDLF_FULLBRIGHT)) addentinfo("fullbright");
+                    if(attr[6]&(1<<MDLF_NOLOD)) addentinfo("no-lod");
+                    if(attr[6]&(1<<MDLF_ONLYSHADOW)) addentinfo("only-shadow");
+                    if(attr[6]&(1<<MDLF_STATICSHADOW)) addentinfo("static-shadow");
                 }
                 break;
             }
@@ -1311,6 +1391,7 @@ namespace entities
                     if(attr[6]&SND_NODIST) addentinfo("no-dist");
                     if(attr[6]&SND_NOENV) addentinfo("no-env");
                     if(attr[6]&SND_CLAMPED) addentinfo("clamped");
+                    if(attr[6]&SND_ENTYIELD) addentinfo("music-yields");
                 }
                 break;
             }
@@ -1451,6 +1532,19 @@ namespace entities
         return entinfo(f.type, f.attrs, full, icon);
     }
 
+    int getweapent(gameent *d, int weap)
+    { // matches server::getweapent, so items dropped by clients use the entity the server expects
+        if(!isweap(weap)) return -1;
+        if(d && ents.inrange(d->weapent[weap])) return d->weapent[weap];
+        loopvrev(ents)
+        {
+            if(!(ents[i]->flags&EF_VIRTUAL)) break; // virtuals are at the end
+            if(ents[i]->type == WEAPON && ents[i]->attrs[0] == weap) return i;
+        }
+        loopv(ents) if(ents[i]->type == WEAPON && ents[i]->attrs[0] == weap) return i;
+        return -1;
+    }
+
     const char *entmdlname(int type, attrvector &attr)
     {
         switch(type)
@@ -1504,7 +1598,7 @@ namespace entities
         if(cn >= 0)
         {
             gameent *m = game::getclient(cn);
-            if(m) projs::destruct(m, PROJ_ENTITY, ent);
+            if(m) projs::destruct(m, PROJ_ENTITY, ent, false, &d->o);
         }
         else if(e.spawned() != spawn)
         {
@@ -1667,7 +1761,18 @@ namespace entities
     {
         loopenti(TRIGGER) if(ents[i]->type == TRIGGER && ents[i]->attrs[0] == n && ents[i]->attrs[2] == TRIG_A_MANUAL) runtrigger(i, d, false);
     }
-    ICOMMAND(0, exectrigger, "i", (int *n), if(identflags&IDF_MAP) runtriggers(*n, triggerclient ? triggerclient : game::player1));
+    ICOMMAND(IDF_SAFE, exectrigger, "i", (int *n), if(identflags&IDF_MAP) runtriggers(*n, triggerclient ? triggerclient : game::player1));
+
+    // maps a direction entering the source teleport to the matching direction leaving the destination
+    matrix3 teleportrotation(float syaw, float spitch, float fyaw, float fpitch)
+    {
+        matrix3 m;
+        m.identity();
+        m.rotate_around_z(fyaw*RAD);
+        m.rotate_around_x((fpitch+spitch)*RAD);
+        m.rotate_around_z(-(syaw+180.f)*RAD);
+        return m;
+    }
 
     bool execitem(int n, int cn, dynent *d, float dist, bool local)
     {
@@ -1739,9 +1844,8 @@ namespace entities
                         int r = rnd(teleports.length()), q = teleports[r];
                         gameentity &f = *(gameentity *)ents[q];
 
-                        d->o = vec(f.pos()).add(f.attrs[5] >= 3 ? vec(orig).sub(e.pos()) : vec(0, 0, d->height*0.5f));
-
-                        float mag = vec(d->vel).add(d->falling).magnitude(), yaw = f.attrs[0] < 0 ? (lastmillis/5)%360 : f.attrs[0], pitch = f.attrs[1];
+                        float mag = vec(d->vel).add(d->falling).magnitude(), yaw = f.attrs[0] < 0 ? (lastmillis/5)%360 : f.attrs[0], pitch = f.attrs[1],
+                              syaw = e.attrs[0] < 0 ? (lastmillis/5)%360 : e.attrs[0], spitch = e.attrs[1];
                         if(!projent::shot(d))
                         {
                             if(f.attrs[2] > 0) mag = max(mag, float(f.attrs[2]));
@@ -1749,6 +1853,17 @@ namespace entities
                         }
 
                         fixrange(yaw, pitch);
+                        matrix3 rot = teleportrotation(syaw, spitch, yaw, pitch);
+
+                        if(f.attrs[5] >= 3)
+                        {
+                            // mirror across the source plane so we exit in front of the destination
+                            vec n(syaw*RAD, spitch*RAD), off = vec(orig).sub(e.pos());
+                            off.msub(n, 2*off.dot(n));
+                            d->o = vec(f.pos()).add(rot.transform(off));
+                        }
+                        else d->o = vec(f.pos()).add(vec(0, 0, d->height*0.5f));
+
                         if(mag != 0 && f.attrs[5] < 6) d->vel = vec(yaw*RAD, pitch*RAD).mul(mag);
 
                         switch(f.attrs[5]%3)
@@ -1756,10 +1871,7 @@ namespace entities
                             case 2: break; // keep
                             case 1: // relative
                             {
-                                float relyaw = (e.attrs[0] < 0 ? (lastmillis/5)%360 : e.attrs[0])-180, relpitch = e.attrs[1];
-                                fixrange(relyaw, relpitch);
-                                d->yaw = yaw+(d->yaw-relyaw);
-                                d->pitch = pitch+(d->pitch-relpitch);
+                                vectoyawpitch(rot.transform(vec(d->yaw*RAD, d->pitch*RAD)), d->yaw, d->pitch);
                                 break;
                             }
                             case 0: default: // absolute
@@ -1893,7 +2005,7 @@ namespace entities
                         {
                             gameent *g = (gameent *)d;
                             if(e.attrs[5] != 3 || !millis || lastmillis - millis >= triggertime(e)) execlink(g, n, true);
-                            g->doimpulse(IM_T_PUSHER, lastmillis, e.attrs[10] > 0 ? e.attrs[0] : PHYSMILLIS, 3);
+                            g->doimpulse(IM_T_PUSHER, lastmillis, e.attrs[10] > 0 ? e.attrs[10] : PHYSMILLIS, 3);
                         }
                         else if(projent::is(d))
                         {
@@ -2122,6 +2234,7 @@ namespace entities
 
     void fixentity(int n, bool recurse, bool create, bool alter)
     {
+        changedmapmodels(); // it may drop links
         gameentity &e = *(gameentity *)ents[n];
         cleansound(n);
         e.attrs.setsize(numattrs(e.type), 0);
@@ -2200,7 +2313,9 @@ namespace entities
                 while(e.attrs[4] > 100) e.attrs[4] -= 101; // wrap both ways
                 if(e.attrs[5] < 0) e.attrs[5] += 101; // scale, wrap around
                 if(e.attrs[6] < 0) e.attrs[6] = 0; // flags, clamp
-                static const int mdlfmap[MDLF_MAX] = { EF_HIDE, EF_NOCOLLIDE, EF_NOSHADOW, EF_NOTRIGCOL };
+                e.attrs[17] = clamp(e.attrs[17], 0, MAPMODELLODSCALEMAX); // lod scale percentage, 0 is the usual 100
+                if(e.attrs[22] < 0) e.attrs[22] = -1; // wind percentage, 0 is the usual and negative is none
+                static const int mdlfmap[MDLF_MAX] = { EF_HIDE, EF_NOCOLLIDE, EF_NOSHADOW, EF_NOTRIGCOL, EF_FULLBRIGHT, EF_NOLOD, EF_ONLYSHADOW, EF_STATICSHADOW };
                 loopj(MDLF_MAX)
                 {
                     if(e.flags&mdlfmap[j] && !(e.attrs[6]&(1<<j))) e.flags &= ~mdlfmap[j];
@@ -2274,8 +2389,9 @@ namespace entities
             {
                 while(e.attrs[0] < 0) e.attrs[0] += WORLDCOL_MAX; // type
                 while(e.attrs[0] >= WORLDCOL_MAX) e.attrs[0] -= WORLDCOL_MAX; // wrap both ways
-                if(e.attrs[1] < 0) e.attrs[1] = 0; // flags, clamp
-                if(e.attrs[1] > WORLDCOL_F_ALL) e.attrs[1] = WORLDCOL_F_ALL; // flags, clamp
+                e.attrs[1] &= WORLDCOL_F_ALL; // flags, mask
+                e.attrs[2] = clamp(e.attrs[2], 0, 100); // strength, 0 is full
+                e.attrs[3] &= WORLDCOL_SEL_ALL; // select, mask
                 break;
             }
             case DECAL:
@@ -2527,6 +2643,7 @@ namespace entities
         int flags = SND_MAP|SND_TRACKED|SND_VELEST;
         if(looping) flags |= SND_LOOP;
         loopk(SND_LAST) if(e.attrs[6]&(1<<k)) flags |= 1<<k;
+        if(e.attrs[6]&SND_ENTYIELD) flags |= SND_YIELD;
 
         float gain = e.attrs[1] > 0 ? e.attrs[1] / 100.f : 1.f, pitch = e.attrs[2] > 0 ? e.attrs[2] / 100.f : 1.f,
               rolloff = e.attrs[3] > 0 ? e.attrs[3] / 100.f : -1.f, refdist = e.attrs[4] > 0 ? e.attrs[4] / 100.f : -1.f, maxdist = e.attrs[5] > 0 ? e.attrs[5] / 100.f : -1.f,
@@ -2636,7 +2753,7 @@ namespace entities
                         }
                         break;
                     case 1: case 2:
-                        loopenti(PLAYERSTART) if(ents[i]->type == PLAYERSTART && (k == 2 || isallowed(i)))
+                        loopenti(PLAYERSTART) if(ents[i]->type == PLAYERSTART && (k == 2 ? inlayout(*ents[i]) : isallowed(i)))
                         {
                             gameentity &e = *(gameentity *)ents[i];
                             if(k == 1 && e.attrs[0] != d->team) continue;
@@ -2672,7 +2789,10 @@ namespace entities
         updateenvzone(&e);
 
         if(local && m_edit(game::gamemode) && game::player1->state == CS_EDITING)
+        {
             client::addmsg(N_EDITENT, "ri5iv", i, (int)(e.o.x*DMF), (int)(e.o.y*DMF), (int)(e.o.z*DMF), e.type, e.attrs.length(), e.attrs.length(), e.attrs.getbuf());
+            client::addeditcost(EDITCOST_ENT);
+        }
         if(e.type < MAXENTTYPES)
         {
             firstenttype[e.type] = min(firstenttype[e.type], i);
@@ -2690,6 +2810,7 @@ namespace entities
 
     bool maylink(int type, int ver)
     {
+        if(!isent(type)) return false;
         if(enttype[type].links && enttype[type].links <= (ver ? ver : VERSION_GAME)) return true;
         return false;
     }
@@ -2714,6 +2835,7 @@ namespace entities
     {
         if(ents.inrange(index) && ents.inrange(node) && index != node && canlink(index, node, local && verbose))
         {
+            changedmapmodels(); // linked map models can be triggered, so shadows hold nothing of them across frames
             gameentity &e = *(gameentity *)ents[index], &f = *(gameentity *)ents[node];
             bool recip = (enttype[e.type].reclink&(1<<f.type)) || (enttype[f.type].reclink&(1<<e.type));
             int g = -1, h = -1;
@@ -2725,7 +2847,7 @@ namespace entities
                     e.links.remove(g);
                     if(recip && h >= 0) f.links.remove(h);
                     fixentity(index, true);
-                    if(local && m_edit(game::gamemode)) client::addmsg(N_EDITLINK, "ri3", 0, index, node);
+                    if(local && m_edit(game::gamemode) && client::addmsg(N_EDITLINK, "ri3", 0, index, node)) client::addeditcost(EDITCOST_ENT);
                     if(verbose > 2) conoutf(colourgrey, "Entity %s (%d) and %s (%d) delinked", enttype[ents[index]->type].name, index, enttype[ents[node]->type].name, node);
                     return true;
                 }
@@ -2734,7 +2856,7 @@ namespace entities
                     f.links.add(index);
                     if(recip && e.links.find(node) < 0) e.links.add(node);
                     fixentity(node, true);
-                    if(local && m_edit(game::gamemode)) client::addmsg(N_EDITLINK, "ri3", 1, node, index);
+                    if(local && m_edit(game::gamemode) && client::addmsg(N_EDITLINK, "ri3", 1, node, index)) client::addeditcost(EDITCOST_ENT);
                     if(verbose > 2) conoutf(colourgrey, "Entity %s (%d) and %s (%d) linked", enttype[ents[node]->type].name, node, enttype[ents[index]->type].name, index);
                     return true;
                 }
@@ -2744,7 +2866,7 @@ namespace entities
                 f.links.remove(g);
                 if(recip && (h = e.links.find(node)) >= 0) e.links.remove(h);
                 fixentity(node, true);
-                if(local && m_edit(game::gamemode)) client::addmsg(N_EDITLINK, "ri3", 0, node, index);
+                if(local && m_edit(game::gamemode) && client::addmsg(N_EDITLINK, "ri3", 0, node, index)) client::addeditcost(EDITCOST_ENT);
                 if(verbose > 2) conoutf(colourgrey, "Entity %s (%d) and %s (%d) delinked", enttype[ents[node]->type].name, node, enttype[ents[index]->type].name, index);
                 return true;
             }
@@ -2753,7 +2875,7 @@ namespace entities
                 e.links.add(node);
                 if(recip && f.links.find(index) < 0) f.links.add(index);
                 fixentity(index, true);
-                if(local && m_edit(game::gamemode)) client::addmsg(N_EDITLINK, "ri3", 1, index, node);
+                if(local && m_edit(game::gamemode) && client::addmsg(N_EDITLINK, "ri3", 1, index, node)) client::addeditcost(EDITCOST_ENT);
                 if(verbose > 2) conoutf(colourgrey, "Entity %s (%d) and %s (%d) linked", enttype[ents[index]->type].name, index, enttype[ents[node]->type].name, node);
                 return true;
             }
@@ -2860,48 +2982,31 @@ namespace entities
             e.attrs[5] = 0;
         }
 
-        if(gver <= 218 && e.type == WEAPON)
-        { // insert mine before rockets (9 -> 10) after grenades (8)
-            if(e.attrs[0] >= 9) e.attrs[0]++;
+        // lodoff was world units squared into each switch distance, and now it's a percentage scale of size on screen
+        // negative values never took effect, as the sign was lost, so those are left at the usual scale
+        if(mver <= 59 && e.type == MAPMODEL && e.attrs[17])
+        {
+            float off = e.attrs[17]/MAPMODELLODOFFDIST;
+            e.attrs[17] = off > 0 ? int(round(sqrtf(1 + off*off)*100)) : 0;
         }
 
-        if(gver <= 221 && e.type == WEAPON)
+        if(gver <= 218)
+        { // insert mine before rockets (9 -> 10) after grenades (8)
+            if(e.type == WEAPON && e.attrs[0] >= 9) e.attrs[0]++;
+            if(e.type == ACTOR && e.attrs[6] >= 10) e.attrs[6]++; // actor weapon is stored offset by one
+        }
+
+        if(gver <= 221)
         { // insert zapper before rifle (7 -> 8) after plasma (6)
-            if(e.attrs[0] >= 7) e.attrs[0]++;
+            if(e.type == WEAPON && e.attrs[0] >= 7) e.attrs[0]++;
+            if(e.type == ACTOR && e.attrs[6] >= 8) e.attrs[6]++;
         }
 
         if(gver <= 223 && e.type == ROUTE) e.type = NOTUSED; // removing old route entity
 
-        bool fixedpalette = false;
         if(gver <= 244)
         {
             if((e.type == PLAYERSTART || e.type == AFFINITY) && e.attrs[0] > T_OMEGA) e.type = NOTUSED;
-            if(e.type == PARTICLES)
-            {
-                switch(e.attrs[0])
-                {
-                    case 0: fixedpalette = true; game::fixpalette(e.attrs[5], e.attrs[6], gver); break;
-                    case 3: fixedpalette = true; game::fixpalette(e.attrs[3], e.attrs[4], gver); break;
-                    case 4: fixedpalette = true; game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
-                    case 5: fixedpalette = true; game::fixpalette(e.attrs[3], e.attrs[4], gver); break;
-                    case 6: fixedpalette = true; game::fixpalette(e.attrs[4], e.attrs[5], gver); game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
-                    case 7: fixedpalette = true; game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
-                    case 8: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                    case 9: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                    case 10: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                    case 11: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                    case 12: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                    case 13: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                    case 14: fixedpalette = true; game::fixpalette(e.attrs[8], e.attrs[9], gver); break;
-                    case 15: fixedpalette = true; game::fixpalette(e.attrs[8], e.attrs[9], gver); break;
-                    default: break;
-                }
-            }
-            else if(enttype[e.type].palattr >= 0)
-            {
-                game::fixpalette(e.attrs[enttype[e.type].palattr], e.attrs[enttype[e.type].palattr+1], gver);
-                fixedpalette = true;
-            }
             if(enttype[e.type].modesattr >= 0)
             { // removing freestyle and multi
                 int mattr = enttype[e.type].modesattr+1;
@@ -2966,39 +3071,54 @@ namespace entities
             }
         }
 
+        if(gver <= 273 && e.type == ACTOR && e.attrs[6] >= 10) e.attrs[6]++; // insert corroder for actor weapons, stored offset by one
+
         if(gver <= 273 && e.type == WEAPON)
         { // insert corroder before grenade (9 -> 10) after rifle (8)
             if(e.attrs[0] >= 9) e.attrs[0]++;
+        }
 
-            if(!fixedpalette)
+        if(gver <= 282)
+        { // insert trident before grenade (10 -> 11) after corroder (9)
+            if(e.type == WEAPON && e.attrs[0] >= 10) e.attrs[0]++;
+            if(e.type == ACTOR && e.attrs[6] >= 11) e.attrs[6]++; // actor weapon is stored offset by one
+        }
+
+        if(gver <= 289 && e.type == PARTICLES && e.attrs[0] == 3) e.attrs[5] = e.attrs[6] = 0; // fireballs took their palette from their type and blend, so clear the palette moved to 5 and 6
+
+        if(gver <= 298 && e.type == AFFINITY)
+        { // the id named a defend point through its point_N alias, so it moves to the name and the affinity belongs to every layout
+            e.attrs[7] = e.attrs[5];
+            e.attrs[5] = 0;
+        }
+
+        // palettes are fixed last, as earlier steps may move their attributes
+        if(e.type == PARTICLES)
+        {
+            switch(e.attrs[0])
             {
-                if(e.type == PARTICLES)
-                {
-                    switch(e.attrs[0])
-                    {
-                        case 0: fixedpalette = true; game::fixpalette(e.attrs[5], e.attrs[6], gver); break;
-                        case 3: fixedpalette = true; game::fixpalette(e.attrs[3], e.attrs[4], gver); break;
-                        case 4: fixedpalette = true; game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
-                        case 5: fixedpalette = true; game::fixpalette(e.attrs[3], e.attrs[4], gver); break;
-                        case 6: fixedpalette = true; game::fixpalette(e.attrs[4], e.attrs[5], gver); game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
-                        case 7: fixedpalette = true; game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
-                        case 8: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                        case 9: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                        case 10: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                        case 11: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                        case 12: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                        case 13: fixedpalette = true; game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
-                        case 14: fixedpalette = true; game::fixpalette(e.attrs[8], e.attrs[9], gver); break;
-                        case 15: fixedpalette = true; game::fixpalette(e.attrs[8], e.attrs[9], gver); break;
-                        default: break;
-                    }
-                }
-                else if(enttype[e.type].palattr >= 0)
-                {
-                    game::fixpalette(e.attrs[enttype[e.type].palattr], e.attrs[enttype[e.type].palattr+1], gver);
-                    fixedpalette = true;
-                }
+                case 0: game::fixpalette(e.attrs[5], e.attrs[6], gver); break;
+                case 3: game::fixpalette(e.attrs[5], e.attrs[6], gver); break;
+                case 4: game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
+                case 5: game::fixpalette(e.attrs[4], e.attrs[5], gver); break;
+                case 6: game::fixpalette(e.attrs[4], e.attrs[5], gver); game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
+                case 7: game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
+                case 8: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 9: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 10: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 11: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 12: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 13: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 14: game::fixpalette(e.attrs[8], e.attrs[9], gver); break;
+                case 15: game::fixpalette(e.attrs[8], e.attrs[9], gver); break;
+                case 16: case 17: case 19: case 23: case 24: case 25: game::fixpalette(e.attrs[9], e.attrs[10], gver); break;
+                case 18: case 20: case 21: case 22: game::fixpalette(e.attrs[6], e.attrs[7], gver); break;
+                default: break;
             }
+        }
+        else if(enttype[e.type].palattr >= 0)
+        {
+            game::fixpalette(e.attrs[enttype[e.type].palattr], e.attrs[enttype[e.type].palattr+1], gver);
         }
     }
 
@@ -3027,6 +3147,7 @@ namespace entities
         loopv(ents)
         {
             gameentity &e = *(gameentity *)ents[i];
+            if(!isent(e.type)) e.type = NOTUSED; // a type this game doesn't have would index past its tables
             e.attrs.setsize(numattrs(e.type), 0);
             if(gver < VERSION_GAME) importent(e, i, mver, gver);
             fixentity(i, false);
@@ -3058,7 +3179,7 @@ namespace entities
                 e.flags |= EF_VIRTUAL;
                 e.o = ents[i]->o;
                 e.attrs.add(0, numattrs(ACTOR));
-                e.attrs[0] = A_ENEMY + (i % A_CLAMP);
+                e.attrs[0] = i % A_CLAMP; // an offset from A_ENEMY, like an actor placed in the map
                 
                 switch(ents[i]->type)
                 {
@@ -3133,6 +3254,32 @@ namespace entities
         initmapsound();
     }
 
+    FVAR(IDF_PERSIST, entityviewcull, 0, 32, FVAR_MAX); // margin when skipping entity UIs and edit helpers outside the view, 0 disables
+
+    static vec viewculldir(0, 0, 0);
+    static float viewcullangle = 0;
+
+    static void updateviewcull()
+    {
+        viewculldir = vec(camera1->yaw * RAD, camera1->pitch * RAD);
+        float tanx = tanf(curfov * 0.5f * RAD), tany = tanf(fovy * 0.5f * RAD);
+        viewcullangle = atanf(sqrtf(tanx * tanx + tany * tany)); // half the diagonal of the view
+    }
+
+    // whether a sphere around pos might be seen by the camera, there can be a UI and several helpers per entity
+    static bool inview(const vec &pos, float radius = 0)
+    {
+        if(!entityviewcull) return true;
+        radius += entityviewcull;
+        vec dir = vec(pos).sub(camera1->o);
+        float dist = dir.magnitude();
+        if(dist <= radius) return true;
+        float angle = acosf(clamp(dir.dot(viewculldir) / dist, -1.0f, 1.0f));
+        return angle <= viewcullangle + asinf(min(radius / dist, 1.0f));
+    }
+
+    static inline bool inview(const vec &from, const vec &to) { return inview(vec(from).add(to).mul(0.5f), from.dist(to) * 0.5f); }
+
     #define renderfocus(i,f) \
     { \
         gameentity &e = *(gameentity *)ents[i]; \
@@ -3152,7 +3299,7 @@ namespace entities
                     both = true;
                     break;
                 }
-                part_trace(e.o, f.o, showentsize, 1, 1, both ? entlinkcolourboth : entlinkcolour, showentinterval);
+                if(inview(e.o, f.o)) part_trace(e.o, f.o, showentsize, 1, 1, both ? entlinkcolourboth : entlinkcolour, showentinterval);
             }
         }
     }
@@ -3176,7 +3323,12 @@ namespace entities
                 targpitch += e.pitch; \
                 fixrange(targyaw, targpitch); \
             } \
-            part_dir(o, targyaw, targpitch, length, showentsize, 1, fade, colour, showentinterval); \
+            if(inview(o, length)) part_dir(o, targyaw, targpitch, length, showentsize, 1, fade, colour, showentinterval); \
+        }
+        #define entradiuspart(o,r,colour) \
+        { \
+            vec entradius = r; \
+            if(inview(o, max(entradius.x, max(entradius.y, entradius.z)))) part_radius(o, entradius, showentsize, 1, 1, colour); \
         }
         if(showentradius >= level)
         {
@@ -3184,45 +3336,46 @@ namespace entities
             {
                 case PLAYERSTART:
                 {
-                    part_radius(vec(pos).add(vec(0, 0, actors[A_PLAYER].height*0.5f)), vec(actors[A_PLAYER].radius, actors[A_PLAYER].radius, actors[A_PLAYER].height*0.5f), showentsize, 1, 1, TEAM(e.attrs[0], colour));
+                    entradiuspart(vec(pos).add(vec(0, 0, actors[A_PLAYER].height*0.5f)), vec(actors[A_PLAYER].radius, actors[A_PLAYER].radius, actors[A_PLAYER].height*0.5f), TEAM(e.attrs[0], colour));
                     break;
                 }
                 case ENVMAP:
                 {
                     int s = e.attrs[0] ? clamp(e.attrs[0], 0, 10000) : envmapradius;
-                    if(s > 0) part_radius(pos, vec(float(s)), showentsize, 1, 1, entradiuscolour);
+                    if(s > 0) entradiuspart(pos, vec(float(s)), entradiuscolour);
                     break;
                 }
                 case ACTOR:
                 {
                     int atype = clamp(e.attrs[0], 0, int(A_TOTAL-1)) + A_ENEMY, team = atype >= A_ENVIRONMENT ? T_ENVIRONMENT : T_ENEMY;
-                    part_radius(vec(pos).add(vec(0, 0, actors[atype].height*0.5f)), vec(actors[atype].radius, actors[atype].radius, actors[atype].height*0.5f), showentsize, 1, 1, TEAM(team, colour));
-                    part_radius(pos, vec(ai::ALERTMAX), showentsize, 1, 1, TEAM(team, colour));
+                    entradiuspart(vec(pos).add(vec(0, 0, actors[atype].height*0.5f)), vec(actors[atype].radius, actors[atype].radius, actors[atype].height*0.5f), TEAM(team, colour));
+                    entradiuspart(pos, vec(ai::ALERTMAX), TEAM(team, colour));
                     break;
                 }
                 case MAPSOUND:
                 {
-                    if(e.attrs[4] > 0) part_radius(pos, vec(float(e.attrs[4])), showentsize, 1, 1, entradiuscolour);
-                    if(e.attrs[5] > 0) part_radius(pos, vec(float(e.attrs[5])), showentsize, 1, 1, entradiuscolour);
+                    if(e.attrs[4] > 0) entradiuspart(pos, vec(float(e.attrs[4])), entradiuscolour);
+                    if(e.attrs[5] > 0) entradiuspart(pos, vec(float(e.attrs[5])), entradiuscolour);
                     break;
                 }
                 case WIND:
                 {
-                    if(e.attrs[3] > 0) part_radius(pos, vec(float(e.attrs[3])), showentsize, 1, 1, entradiuscolour);
+                    if(e.attrs[3] > 0) entradiuspart(pos, vec(float(e.attrs[3])), entradiuscolour);
                     break;
                 }
                 case LIGHT:
                 {
+                    if(e.attrs[6]&L_COLOURONLY) break; // lights nothing, so has no reach to show
                     int radius = e.attrs[0], spotlight = -1;
                     vec color(1, 1, 1);
                     getlightfx(e, &radius, &spotlight, &color, true);
                     if(e.attrs[0] > 0 && e.attrs[0] != radius)
-                        part_radius(pos, vec(float(e.attrs[0])), showentsize, 1, 1, color.tohexcolor());
-                    if(radius > 0) part_radius(pos, vec(float(radius)), showentsize, 1, 1, color.tohexcolor());
+                        entradiuspart(pos, vec(float(e.attrs[0])), color.tohexcolor());
+                    if(radius > 0) entradiuspart(pos, vec(float(radius)), color.tohexcolor());
                     if(ents.inrange(spotlight))
                     {
                         gameentity &f = *(gameentity *)ents[spotlight];
-                        part_cone(pos, vec(dynamic ? f.pos() : f.o).sub(pos).safenormalize(), radius, clamp(int(f.attrs[1]), 1, 89), showentsize, 1, 1, color.tohexcolor());
+                        if(inview(pos, radius)) part_cone(pos, vec(dynamic ? f.pos() : f.o).sub(pos).safenormalize(), radius, clamp(int(f.attrs[1]), 1, 89), showentsize, 1, 1, color.tohexcolor());
                     }
                     break;
                 }
@@ -3231,26 +3384,26 @@ namespace entities
                     if(e.flags&EF_BBZONE) break;
                     float radius = max(e.attrs[2], e.attrs[3], e.attrs[4]);
                     if(!radius) radius = enttype[e.type].radius;
-                    part_radius(pos, vec(radius), showentsize, 1, 1, entradiuscolour);
+                    entradiuspart(pos, vec(radius), entradiuscolour);
                 }
                 case AFFINITY:
                 {
                     float radius = enttype[e.type].radius;
-                    part_radius(pos, vec(radius), showentsize, 1, 1, TEAM(e.attrs[0], colour));
+                    entradiuspart(pos, vec(radius), TEAM(e.attrs[0], colour));
                     radius = radius*3/4; // capture pickup dist
-                    part_radius(pos, vec(radius), showentsize, 1, 1, TEAM(e.attrs[0], colour));
+                    entradiuspart(pos, vec(radius), TEAM(e.attrs[0], colour));
                     break;
                 }
                 case CAMERA:
                 {
-                    if(e.attrs[4] > 0) part_radius(pos, vec(float(e.attrs[4])), showentsize, 1, 1, entradiuscolour);
-                    if(e.attrs[5] > 0) part_radius(pos, vec(float(e.attrs[5])), showentsize, 1, 1, entradiuscolour);
-                    part_cone(pos, vec(e.attrs[2]*RAD, e.attrs[3]*RAD).safenormalize(), 128, e.attrs[11] > 0 ? clamp(e.attrs[11], 1, 89) : 89, 0, showentsize, 1, 1, entradiuscolour);
+                    if(e.attrs[4] > 0) entradiuspart(pos, vec(float(e.attrs[4])), entradiuscolour);
+                    if(e.attrs[5] > 0) entradiuspart(pos, vec(float(e.attrs[5])), entradiuscolour);
+                    if(inview(pos, 128)) part_cone(pos, vec(e.attrs[2]*RAD, e.attrs[3]*RAD).safenormalize(), 128, e.attrs[11] > 0 ? clamp(e.attrs[11], 1, 89) : 89, 0, showentsize, 1, 1, entradiuscolour);
                     break;
                 }
                 case MAPUI:
                 {
-                    if(e.attrs[4] > 0) part_radius(pos, vec(float(e.attrs[4])), showentsize, 1, 1, entradiuscolour);
+                    if(e.attrs[4] > 0) entradiuspart(pos, vec(float(e.attrs[4])), entradiuscolour);
                     break;
                 }
                 default:
@@ -3258,9 +3411,9 @@ namespace entities
                     float radius = enttype[e.type].radius;
                     if((e.type == TRIGGER || e.type == TELEPORT || e.type == PUSHER || e.type == CHECKPOINT) && e.attrs[e.type == CHECKPOINT ? 0 : 3])
                         radius = e.attrs[e.type == CHECKPOINT ? 0 : 3];
-                    if(radius > 0) part_radius(pos, vec(radius), showentsize, 1, 1, entradiuscolour);
+                    if(radius > 0) entradiuspart(pos, vec(radius), entradiuscolour);
                     if(e.type == PUSHER && e.attrs[4] > 0 && e.attrs[4] < radius)
-                        part_radius(pos, vec(float(e.attrs[4])), showentsize, 1, 1, entradiuscolour);
+                        entradiuspart(pos, vec(float(e.attrs[4])), entradiuscolour);
                     break;
                 }
             }
@@ -3326,6 +3479,8 @@ namespace entities
             }
         }
         if(enttype[e.type].links && showentlinks >= level) renderlinked(e, idx);
+        #undef entradiuspart
+        #undef entdirpart
     }
 
     void reset()
@@ -3338,6 +3493,19 @@ namespace entities
     {
         if(load) reset();
     }
+
+    enum { PICK_SELECTED = 1<<0, PICK_HOVERED = 1<<1 };
+    static vector<uchar> entpicked; // selected or hovered flags, refreshed per frame instead of searching the lists per entity
+
+    static void updatepicked()
+    {
+        entpicked.setsize(0);
+        loopv(ents) entpicked.add(0);
+        loopv(entgroup) if(entpicked.inrange(entgroup[i])) entpicked[entgroup[i]] |= PICK_SELECTED;
+        loopv(enthover) if(entpicked.inrange(enthover[i])) entpicked[enthover[i]] |= PICK_HOVERED;
+    }
+
+    static inline bool picked(int n, int flags = PICK_SELECTED|PICK_HOVERED) { return entpicked.inrange(n) && entpicked[n]&flags; }
 
     static bool hasmapsoundsel()
     {
@@ -3357,7 +3525,11 @@ namespace entities
         loopv(ents)
             if(ents[i]->type != NOTUSED && !(ents[i]->flags&EF_VIRTUAL))
                 ((gameentity *)ents[i])->getcurpos();
-        
+
+        // mute the others while map sounds are selected, worked out once rather than per map sound
+        bool mutesounds = game::player1->state == CS_EDITING && mapsoundautomute && hasmapsoundsel();
+        if(mutesounds) updatepicked();
+
         loopenti(MAPSOUND)
         {
             gameentity &e = *(gameentity *)ents[i];
@@ -3374,11 +3546,7 @@ namespace entities
                 if(issound(e.schan))
                 {
                     // Mute non-selected mapsounds
-                    soundsources[e.schan].mute =
-                        game::player1->state == CS_EDITING &&
-                        hasmapsoundsel() &&
-                        mapsoundautomute &&
-                        entgroup.find(i) < 0;
+                    soundsources[e.schan].mute = mutesounds && !picked(i, PICK_SELECTED);
 
                     if(triggered && soundsources[e.schan].flags&SND_LOOP && !e.spawned() && (e.lastemit < 0 || lastmillis-e.lastemit > triggertime(e, true)))
                     {
@@ -3445,38 +3613,177 @@ namespace entities
 
     int showlevel(int n)
     {
-        return game::player1->state == CS_EDITING ? ((entgroup.find(n) >= 0 || enthover.find(n) >= 0) ? 1 : 2) : 3;
+        return game::player1->state == CS_EDITING ? (picked(n) ? 1 : 2) : 3;
     }
 
-    bool radarallow(const vec &o, int id, vec &dir, float &dist, bool justtest = false)
+    // whether visibility aids (radar blips, auras and rim lights) are allowed for an item, dir and dist being from o to it, at pos when given (a dropped weapon) or else where the entity sits
+    bool radarallow(const vec &o, int id, vec &dir, float &dist, bool justtest = false, const vec *pos = NULL)
     {
         if(!ents.inrange(id) || m_hard(game::gamemode, game::mutators)) return false;
         if(justtest) return true;
-        dir = vec(((gameentity *)ents[id])->pos()).sub(o);
+        dir = vec(pos ? *pos : ((gameentity *)ents[id])->pos()).sub(o);
         dist = dir.magnitude();
         if(hud::radarlimited(dist)) return false;
         return true;
     }
 
-    bool haloallow(const vec &o, int id, bool justtest)
+    // the weapon pickups loopradarweapons gathers for the radar, read by its accessors while it runs
+    struct radarweapon
     {
-        if(!ents.inrange(id)) return false;
-        if(drawtex != DRAWTEX_HALO) return true;
-        if(!entityhalos || !halosurf.check()) return false;
+        vec pos;
+        int weap, millis, cls;
+        bool reach;
+    };
+    static vector<radarweapon> radarweapons;
+
+    FVAR(IDF_PERSIST, weaponlowammo, 0, 0.1f, 1); // the share of a full load at or below which a weapon counts as low on ammo, for the radar, minimap, bearing and HUD
+
+    // whether a player holds none of a weapon's ammo, clip and store, or no more than weaponlowammo of a full load
+    static bool lowammo(gameent *d, int weap)
+    {
+        if(!isweap(weap)) return false;
+        int ammo = d->getammo(weap, lastmillis, true), full = W(weap, ammoclip) + max(W(weap, ammostore), 0);
+        return ammo <= 0 || ammo <= full * weaponlowammo;
+    }
+    ICOMMAND(0, getlowammo, "si", (char *who, int *weap),
+    {
+        gameent *d = game::getclient(client::parseplayer(who));
+        intret(d && lowammo(d, *weap) ? 1 : 0);
+    });
+
+    // which of the radar's classes a weapon is in: 1 = super weapons, 2 = explosives, 4 = one the focus can use now, with 16 when they're out or low on ammo for it, 8 = the rest
+    static int radarweaponclass(gameentity &e, int attr, int sweap)
+    {
+        if(attr >= W_SUPER && attr < W_ALL) return 1;
+        if(attr >= W_ITEM && attr < W_SUPER) return 2;
+        if(game::viewall()) return 4;
+        if(!game::focus->canuse(game::gamemode, game::mutators, e.type, attr, e.attrs, sweap, lastmillis, W_S_ALL, !showentfull)) return 8;
+        return lowammo(game::focus, attr) ? 4|16 : 4;
+    }
+
+    // how high a weapon draws among the others: super weapons on top, then those the focus is low on ammo for, then the rest
+    static int radarweaponlayer(const radarweapon &r) { return r.cls&1 ? 2 : (r.cls&16 ? 1 : 0); }
+
+    // lower layers first, and further away first within one, so the nearest of the highest draws on top
+    static bool radarweaponorder(const radarweapon &a, const radarweapon &b)
+    {
+        int la = radarweaponlayer(a), lb = radarweaponlayer(b);
+        if(la != lb) return la < lb;
+        return a.pos.squaredist(camera1->o) > b.pos.squaredist(camera1->o);
+    }
+
+    static void addradarweapon(const vec &pos, int id, int classes, float maxdist, int sweap, int millis)
+    {
+        gameentity &e = *(gameentity *)ents[id];
+        if(e.type != WEAPON) return;
+        int attr = m_attr(e.type, e.attrs[0]);
+        if(!isweap(attr)) return;
+        int cls = radarweaponclass(e, attr, sweap);
+        if(!(cls&classes)) return;
+        vec dir(0, 0, 0);
+        float dist = -1;
+        if(!radarallow(camera1->o, id, dir, dist, false, &pos) || (maxdist > 0 && dist > maxdist)) return;
+
+        radarweapon &r = radarweapons.add();
+        r.pos = pos;
+        r.weap = attr;
+        r.millis = millis;
+        r.cls = cls;
+        r.reach = game::focus->isalive() && pos.dist(game::focus->o) - game::focus->radius <= enttype[e.type].radius; // as collateitems picks it up
+    }
+
+    // the weapons lying at their spawns and those dropped, in the classes given and within maxdist when it's above 0, in the order to draw them
+    ICOMMAND(0, loopradarweapons, "rife", (ident *id, int *classes, float *maxdist, uint *body),
+    {
+        radarweapons.setsize(0);
+        if(!*classes) return;
+
+        int sweap = m_weapon(game::focus->actortype, game::gamemode, game::mutators);
+        loopv(ents)
+        {
+            gameentity &e = *(gameentity *)ents[i];
+            if(e.type != WEAPON || e.flags&EF_VIRTUAL || !e.spawned() || !isallowed(e)) continue;
+            addradarweapon(e.pos(), i, *classes, *maxdist, sweap, lastmillis - e.lastspawn);
+        }
+        loopv(projs::typeprojs[PROJ_ENTITY])
+        {
+            projent &proj = *projs::typeprojs[PROJ_ENTITY][i];
+            if(proj.projtype != PROJ_ENTITY || !proj.ready() || !ents.inrange(proj.id) || !isallowed(proj.id)) continue;
+            addradarweapon(proj.o, proj.id, *classes, *maxdist, sweap, proj.lifemillis - proj.lifetime);
+        }
+        if(radarweapons.empty()) return;
+        radarweapons.sort(radarweaponorder);
+
+        loopstart(id, stack);
+        loopv(radarweapons)
+        {
+            loopiter(id, stack, i);
+            execute(body);
+        }
+        loopend(id, stack);
+    });
+
+    #define RADARWEAPONCMD(name, fmt, body) ICOMMAND(0, getradarweapon##name, "i", (int *n), if(radarweapons.inrange(*n)) { radarweapon &r = radarweapons[*n]; fmt(body); });
+    RADARWEAPONCMD(weap, intret, r.weap);
+    RADARWEAPONCMD(class, intret, r.cls); // 1 = super weapon, 2 = explosive, 4 = one the focus can use now, with 16 when out or low on ammo for it, 8 = the rest
+    RADARWEAPONCMD(dist, floatret, r.pos.dist(camera1->o));
+    RADARWEAPONCMD(reach, intret, r.reach ? 1 : 0); // whether the focus is close enough to pick it up
+    RADARWEAPONCMD(streak, floatret, itemstreak(r.millis)); // how far across its streak has swept, -1 when it isn't
+    ICOMMAND(0, getradarweapondir, "i", (int *n),
+    {
+        if(!radarweapons.inrange(*n)) return;
+        vec dir = vec(radarweapons[*n].pos).sub(camera1->o);
+        dir.rotate_around_z(-camera1->yaw*RAD).normalize();
+        floatret(-atan2(dir.x, dir.y)/RAD);
+    });
+
+    bool auraallow(const vec &o, int id, bool justtest, const vec *pos)
+    {
+        if(!ents.inrange(id) || !entityauras || !aurasurf.check()) return false;
         if(enttype[ents[id]->type].usetype != EU_ITEM && !game::player1->isediting()) return false;
 
         vec dir(0, 0, 0);
         float dist = -1;
-        if(!radarallow(o, id, dir, dist, justtest)) return false;
-        if(dist > halodist) return false;
+        if(!radarallow(o, id, dir, dist, justtest, pos)) return false;
+        if(dist > auradist) return false;
 
         return true;
     }
 
+    // how far across an item's streak has swept, millis after it appeared, -1 when it isn't, as its model and blip show it
+    float itemstreak(int millis)
+    {
+        int len = int(ceilf(entitystreaktime * itemfadetime));
+        if(!entitystreak || entitystreakbright <= 0 || len <= 0 || millis < 0 || millis >= len) return -1;
+        return millis / float(len);
+    }
+
+    ICOMMAND(0, getitemstreak, "i", (int *millis), floatret(itemstreak(*millis))); // how far across an item's streak has swept, millis after it appeared, -1 when it isn't
+
+    // a streak sweeps once across an item as it appears, in its weapon's colour where it has one
+    void setitemstreak(modelstate &mdl, int millis, int colour)
+    {
+        float progress = itemstreak(millis);
+        if(progress < 0) return;
+        game::setstreak(mdl, vec::fromcolor(colour >= 0 ? colour : pulsehexcol(PULSE_BUFF)), progress, entitystreakbright, entitystreaksharp, entitystreakglow);
+    }
+
+    bool rimlightallow(const vec &o, int id, bool justtest)
+    {
+        if(!ents.inrange(id) || entityrimbright <= 0 || !rimlights) return false;
+        if(enttype[ents[id]->type].usetype != EU_ITEM && !game::player1->isediting()) return false;
+
+        vec dir(0, 0, 0);
+        float dist = -1;
+        return radarallow(o, id, dir, dist, true); // seen at any distance, unlike the radar
+    }
+
     void render()
     {
+        if(game::player1->state == CS_EDITING) updatepicked();
+        updateviewcull();
         float offset = entrailoffset;
-        if(drawtex != DRAWTEX_HALO) loopv(railways)
+        loopv(railways)
         {
             railway &r = railways[i];
             if(!drawtex && showentrails)
@@ -3489,7 +3796,11 @@ namespace entities
                 }
                 if(draw)
                 {
-                    loopvj(r.rails) part_trace(vec(r.rails[j].pos).addz(offset), vec(r.rails[r.rails.inrange(j+1) ? j+1 : r.retpoint].pos).addz(offset), 1, 1, 1, entselcolourrail);
+                    loopvj(r.rails)
+                    {
+                        vec from = vec(r.rails[j].pos).addz(offset), to = vec(r.rails[r.rails.inrange(j+1) ? j+1 : r.retpoint].pos).addz(offset);
+                        if(inview(from, to)) part_trace(from, to, 1, 1, 1, entselcolourrail);
+                    }
                     offset += entrailoffset;
                 }
             }
@@ -3510,7 +3821,7 @@ namespace entities
                 if(r.animtype > 0) mdl.anim = r.animtype|ANIM_LOOP;
                 if(r.animtime > 0) mdl.basetime = r.animtime;
                 if(r.animoffset > 0) mdl.basetime += r.animoffset;
-                if(r.animspeed > 0) mdl.speed = 1/r.animspeed;
+                if(r.animspeed > 0) mdl.speed = r.animspeed;
                 mdl.yaw += e.yaw;
                 mdl.pitch += e.pitch;
                 dynent *d = NULL;
@@ -3523,9 +3834,9 @@ namespace entities
             }
         }
 
-        if(!(DRAWTEX_GAMEHALO&(1<<drawtex))) return;
+        if(!(DRAWTEX_GAME&(1<<drawtex))) return;
 
-        bool cansee = DRAWTEX_GAMEHALO&(1<<drawtex) && game::player1->isediting() && !editinhibit,
+        bool cansee = game::player1->isediting() && !editinhibit,
              shouldshow = !drawtex && shouldshowents(cansee ? 1 : (!entgroup.empty() || !enthover.empty() ? 2 : 3));
 
         int sweap = m_weapon(game::focus->actortype, game::gamemode, game::mutators),
@@ -3535,7 +3846,7 @@ namespace entities
         for(int i = fstent; i < lstent; i++)
         {
             gameentity &e = *(gameentity *)ents[i];
-            if(e.type <= NOTUSED || e.type >= MAXENTTYPES || e.flags&EF_VIRTUAL || !haloallow(camera1->o, i)) continue;
+            if(e.type <= NOTUSED || e.type >= MAXENTTYPES || e.flags&EF_VIRTUAL) continue;
             if(!cansee && (enttype[e.type].usetype != EU_ITEM || (!e.spawned() && (e.lastemit && lastmillis - e.lastemit > 500)))) continue;
             if(shouldshow) renderfocus(i, renderentshow(e, i, showlevel(i), j != 0));
 
@@ -3547,7 +3858,8 @@ namespace entities
             mdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
             mdl.flags = MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED;
 
-            int colour = -1;
+            int colour = -1, streakmillis = -1;
+            bool ontop = false;
             if(cansee)
             {
                 if(enttype[e.type].usetype != EU_ITEM)
@@ -3575,7 +3887,7 @@ namespace entities
 
                 if(enthover.find(i) >= 0 || entgroup.find(i) >= 0)
                 {
-                    if(drawtex == DRAWTEX_HALO) mdl.flags |= MDL_HALO_TOP;
+                    ontop = true;
                     mdl.color.a *= showentavailable;
                 }
                 else mdl.color.a *= showentunavailable;
@@ -3586,22 +3898,9 @@ namespace entities
                 float span = millis / 250.f;
 
                 if(span < 1.0f) mdl.o.z += 32 * (1.0f - span);
+                else if(enttype[e.type].usetype == EU_ITEM && !e.dynamic()) mdl.flags |= MDL_STATICSHADOW; // settled in place, unlike anything on a rail
 
-                if(drawtex != DRAWTEX_HALO && entityeffect && enttype[e.type].usetype == EU_ITEM)
-                {
-                    int timeoffset = int(ceilf(entityeffecttime * itemfadetime));
-                    
-                    if(millis < timeoffset)
-                    {
-                        int partoffset = timeoffset / 2;
-                        float partamt = millis / float(partoffset);
-                        if(partamt >= 1.0f) partamt = 2.0f - partamt;
-                        
-                        mdl.effecttype = MDLFX_SHIMMER;
-                        mdl.effectcolor = vec4(pulsehexcol(PULSE_HEALTH), entityeffectblend);
-                        mdl.effectparams = vec4(partamt, entityeffectslice, entityeffectfade / entityeffectslice, entityeffectbright);
-                    }
-                }
+                if(entitystreak && enttype[e.type].usetype == EU_ITEM) streakmillis = millis;
                 else if(span < 1.0f) mdl.size = mdl.color.a = span;
             }
             else if(e.lastemit)
@@ -3616,12 +3915,10 @@ namespace entities
                 if(isweap(attr))
                 {
                     colour = W(attr, colour);
-                    mdl.effectcolor.mul(vec::fromcolor(colour));
 
-                    if(e.spawned() && (game::focus->isobserver() || game::focus->canuse(game::gamemode, game::mutators, e.type, attr, e.attrs, sweap, lastmillis, W_S_ALL, !showentfull)))
+                    if(e.spawned() && (game::viewall() || game::focus->canuse(game::gamemode, game::mutators, e.type, attr, e.attrs, sweap, lastmillis, W_S_ALL, !showentfull)))
                     {
-                        if(drawtex == DRAWTEX_HALO && attr >= W_SUPER && attr < W_ALL)
-                            mdl.flags |= MDL_HALO_TOP;
+                        if(attr >= W_SUPER && attr < W_ALL) ontop = true;
                         mdl.color.a *= showentavailable;
                     }
                     else mdl.color.a *= showentunavailable;
@@ -3633,8 +3930,10 @@ namespace entities
             if(mdl.color.a <= 0) continue;
 
             loopk(MAXMDLMATERIALS) mdl.material[k] = bvec::fromcolor(colour);
+            if(streakmillis >= 0) setitemstreak(mdl, streakmillis, colour);
 
-            game::haloadjust(mdl.o, mdl);
+            if(auraallow(camera1->o, i)) game::setaura(mdl, mdl.o, vec::fromcolor(colour), ontop);
+            if(rimlightallow(camera1->o, i)) game::setrimlight(mdl, vec::fromcolor(colour), entityrimbright, entityrimsharp, entityrimglow);
             rendermodel(mdlname, mdl);
         }
     }
@@ -3689,7 +3988,7 @@ namespace entities
                 teledest &d = teledests[destid];
                 gameentity &f = *(gameentity *)ents[d.id];
                 GLuint envmap = entityenvmap(d.ed);
-                float envblend = e.attrs[14] ? e.attrs[14]/100.f : 0.75f, destyaw = (f.attrs[0] < 0 ? (lastmillis/5)%360 : f.attrs[0])-yaw, destpitch = f.attrs[1]-pitch;
+                float envblend = e.attrs[14] ? e.attrs[14]/100.f : 0.75f, destyaw = f.attrs[0] < 0 ? (lastmillis/5)%360 : f.attrs[0], destpitch = f.attrs[1];
                 part_portal(o, size, blend, yaw, pitch, PART_PORTAL_ENV, 1, colour, envmap, envblend, destyaw, destpitch, hintcolor, hintblend);
             }
             else part_portal(o, size, blend, yaw, pitch, PART_PORTAL, 1, colour, 0, 1, 0, 0, hintcolor, hintblend);
@@ -3767,8 +4066,11 @@ namespace entities
     {
         bool editcheck = game::player1->isediting() && !editinhibit;
 
+        updateviewcull(); // there can be an edit UI per entity, skip those which cannot be seen
+
         if((editcheck ? entityeditui : entityitemui) >= 0)
         {
+            if(editcheck) updatepicked();
             int fstent = editcheck ? 0 : firstuse(EU_ITEM), lstent = editcheck ? ents.length() : lastuse(EU_ITEM);
 
             for(int i = fstent; i < lstent; ++i)
@@ -3779,11 +4081,14 @@ namespace entities
                 if(!editcheck && (enttype[e.type].usetype != EU_ITEM || !isallowed(e))) continue;
 
                 vec curpos = vec(editcheck ? e.o : e.pos()).addz(clamp(enttype[e.type].radius / 2, 2, 4));
-                if(curpos.squaredist(camera1->o) > (!editcheck || enthover.find(i) >= 0 || entgroup.find(i) >= 0 ? entityitemuimaxdist * entityitemuimaxdist : entityedituimaxdist * entityedituimaxdist))
-                    continue;
-
-                if(editcheck) { MAKEUI(entityedit, i, enthover.find(i) >= 0 || entgroup.find(i) >= 0, curpos); }
-                else { MAKEUI(entityitem, i, false, curpos); }
+                if(editcheck)
+                {
+                    bool ispicked = picked(i);
+                    float maxdist = ispicked ? entityedituiselmaxdist : entityedituimaxdist;
+                    if((maxdist > 0 && curpos.squaredist(camera1->o) > maxdist * maxdist) || !inview(curpos)) continue; // 0 is no limit
+                    MAKEUIDIST(entityedit, i, ispicked, curpos, maxdist);
+                }
+                else MAKEUI(entityitem, i, false, curpos); // the engine culls items, a super weapon spawning anywhere can still Hint
             }
         }
 
@@ -3798,9 +4103,7 @@ namespace entities
             if(e.type == NOTUSED || e.attrs.empty() || enttype[e.type].usetype != EU_ITEM || !isallowed(e)) continue;
 
             vec curpos = vec(proj.o).addz(clamp(enttype[e.type].radius / 2, 2, 4));
-            if(curpos.squaredist(camera1->o) > entityitemuimaxdist * entityitemuimaxdist) continue;
-
-            MAKEUI(entityproj, proj.seqid, false, curpos);
+            MAKEUI(entityproj, proj.seqid, false, curpos); // culled by the engine like items
         }
     }
 
@@ -3819,6 +4122,7 @@ namespace entities
 
         bool hasroute = (m_edit(game::gamemode) || m_speedrun(game::gamemode)) && routeid >= 0,
              editcheck = entityicons && game::player1->isediting() && !editinhibit;
+        if(editcheck) updatepicked();
         int fstent = m_edit(game::gamemode) ? 0 : min(firstuse(EU_ITEM), firstent(hasroute ? ROUTE : TELEPORT)),
             lstent = m_edit(game::gamemode) ? ents.length() : max(lastuse(EU_ITEM), lastent(hasroute ? ROUTE : TELEPORT));
 
@@ -3829,7 +4133,7 @@ namespace entities
             if(!editcheck && e.type != TELEPORT && e.type != ROUTE && enttype[e.type].usetype != EU_ITEM) continue; // they don't do anything
 
             vec pos = editcheck ? e.o : e.pos();
-            bool hassel = enthover.find(i) >= 0 || entgroup.find(i) >= 0;
+            bool hassel = editcheck && picked(i);
             float dist = pos.squaredist(camera1->o);
             if(editcheck && (hassel || dist <= entityiconmaxdist * entityiconmaxdist))
             {
@@ -3837,16 +4141,16 @@ namespace entities
                      cansee = getvisible(camera1->o, camera1->yaw, camera1->pitch, pos, curfov, fovy, max(enttype[e.type].radius, 4), ontop ? -1 : VFC_PART_VISIBLE),
                      dotop = ontop && e.dynamic(), visiblepos = dotop && getvisible(camera1->o, camera1->yaw, camera1->pitch, e.pos(), curfov, fovy, max(enttype[e.type].radius, 4), ontop ? -1 : VFC_PART_VISIBLE);
 
-                Texture *tex = textureload(getenttex(i), 3);
+                Texture *tex = cansee || visiblepos ? textureload(getenttex(i), 3) : NULL; // only look up icons which are drawn
                 loopj(dotop ? 2 : 1) if(j ? visiblepos : cansee)
                 {
-                    if(j && (cansee || visiblepos)) part_line(pos, e.pos(), entselsize, 1, 1, entselcolourdyn);
+                    if(j && (cansee || visiblepos)) part_line(pos, e.pos(), enticonsize, 1, 1, entselcolourdyn);
                     if(tex && tex != notexture)
                     {
-                        if(ontop) part_icon_ontop(j ? e.pos() : pos, tex, !j ? entselsizetop : entselsize, !j ? entselblendtop : entselblend, 0, 0, 1, j ? entselcolourdyn : entselcolourtop);
-                        else part_icon(j ? e.pos() : pos, tex, entselsize, entselblend, 0, 0, 1, j ? entselcolourdyn : entselcolour);
+                        if(ontop) part_icon_ontop(j ? e.pos() : pos, tex, !j ? enticonsizetop : enticonsize, !j ? enticonblendtop : enticonblend, 0, 0, 1, j ? entselcolourdyn : entselcolourtop, 0, 0, 0, 1, NULL, 0xFFFFFF, 0.5f, enticonoutline);
+                        else part_icon(j ? e.pos() : pos, tex, enticonsize, enticonblend, 0, 0, 1, j ? entselcolourdyn : entselcolour, 0, 0, 0, 1, NULL, 0xFFFFFF, 0.5f, enticonoutline);
                     }
-                    else part_create(ontop ? PART_ENTITY_ONTOP : PART_ENTITY, 1, j ? e.pos() : pos, j ? entselcolourdyn : (ontop ? entselcolourtop : entselcolour), ontop && !j ? entselsizetop : entselsize, ontop && !j ? entselblendtop : entselblend);
+                    else part_create(ontop ? PART_ENTITY_ONTOP : PART_ENTITY, 1, j ? e.pos() : pos, j ? entselcolourdyn : (ontop ? entselcolourtop : entselcolour), ontop && !j ? enticonsizetop : enticonsize, ontop && !j ? enticonblendtop : enticonblend);
                 }
             }
 
@@ -3878,6 +4182,24 @@ namespace entities
             drawparticle(e, proj.o);
         }
     }
+
+#ifdef CSPERF
+    // moves the player to the mapshot camera, giving benchmarks the same view every run
+    static void csperfcamera()
+    {
+        loopv(ents)
+        {
+            gameentity &e = *(gameentity *)ents[i];
+            if(e.type != CAMERA || e.attrs[0] != CAMERA_MAPSHOT) continue;
+            game::player1->o = e.pos();
+            game::player1->yaw = e.attrs[2] + e.yaw;
+            game::player1->pitch = e.attrs[3] + e.pitch;
+            game::player1->resetinterp();
+            return;
+        }
+    }
+    ICOMMAND(0, csperfcam, "", (), csperfcamera());
+#endif
 
     bool getcamera(vec &pos, float &yaw, float &pitch, float &fov)
     {

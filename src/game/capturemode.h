@@ -70,7 +70,7 @@ struct captureservmode : capturestate, servmode
             loopvk(flags)
             {
                 flag &f = flags[k]; // goal flag
-                if(f.team == ci->team && (f.owner < 0 || (f.owner == ci->clientnum && (i != k || gamemillis-f.taketime >= G(capturepickupdelay)))) && !f.droptime && newpos.dist(f.spawnloc) <= enttype[AFFINITY].radius*3/4)
+                if(f.team == ci->team && (f.owner < 0 || (f.owner == ci->clientnum && (i != k || gamemillis-f.taketime >= G(capturepickupdelay)))) && !f.droptime && newpos.dist(f.spawnloc) <= G(capturearea))
                 {
                     capturestate::returnaffinity(i, gamemillis);
                     if(r.team != ci->team)
@@ -266,24 +266,18 @@ struct captureservmode : capturestate, servmode
         //sendf(-1, 1, "ri9", N_MOVEAFFIN, ci->clientnum, id, int(f.droploc.x*DMF), int(f.droploc.y*DMF), int(f.droploc.z*DMF), int(f.inertia.x*DMF), int(f.inertia.y*DMF), int(f.inertia.z*DMF));
     }
 
-    void parseaffinity(ucharbuf &p)
+    void setupaffinity()
     {
-        int numflags = getint(p);
-        if(numflags <= 0) return;
-        loopi(numflags)
+        bool first = !hasflaginfo;
+        capturestate::reset();
+        loopv(sents) if(checkaffinity(i) && isteam(gamemode, mutators, sents[i].attrs[0], T_FIRST))
         {
-            int ent = getint(p), team = getint(p), yaw = getint(p), pitch = getint(p);
-            vec o;
-            loopj(3) o[j] = getint(p)/DMF;
-            if(p.overread()) break;
-            if(!hasflaginfo && i < MAXPARAMS) addaffinity(ent, o, team, yaw, pitch);
+            addaffinity(i, sents[i].o, sents[i].attrs[0], sents[i].attrs[1], sents[i].attrs[2]);
+            if(flags.length() >= MAXPARAMS) break;
         }
-        if(!hasflaginfo)
-        {
-            hasflaginfo = true;
-            sendaffinity();
-            loopv(clients) if(clients[i]->state == CS_ALIVE) entergame(clients[i]);
-        }
+        hasflaginfo = true;
+        sendaffinity();
+        if(first) loopv(clients) if(clients[i]->state == CS_ALIVE) entergame(clients[i]);
     }
 
     int points(clientinfo *m, clientinfo *v)
@@ -292,5 +286,19 @@ struct captureservmode : capturestate, servmode
         int p = isteam ? -1 : 1, q = p;
         loopv(flags) if(flags[i].owner == m->clientnum) p += q;
         return p;
+    }
+
+    void objectives(jsonwriter &w)
+    {
+        w.beginarray("flags");
+        loopv(flags)
+        {
+            flag &f = flags[i];
+            w.beginobject();
+            w.str("team", T_STR[clamp(f.team, 0, T_MAX-1)]);
+            webapi::writeaffinity(w, f.owner, f.droptime != 0);
+            w.endobject();
+        }
+        w.endarray();
     }
 } capturemode;

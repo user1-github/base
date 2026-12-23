@@ -1,85 +1,186 @@
 #include "engine.h"
 #include "mcube.h"
 
-//- select bottom face for loopxyz, so that x y z is correct x y z [cube] in block3, change sel
-#define finish_geom(iso_geom)                                                                                \
-    iso_geom->aabb.orient = 4;                                                                               \
-    loopxyz(iso_geom->aabb, iso_geom->aabb.grid, march_cube(c, x, y, z, iso_geom->aabb.grid, iso_geom, *d)); \
+// the texture new faces get: the one last applied, as a new extrusion would have, or the default when none has been (lasttex 0)
+static int shapetex()
+{
+    extern int lasttex;
+    return lasttex > DEFAULT_SKY && vslots.inrange(lasttex) ? lasttex : DEFAULT_GEOM;
+}
+
+#define SHAPE_MAXSIDE 2048        // the most cubes a shape's box may have on a side, the width of the largest map at grid 32
+#define SHAPE_MAXCUBES (1<<20)    // the most cubes a shape's box may hold, counted at the selection's grid size: builds in about 1.5 s at worst
+
+extern undoblock *newundocube(const selinfo &s);
+extern void addundo(undoblock *u);
+
+// records the box for undo before it changes, saying so when it is too big for the undo buffer
+static bool shapeundo(const selinfo &s)
+{
+    undoblock *u = newundocube(s);
+    if(!u)
+    {
+        conoutf(colourred, "A shape of %d x %d x %d cubes is too big to undo, which Undo size (undomegs) sets", s.s.x, s.s.y, s.s.z);
+        return false;
+    }
+    addundo(u);
+    return true;
+}
+
+// whether a shape can be built now, saying why not when it can't
+static bool shapeready()
+{
+    if(noedit()) return false;
+    if(!havesel) { conoutf(colourred, "Select where the shape goes first"); return false; }
+    return true;
+}
+
+// why box s, once cut to the world, can't hold a shape, or NULL when it can
+static const char *shapeproblem(selinfo &s)
+{
+    static string msg;
+    extern int undomegs;
+    if(s.s.x <= 0 || s.s.y <= 0 || s.s.z <= 0) return "The shape has no size";
+    if(!s.validate()) return "The shape is outside the world";
+    if(s.s.x > SHAPE_MAXSIDE || s.s.y > SHAPE_MAXSIDE || s.s.z > SHAPE_MAXSIDE)
+        formatstring(msg, "A shape of %d x %d x %d cubes is too big, the limit is %d cubes on a side", s.s.x, s.s.y, s.s.z, SHAPE_MAXSIDE);
+    else if(s.s.x * int64_t(s.s.y) * s.s.z > SHAPE_MAXCUBES)
+        formatstring(msg, "A shape of %d x %d x %d cubes is too big, the limit is %d cubes in all", s.s.x, s.s.y, s.s.z, SHAPE_MAXCUBES);
+    // as newundocube reckons it
+    else if(int64_t(sizeof(block3)) + s.s.x * int64_t(s.s.y) * s.s.z * int64_t(sizeof(cube)) > int64_t(undomegs)<<20)
+        formatstring(msg, "A shape of %d x %d x %d cubes is too big to undo, which Undo size (undomegs) sets", s.s.x, s.s.y, s.s.z);
+    else return NULL;
+    return msg;
+}
+
+// cuts box s to the world and checks a shape fits it, saying why not when it doesn't
+static bool shapefits(selinfo &s)
+{
+    const char *problem = shapeproblem(s);
+    if(problem) conoutf(colourred, "%s", problem);
+    return !problem;
+}
+
+// why a shape of sx x sy x sz cubes at the selection can't be built now, or nothing when it can, for the Shapes panel
+ICOMMAND(0, shapeproblem, "iii", (int *sx, int *sy, int *sz),
+{
+    if(!editmode) { result("Only in edit mode"); return; }
+    if(!havesel) { result("Select where the shape goes first"); return; }
+    selinfo s = sel;
+    s.s = ivec(*sx, *sy, *sz);
+    const char *problem = shapeproblem(s);
+    result(problem ? problem : "");
+});
+
+// adds or carves the shape over every cube of the box s its constructor set, cut to the world, as cubes of the selection's grid size;
+// the box becomes the selection, and one undo takes the whole shape back
+static void buildshape(iso &shape, selinfo &s, int detail, bool carve)
+{
+    if(!shapefits(s)) return;
+    // no finer than the smallest cube
+    int maxdetail = 0;
+    while((1<<maxdetail) < s.grid) maxdetail++;
+    detail = clamp(detail, 0, maxdetail);
+
+    int serial = undoserial;
+    if(!shapeundo(s)) return;
+    sel = s;
+    shape.aabb = block3(sel);
+    block3 b = shape.aabb;
+    b.orient = 4; // the bottom face, so x, y and z run along the world's
+    int tex = shapetex();
+    loopxyz(b, b.grid, marchshape(c, vec(x, y, z).mul(b.grid), b.grid, shape, detail, carve, tex));
     changed(sel, true);
-
-struct collision_field
-{
-    vector<shape_box> shapes;
-
-    int collide(ivec o, ivec e)
-    {
-        loopv(shapes) if(shapes[i].collide(o, e)) return 1;
-        return 0;
-    }
-
-    void addbox(ivec o, ivec e)
-    {
-        shapes.add(shape_box(o, e));
-    }
-};
-
-void buildsphere(float *r, int *d, float *ox, float *oy, float *oz, float *sx, float *sy, float *sz)
-{
-    // iso* iso_geom = &sphere_iso(sel,*r,vec(*ox,*oy,*oz),vec(*sx,*sy,*sz));
-    sphere_iso temp_geom = sphere_iso(sel, *r, vec(*ox, *oy, *oz), vec(*sx, *sy, *sz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    sendeditcubes(block3(sel), serial);
 }
-COMMAND(0, buildsphere, "fiffffff");
 
-void buildhelix(float *r, float *br, int *d)
+void buildsphere(float *r, int *d, float *ox, float *oy, float *oz, float *sx, float *sy, float *sz, int *carve)
 {
-    // iso* iso_geom = &helix_iso(sel,*br,*r);
-    helix_iso temp_geom = helix_iso(sel, *br, *r);
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    if(!shapeready()) return;
+    selinfo s = sel;
+    sphere_iso shape(s, *r, vec(*ox, *oy, *oz), vec(*sx, *sy, *sz));
+    buildshape(shape, s, *d, *carve != 0);
 }
-COMMAND(0, buildhelix, "ffi");
+COMMAND(0, buildsphere, "fiffffffi");
 
-void buildcylinder(float *r, float *h, int *d, float *ox, float *oy, float *oz)
+// a sphere stretched by its scales
+void buildellipsoid(float *r, int *d, float *ox, float *oy, float *oz, float *sx, float *sy, float *sz, int *carve)
 {
-    cylinder_iso temp_geom = cylinder_iso(sel, *r, *h, vec(*ox, *oy, *oz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    buildsphere(r, d, ox, oy, oz, sx, sy, sz, carve);
 }
-COMMAND(0, buildcylinder, "ffifff");
+COMMAND(0, buildellipsoid, "fiffffffi");
 
-void buildtunnel(float *r, float *h, int *d, float *ox, float *oy, float *oz)
+void buildhelix(float *r, float *br, int *d, int *carve)
 {
-    tunnel_iso temp_geom = tunnel_iso(sel, *r, *h, vec(*ox, *oy, *oz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    if(!shapeready()) return;
+    selinfo s = sel;
+    helix_iso shape(s, *br, *r);
+    buildshape(shape, s, *d, *carve != 0);
 }
-COMMAND(0, buildtunnel, "ffifff");
+COMMAND(0, buildhelix, "ffii");
 
-void buildpipebend(float *a, float *b, int *d, float *ox, float *oy, float *oz)
+void buildcylinder(float *r, float *h, int *d, float *ox, float *oy, float *oz, int *carve)
 {
-    pipebend_iso temp_geom = pipebend_iso(sel, *a, *b, vec(*ox, *oy, *oz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    if(!shapeready()) return;
+    selinfo s = sel;
+    cylinder_iso shape(s, *r, *h, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
 }
-COMMAND(0, buildpipebend, "ffifff");
+COMMAND(0, buildcylinder, "ffifffi");
 
-void buildtorus(float *a, float *b, int *d, float *ox, float *oy, float *oz)
+void buildtunnel(float *r, float *h, int *d, float *ox, float *oy, float *oz, int *carve)
 {
-    torus_iso temp_geom = torus_iso(sel, *a, *b, vec(*ox, *oy, *oz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    if(!shapeready()) return;
+    selinfo s = sel;
+    tunnel_iso shape(s, *r, *h, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
 }
-COMMAND(0, buildtorus, "ffifff");
+COMMAND(0, buildtunnel, "ffifffi");
 
-void buildparaboloid(float *r, int *d, float *ox, float *oy, float *oz)
+void buildpipebend(float *a, float *b, int *d, float *ox, float *oy, float *oz, int *carve)
 {
-    paraboloid_iso temp_geom = paraboloid_iso(sel, *r, vec(*ox, *oy, *oz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    if(!shapeready()) return;
+    selinfo s = sel;
+    pipebend_iso shape(s, *a, *b, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
 }
-COMMAND(0, buildparaboloid, "fifff");
+COMMAND(0, buildpipebend, "ffifffi");
+
+void buildtorus(float *a, float *b, int *d, float *ox, float *oy, float *oz, int *carve)
+{
+    if(!shapeready()) return;
+    selinfo s = sel;
+    torus_iso shape(s, *a, *b, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
+}
+COMMAND(0, buildtorus, "ffifffi");
+
+void buildparaboloid(float *r, int *d, float *ox, float *oy, float *oz, int *carve)
+{
+    if(!shapeready()) return;
+    selinfo s = sel;
+    paraboloid_iso shape(s, *r, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
+}
+COMMAND(0, buildparaboloid, "fifffi");
+
+void buildbox(float *sx, float *sy, float *sz, float *round, int *d, float *ox, float *oy, float *oz, int *carve)
+{
+    if(!shapeready()) return;
+    selinfo s = sel;
+    box_iso shape(s, vec(*sx, *sy, *sz), *round, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
+}
+COMMAND(0, buildbox, "ffffifffi");
+
+void buildcone(float *r, float *h, int *d, float *ox, float *oy, float *oz, int *carve)
+{
+    if(!shapeready()) return;
+    selinfo s = sel;
+    cone_iso shape(s, *r, *h, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
+}
+COMMAND(0, buildcone, "ffifffi");
 
 // This function uses a bitmap image as a heightmap to generate terrain.
 // It treats each pixel as terrain height data at the corner of a column of cubes.
@@ -91,171 +192,122 @@ COMMAND(0, buildparaboloid, "fifff");
 // Parameters: imagename = A bitmap image to use as the heightmap
 //             h = topmost height of the terrain, measured in cubes.
 //
-void terrain(char *imagename, float *h)
+void buildterrain(char *imagename, float *h, int *carve)
 {
-    int detail = 1;
-    int *d = &detail;
-
-    const char *fname = findfile(imagename, "r");
-    SDL_Surface *surface = IMG_Load(fname);
-    if(!surface)
+    if(!shapeready()) return;
+    ImageData image;
+    if(!loadimage(imagename, image))
     {
-        conoutf(colourred, "Could not load terrain image: %s", fname);
+        conoutf(colourred, "Could not load terrain image: %s", imagename);
         return;
     }
-
-    terrain_iso temp_geom = terrain_iso(sel, surface, *h);
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    if(image.w < 2 || image.h < 2 || image.compressed)
+    {
+        conoutf(colourred, "Terrain image %s must be at least 2 x 2 pixels and not compressed", imagename);
+        return;
+    }
+    selinfo s = sel;
+    terrain_iso shape(s, image, *h);
+    buildshape(shape, s, 1, *carve != 0);
 }
-COMMAND(0, terrain, "sf");
+COMMAND(0, buildterrain, "sfi");
 
-void buildoctahedron(float *r, int *d, float *ox, float *oy, float *oz)
+// the size of a heightmap image as buildterrain loads it, "w h", or nothing when it can't be loaded or used; the last one
+// asked for is kept, as the Shapes panel asks every frame
+static void terrainimagesize(char *name)
 {
-    octahedron_iso temp_geom = octahedron_iso(sel, *r, vec(*ox, *oy, *oz));
-    iso *iso_geom = (iso *)&temp_geom;
-    finish_geom(iso_geom);
+    static string last = "", size = "";
+    if(strcmp(last, name))
+    {
+        copystring(last, name);
+        size[0] = '\0';
+        ImageData image;
+        if(name[0] && loadimage(name, image) && image.w >= 2 && image.h >= 2 && !image.compressed) formatstring(size, "%d %d", image.w, image.h);
+    }
+    result(size);
 }
-COMMAND(0, buildoctahedron, "fifff");
+COMMAND(0, terrainimagesize, "s");
 
-// IMPORT *.smc (Sauerbraten Marching Cubes)
-
-void importsmc(char *name, bool *voxel)
+void buildoctahedron(float *r, int *d, float *ox, float *oy, float *oz, int *carve)
 {
-    int cnt = 0;
+    if(!shapeready()) return;
+    selinfo s = sel;
+    octahedron_iso shape(s, *r, vec(*ox, *oy, *oz));
+    buildshape(shape, s, *d, *carve != 0);
+}
+COMMAND(0, buildoctahedron, "fifffi");
+
+// imports a .smc file (Sauerbraten marching cubes): a line per cube, "x y z size" from the selection's corner and then its eight
+// corner densities, negative inside; with voxel set, each listed cube is made solid instead
+struct smccube
+{
+    ivec o;
+    int size;
+    double d[8];
+};
+
+void importsmc(char *name, int *voxel)
+{
+    if(!shapeready()) return;
     stream *f = openfile(name, "r");
     if(!f)
     {
-        conoutf(colourwhite, "Could not load SMC file: %s", name);
+        conoutf(colourred, "Could not load SMC file: %s", name);
         return;
     }
-    
-	char buf[1024];
-    int x, y, z, g;
-    double d1, d2, d3, d4, d5, d6, d7, d8;
-    march_cube *mc;
-    
-	while(f->getline(buf, sizeof(buf)))
-    {
-
-        cnt++;
-        sscanf(buf, "%i %i %i %i %lf %lf %lf %lf %lf %lf %lf %lf", &x, &y, &z, &g, &d1, &d2, &d3, &d4, &d5, &d6, &d7, &d8);
-        if(*voxel)
-        {
-            solidfaces(lookupcube(ivec(sel.o.x + x, sel.o.y + y, sel.o.z + z), g));
-        }
-        else
-        {
-            mc = new march_cube(lookupcube(ivec(sel.o.x + x, sel.o.y + y, sel.o.z + z), g));
-            mc->corners[0] = iso_point(d1);
-            mc->corners[1] = iso_point(d2);
-            mc->corners[2] = iso_point(d4);
-            mc->corners[3] = iso_point(d3);
-            mc->corners[4] = iso_point(d5);
-            mc->corners[5] = iso_point(d6);
-            mc->corners[6] = iso_point(d8);
-            mc->corners[7] = iso_point(d7);
-
-            mc->init_cube_index();
-            mc->render();
-        }
-    }
-    conoutf(colourwhite, "cubes: %i", cnt);
-    f->close();
-    allchanged();
-}
-COMMAND(0, importsmc, "si");
-
-//-- FOR DEBUG
-void buildci(unsigned int *ci)
-{
-    sel.orient = 4; // select bottom face for loopxyz, so that x y z is correct x y z [cube] in block3
-    loopxyz(sel, sel.grid, march_cube(c, *ci));
-    changed(sel, true);
-}
-COMMAND(0, buildci, "i");
-
-void buildallci()
-{
-    sel.s = ivec(51, 5, 1);
-    sel.orient = 4; // select bottom face for loopxyz, so that x y z is correct x y z [cube] in block3
-    unsigned int ci = 0;
-    loopxyz(sel, sel.grid, march_cube(c, ci); ci++;);
-    changed(sel, true);
-}
-COMMAND(0, buildallci, "");
-
-void buildallcisorted()
-{
-    int sy = sel.o.y;
-    loop(x, 22)
-    {
-        sel.o.y = sy;
-        buildci(&cube_index_base_cases[x]);
-        for(unsigned int ci = 0; ci < 255; ci++)
-        {
-            if(cube_index_cases[ci] == cube_index_base_cases[x] && ci != cube_index_base_cases[x])
-            {
-                sel.o.y += sel.grid;
-                buildci(&ci);
-            }
-        }
-        sel.o.x += sel.grid;
-    }
-}
-COMMAND(0, buildallcisorted, "");
-
-void getci()
-{
-    uchar nce[12];
-    bool equal = true;
-
-    loopxyz(sel, sel.grid, loop(ci, 255) {
-        loop(e, 12) { nce[e] = c.edges[e]; }
-        
-        march_cube(c,ci);
-        equal = true;
-        
-        loop(e, 12) { if(c.edges[e] != nce[e]) { equal = false; } }
-        loop(e, 12) { c.edges[e] = nce[e]; }
-        
-        if(equal)
-        {
-            conoutf(colourwhite, "ci: %i[%i]", ci, cube_index_cases[ci]);
-            ci = 255;
-        }
-    });
-
-    changed(sel, true);
-}
-COMMAND(0, getci, "");
-
-void mgetline(char *name)
-{
-    int l = 1;
-    stream *f = openfile(name, "r");
-
-    if(!f)
-    {
-        conoutf(colourwhite, "Could not load SMC file: %s", name);
-        return;
-    }
-
+    vector<smccube> cubes;
+    ivec bbmin(worldsize, worldsize, worldsize), bbmax(0, 0, 0);
+    int grid = worldsize, lines = 0, skipped = 0;
     char buf[1024];
-    int x, y, z, g;
-    double d1, d2, d3, d4, d5, d6, d7, d8;
-
     while(f->getline(buf, sizeof(buf)))
     {
-        sscanf(buf, "%i %i %i %i %lf %lf %lf %lf %lf %lf %lf %lf", &x, &y, &z, &g, &d1, &d2, &d3, &d4, &d5, &d6, &d7, &d8);
-
-        if(x == sel.o.x && y == sel.o.y && z == sel.o.z)
-            conoutf(colourwhite, "%i: %lf %lf %lf %lf %lf %lf %lf %lf", l, d1, d2, d3, d4, d5, d6, d7, d8);
-
-        l++;
+        lines++;
+        smccube c;
+        int x, y, z;
+        if(sscanf(buf, "%d %d %d %d %lf %lf %lf %lf %lf %lf %lf %lf", &x, &y, &z, &c.size, &c.d[0], &c.d[1], &c.d[3], &c.d[2], &c.d[4], &c.d[5], &c.d[7], &c.d[6]) != 12 ||
+           c.size <= 0 || c.size >= worldsize || (c.size & (c.size-1)))
+        {
+            // blank lines aren't counted as skipped
+            if(buf[strspn(buf, " \t\r\n")]) skipped++;
+            continue;
+        }
+        c.o = ivec(x, y, z).add(sel.o).mask(~(c.size-1));
+        if(!insideworld(c.o)) { skipped++; continue; }
+        cubes.add(c);
+        bbmin.min(c.o);
+        bbmax.max(ivec(c.o).add(c.size));
+        grid = min(grid, c.size);
     }
-    f->close();
-}
-COMMAND(0, mgetline, "");
+    delete f;
+    if(skipped) conoutf(colouryellow, "Skipped %d of %d lines of %s that aren't cubes inside the world", skipped, lines, name);
+    if(cubes.empty()) { conoutf(colourred, "No cubes to import from %s", name); return; }
 
-//- FOR DEBUG, end
+    // the box holding every cube, as the selection one undo takes back
+    selinfo s = sel;
+    s.grid = grid;
+    s.o = ivec(bbmin).mask(~(grid-1));
+    s.s = ivec(bbmax).sub(s.o).add(grid-1).div(grid);
+    int serial = undoserial;
+    if(!shapefits(s) || !shapeundo(s)) return;
+    sel = s;
+    int tex = shapetex();
+    loopv(cubes)
+    {
+        cube &c = lookupcube(cubes[i].o, cubes[i].size);
+        if(*voxel)
+        {
+            discardchildren(c, true);
+            solidfaces(c);
+            loopj(6) c.texture[j] = tex;
+            continue;
+        }
+        march_cube mc;
+        loopj(8) mc.corners[j] = iso_point(cubes[i].d[j]);
+        mc.init_cube_index();
+        discardchildren(c, true);
+        mc.render(c, tex);
+    }
+    changed(sel, true);
+    if(sendeditcubes(block3(sel), serial)) conoutf(colourwhite, "Imported %d cubes from %s", cubes.length(), name);
+}
+COMMAND(0, importsmc, "si");

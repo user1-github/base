@@ -53,6 +53,9 @@ namespace hud
     VAR(IDF_PERSIST, scoresdelay, 0, 0, VAR_MAX); // otherwise use respawn delay
     VAR(IDF_PERSIST, scoreconnecting, 0, 0, 1);
     VAR(IDF_PERSIST, scorespeedrunstyle, 0, 1, 4);
+    VAR(IDF_PERSIST, scoreaccount, 0, 1, 1); // the scoreboard's optional columns
+    VAR(IDF_PERSIST, scorekdratio, 0, 1, 1);
+    VAR(IDF_PERSIST, scoreping, 0, 1, 1);
 
     bool scoreson = false, scoresoff = false, shownscores = false;
     int scorespress = 0;
@@ -314,6 +317,18 @@ namespace hud
     COMMAND(0, getscoreplayer, "ii");
 
     ICOMMAND(0, refreshscoreboard, "", (), groupplayers());
+
+    // the top players of the winning team, or of everyone without teams, best first
+    void podium(vector<gameent *> &list, int count)
+    {
+        if(!groupplayers()) return;
+        scoregroup &g = *groups[0];
+        loopv(g.players)
+        {
+            if(list.length() >= count) break;
+            list.add(g.players[i]);
+        }
+    }
     ICOMMAND(0, numscoregroups, "", (), intret(groups.length()));
     ICOMMAND(0, numscoreboard, "i", (int *group), intret(*group >= 0 ? (groups.inrange(*group) ? groups[*group]->players.length() : 0) : spectators.players.length()));
     ICOMMAND(0, numspectators, "i", (int *group), intret(spectators.players.length()));

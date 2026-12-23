@@ -10,6 +10,8 @@ VARF(0, dbgcolmesh, 0, 0, 1,
 
 VAR(IDF_PERSIST, windmodels, 0, 1, 1);
 
+#define MDLLODREFPIXEL 0.0012414f // the world units a pixel covers one unit away at 1080p and 100 degrees across, which distances in mdllod were tuned for
+
 struct animmodel : model
 {
     struct animspec
@@ -78,11 +80,13 @@ struct animmodel : model
 
     struct shaderparams
     {
-        float spec, gloss, glow, glowdelta, glowpulse, fullbright, envmapmin, envmapmax, scrollu, scrollv, spinuv, alphatest, blend, matsplit;
+        float spec, gloss, glow, glowdelta, glowpulse, fullbright, envmapmin, envmapmax, scrollu, scrollv, spinuv, alphatest, blend, matsplit, wind, windbend, windlean;
         vec color;
         int material1, material2, material3, blendmode;
 
-        shaderparams() : spec(1.0f), gloss(1), glow(3.0f), glowdelta(0), glowpulse(0), fullbright(0), envmapmin(0), envmapmax(0), scrollu(0), scrollv(0), spinuv(0), alphatest(0.9f), blend(1.0f), matsplit(-1.0f), color(1, 1, 1), material1(1), material2(0), material3(0), blendmode(MDL_BLEND_TEST) {}
+        shaderparams() : spec(1.0f), gloss(1), glow(3.0f), glowdelta(0), glowpulse(0), fullbright(0), envmapmin(0), envmapmax(0), scrollu(0), scrollv(0), spinuv(0),
+            alphatest(0.9f), blend(1.0f),
+            matsplit(-1.0f), wind(-1.0f), windbend(1.0f), windlean(1.0f), color(1, 1, 1), material1(1), material2(0), material3(0), blendmode(MDL_BLEND_TEST) {}
     };
 
     struct shaderparamskey
@@ -118,25 +122,23 @@ struct animmodel : model
     {
         enum
         {
-            ENABLE_EFFECT   = 1<<0,
             ALLOW_MIXER     = 1<<1,
             ENABLE_MIXER    = 1<<2,
-            RGBA_MIXER      = 1<<3,
-            INHERIT_MIXER   = 1<<4,
-            DOUBLE_SIDED    = 1<<5,
-            DITHER          = 1<<6,
-            CULL_FACE       = 1<<7,
-            CULL_HALO       = 1<<8
+            INHERIT_MIXER   = 1<<3,
+            DOUBLE_SIDED    = 1<<4,
+            DITHER          = 1<<5,
+            CULL_FACE       = 1<<6,
+            CULL_AURA       = 1<<7
         };
 
         part *owner;
-        Texture *tex, *decal, *masks, *envmap, *normalmap, *pattern;
-        float patternscale;
+        Texture *tex, *decal, *masks, *envmap, *normalmap, *mixer;
         Shader *shader, *rsmshader;
         int flags;
         shaderparamskey *key;
 
-        skin() : owner(0), tex(notexture), decal(NULL), masks(notexture), envmap(NULL), normalmap(NULL), pattern(NULL), patternscale(1), shader(NULL), rsmshader(NULL), flags(CULL_FACE|CULL_HALO), key(NULL) {}
+        skin() : owner(0), tex(notexture), decal(NULL), masks(notexture), envmap(NULL), normalmap(NULL), mixer(NULL), shader(NULL),
+            rsmshader(NULL), flags(CULL_FACE|CULL_AURA), key(NULL) {}
 
         inline bool firstmodel(const animstate *as) const
         {
@@ -146,38 +148,22 @@ struct animmodel : model
         bool masked() const { return masks != notexture; }
         bool envmapped() const { return envmapmax>0; }
         bool bumpmapped() const { return normalmap != NULL; }
-        bool patterned() const { return pattern != NULL; }
         bool alphatested() const { return alphatest > 0 && tex->type&Texture::ALPHA && blendmode == MDL_BLEND_TEST; }
         bool alphablended() const { return blendmode == MDL_BLEND_ALPHA || blend < 1.0f; }
         bool dithered() const { return (flags&DITHER) != 0; }
         bool decaled() const { return decal != NULL; }
 
-        bool effect() const { return effecttype >= 0 && (flags&ENABLE_EFFECT) != 0; }
-
-        inline bool caneffect(const modelstate *state, const animstate *as) const
-        {
-            if(!state || state->effecttype < 0 || state->effectparams.iszero()) return false;
-            return !(state->flags&MDL_NOEFFECT) || firstmodel(as);
-        }
-
         bool mixed() const { return (flags&ENABLE_MIXER) != 0; }
-        bool rgbamixer() const { return (flags&RGBA_MIXER) != 0; }
 
-        inline bool canmix(const modelstate *state, const animstate *as) const
-        {
-            if(!state || ((state->flags&MDL_NOMIXER || !(flags&INHERIT_MIXER)) && !firstmodel(as)))
-                return false;
-            return state->mixer && state->mixer != notexture;
-        }
-
+        // what's being drawn may override the skin's own mixer where the skin allows it
         inline Texture *mixertex(const modelstate *state, const animstate *as) const
         {
-            if(!state) return NULL;
-            if((state->flags&MDL_NOMIXER || !(flags&INHERIT_MIXER)) && !firstmodel(as)) return NULL;
-            return state->mixer && state->mixer != notexture ? state->mixer : NULL;
+            if(!(flags&ALLOW_MIXER) || !state || !state->mixer || state->mixer == notexture) return mixer;
+            if((state->flags&MDL_NOMIXER || !(flags&INHERIT_MIXER)) && !firstmodel(as)) return mixer;
+            return state->mixer;
         }
 
-        bool shouldcullface() const { return flags&CULL_FACE && (drawtex != DRAWTEX_HALO || flags&CULL_HALO); }
+        bool shouldcullface() const { return flags&CULL_FACE && (drawtex != DRAWTEX_AURA || flags&CULL_AURA); }
         bool doublesided() const { return (flags&DOUBLE_SIDED) != 0; }
 
         void setkey()
@@ -187,6 +173,9 @@ struct animmodel : model
 
         void setshaderparams(mesh &m, const animstate *as, bool skinned = true)
         {
+            // before the key check, as skins with the same params can be on models with different wind
+            if(owner->model->wind) LOCALPARAMF(windmesh, wind < 0 ? owner->model->wind : wind, windbend, windlean);
+
             if(Shader::lastshader && key)
             {
                 if(key->checkversion() && 
@@ -201,52 +190,21 @@ struct animmodel : model
             LOCALPARAMF(texscroll, scrollu*lastmillis/1000.0f, scrollv*lastmillis/1000.0f, spinuv*lastmillis/1000.0f);
             if(alphatested()) LOCALPARAMF(alphatest, alphatest);
 
-            if(color.r < 0) LOCALPARAMF(colorscale, colorscale.r, colorscale.g, colorscale.b, colorscale.a*blend);
-            else LOCALPARAMF(colorscale, color.r, color.g, color.b, colorscale.a*blend);
+            // a negative colour takes the instance's own, its alpha always scales by the skin's blend
+            LOCALPARAMF(mdlcolorparams, color.r, color.g, color.b, blend);
 
-            if(drawtex == DRAWTEX_HALO || (patterned() && pattern->bpp > 2))
-            {   // RGBA mask that supports all four colours at once
-                LOCALPARAM(material1, modelmaterial[0].tocolor().mul(matbright.x));
-                LOCALPARAM(material2, modelmaterial[1].tocolor().mul(matbright.y));
-                LOCALPARAM(material3, modelmaterial[2].tocolor().mul(matbright.z));
-                LOCALPARAM(material4, modelmaterial[3].tocolor().mul(matbright.w));
-            }
-            else
-            {   // Grayscale mask that picks three colours with a defined split point
-                float split = modelmatsplit >= 0.0f ? modelmatsplit : matsplit;
-                if(split > 0.0f)
-                {
-                    float splitv = clamp(split, 0.0f, 0.5f), splitc = 1.0f - splitv;
-                    LOCALPARAMF(matsplit, splitv, splitc, 1.0f / splitv, 1.0f / ((splitc - splitv) * 0.5f));
-                }
-                else LOCALPARAMF(matsplit, 0, 0, 0, 0);
-
-                LOCALPARAM(material1, material1 > 0 ? modelmaterial[min(material1, int(MAXMDLMATERIALS))-1].tocolor().mul(matbright.x) : vec(matbright.x));
-                LOCALPARAM(material2, material2 > 0 ? modelmaterial[min(material2, int(MAXMDLMATERIALS))-1].tocolor().mul(matbright.y) : vec(matbright.y));
-                LOCALPARAM(material3, material3 > 0 ? modelmaterial[min(material3, int(MAXMDLMATERIALS))-1].tocolor().mul(matbright.z) : vec(matbright.z));
-
-                if(rgbamixer()) loopi(4)
-                {
-                    int matid = i + 1;
-                    if(material1 == matid || material2 == matid || material3 == matid) continue;
-                    LOCALPARAM(material4, modelmaterial[i].tocolor().mul(matbright.w));
-                    break;
-                }
-            }
-
-            if(effect())
+            // which of the instance's colours the grayscale mask's three take, where the mixer and aura masks take all four in order
+            LOCALPARAMF(materialslots, min(material1, int(MAXMDLMATERIALS)), min(material2, int(MAXMDLMATERIALS)), min(material3, int(MAXMDLMATERIALS)));
+            if(matsplit > 0.0f)
             {
-                LOCALPARAM(effectcolor, effectcolor);
-                LOCALPARAM(effectparams, effectparams);
+                float splitv = clamp(matsplit, 0.0f, 0.5f), splitc = 1.0f - splitv;
+                LOCALPARAMF(matsplit, splitv, splitc, 1.0f / splitv, 1.0f / ((splitc - splitv) * 0.5f));
             }
+            else LOCALPARAMF(matsplit, 0, 0, 0, 0);
 
             if(!skinned) return;
 
-            if(patterned()) LOCALPARAMF(patternscale, patternscale);
-            if(mixed()) LOCALPARAMF(mixerscale, mixerscale);
-
-            if(fullbright) LOCALPARAMF(fullbright, 0.0f, fullbright);
-            else LOCALPARAMF(fullbright, 1.0f, as->cur.anim&ANIM_FULLBRIGHT ? 0.5f*fullbrightmodels/100.0f : 0.0f);
+            LOCALPARAMF(fullbright, fullbright ? 0.0f : 1.0f, fullbright); // 1 takes the instance's fullbright in place of the skin's
 
             float curglow = glow;
             if(glowpulse > 0)
@@ -301,9 +259,7 @@ struct animmodel : model
             if(bumpmapped()) opts[optslen++] = 'n';
             if(masked() || envmapped()) opts[optslen++] = 'm';
             if(envmapped()) opts[optslen++] = 'e';
-            if(effect()) opts[optslen++] = '0' + effecttype;
-            if(patterned()) opts[optslen++] = pattern->bpp > 2 ? 'P' : 'p';
-            if(mixed()) opts[optslen++] = rgbamixer() ? 'X' : 'x';
+            if(mixed()) opts[optslen++] = 'x';
             if(doublesided()) opts[optslen++] = 'c';
             opts[optslen++] = '\0';
 
@@ -328,20 +284,17 @@ struct animmodel : model
 
             if(alphatested() && owner->model->alphashadow)
                 useshaderbyname(owner->model->wind ? "windshadowmodel" : "alphashadowmodel");
-            else useshaderbyname("shadowmodel");
+            else useshaderbyname(owner->model->wind ? "windsolidshadowmodel" : "shadowmodel");
 
             if(useradiancehints()) useshaderbyname(alphatested() ? "rsmalphamodel" : "rsmmodel");
 
             if(alphatested() && owner->model->alphashadow)
-            {
-                useshaderbyname(owner->model->wind ? "windhalomodel" : "alphahalomodel");
-                useshaderbyname(owner->model->wind ? "windhaloshimmermodel" : "alphahaloshimmermodel");
-            }
-            else
-            {
-                useshaderbyname("halomodel");
-                useshaderbyname("haloshimmermodel");
-            }
+                useshaderbyname(owner->model->wind ? "windauramodel" : "alphaauramodel");
+            else useshaderbyname(owner->model->wind ? "windsolidauramodel" : "auramodel");
+
+            if(alphatested() && owner->model->alphashadow)
+                useshaderbyname(owner->model->wind ? "windtransdepthmodel" : "alphatransdepthmodel");
+            else useshaderbyname(owner->model->wind ? "windsolidtransdepthmodel" : "transdepthmodel");
         }
 
         void setshader(mesh &m, const animstate *as, bool force = false)
@@ -351,49 +304,6 @@ struct animmodel : model
 
         void bind(mesh &b, const animstate *as, modelstate *state)
         {
-            bool invalidate = false;
-            
-            if(colorscale != state->color)
-            {
-                colorscale = state->color;
-                invalidate = true;
-            }
-            if(memcmp(modelmaterial, state->material, sizeof(state->material)))
-            {
-                memcpy(modelmaterial, state->material, sizeof(state->material));
-                invalidate = true;
-            }
-            if(matbright != state->matbright)
-            {
-                matbright = state->matbright;
-                invalidate = true;
-            }
-            if(effecttype != state->effecttype)
-            {
-                effecttype = state->effecttype;
-                invalidate = true;
-            }
-            if(effectcolor != state->effectcolor)
-            {
-                effectcolor = state->effectcolor;
-                invalidate = true;
-            }
-            if(effectparams != state->effectparams)
-            {
-                effectparams = state->effectparams;
-                invalidate = true;
-            }
-            if(mixerscale != state->mixerscale)
-            {
-                mixerscale = state->mixerscale;
-                invalidate = true;
-            }
-            if(modelmatsplit != state->matsplit)
-            {
-                modelmatsplit = state->matsplit;
-                invalidate = true;
-            }
-
             if(shouldcullface())
             {
                 if(!enablecullface) { glEnable(GL_CULL_FACE); enablecullface = true; }
@@ -402,7 +312,7 @@ struct animmodel : model
 
             if(as->cur.anim&ANIM_NOSKIN)
             {
-                if(drawtex == DRAWTEX_HALO)
+                if(transdepthmodels)
                 {
                     if(alphatested() && owner->model->alphashadow)
                     {
@@ -412,29 +322,30 @@ struct animmodel : model
                             lasttex = tex;
                         }
 
-                        switch(effecttype)
-                        {
-                            case MDLFX_SHIMMER:
-                                if(owner->model->wind) SETMODELSHADER(b, windhaloshimmermodel);
-                                else SETMODELSHADER(b, alphahaloshimmermodel);
-                                break;
-                            default:
-                                if(owner->model->wind) SETMODELSHADER(b, windhalomodel);
-                                else SETMODELSHADER(b, alphahalomodel);
-                                break;
-                        }
+                        if(owner->model->wind) SETMODELSHADER(b, windtransdepthmodel);
+                        else SETMODELSHADER(b, alphatransdepthmodel);
                     }
-                    else switch(effecttype)
+                    else if(owner->model->wind) SETMODELSHADER(b, windsolidtransdepthmodel);
+                    else SETMODELSHADER(b, transdepthmodel);
+
+                    setshaderparams(b, as, false);
+                }
+                else if(drawtex == DRAWTEX_AURA)
+                {
+                    if(alphatested() && owner->model->alphashadow)
                     {
-                        case MDLFX_SHIMMER:
-                            SETMODELSHADER(b, haloshimmermodel);
-                            break;
-                        default:
-                            SETMODELSHADER(b, halomodel);
-                            break;
+                        if(tex != lasttex)
+                        {
+                            settexture(tex);
+                            lasttex = tex;
+                        }
+
+                        if(owner->model->wind) SETMODELSHADER(b, windauramodel);
+                        else SETMODELSHADER(b, alphaauramodel);
                     }
-                    
-                    if(invalidate) shaderparamskey::invalidate();
+                    else if(owner->model->wind) SETMODELSHADER(b, windsolidauramodel);
+                    else SETMODELSHADER(b, auramodel);
+
                     setshaderparams(b, as, false);
                 }
                 else if(alphatested() && owner->model->alphashadow)
@@ -448,7 +359,12 @@ struct animmodel : model
                     if(owner->model->wind) SETMODELSHADER(b, windshadowmodel);
                     else SETMODELSHADER(b, alphashadowmodel);
                     
-                    if(invalidate) shaderparamskey::invalidate();
+                    setshaderparams(b, as, false);
+                }
+                else if(owner->model->wind)
+                {
+                    SETMODELSHADER(b, windsolidshadowmodel);
+
                     setshaderparams(b, as, false);
                 }
                 else
@@ -490,36 +406,21 @@ struct animmodel : model
                 lastmasks = masks;
             }
 
-            if(patterned() && pattern != lastpattern)
-            {
-                glActiveTexture_(GL_TEXTURE5);
-                activetmu = 5;
-                settexture(pattern);
-                lastpattern = pattern;
-            }
-
             int oldflags = flags;
 
-            if(caneffect(state, as)) flags |= ENABLE_EFFECT;
-            else flags &= ~ENABLE_EFFECT;
-
-            if(flags&ALLOW_MIXER && canmix(state, as))
+            Texture *curmixer = mixertex(state, as);
+            if(curmixer)
             {
-                Texture *mixer = mixertex(state, as);
-
                 flags |= ENABLE_MIXER;
-                if(mixer != lastmixer)
+                if(curmixer != lastmixer)
                 {
                     glActiveTexture_(GL_TEXTURE6);
                     activetmu = 6;
-                    settexture(mixer);
-                    lastmixer = mixer;
+                    settexture(curmixer);
+                    lastmixer = curmixer;
                 }
-
-                if(mixer->bpp > 2) flags |= RGBA_MIXER;
-                else flags &= ~RGBA_MIXER;
             }
-            else flags &= ~(ENABLE_MIXER|RGBA_MIXER);
+            else flags &= ~ENABLE_MIXER;
 
             if(envmapped())
             {
@@ -534,8 +435,7 @@ struct animmodel : model
             }
 
             if(activetmu != 0) glActiveTexture_(GL_TEXTURE0);
-            setshader(b, as, invalidate || flags != oldflags);
-            if(invalidate) shaderparamskey::invalidate();
+            setshader(b, as, flags != oldflags);
             setshaderparams(b, as);
         }
     };
@@ -768,6 +668,7 @@ struct animmodel : model
         }
 
         virtual int findtag(const char *name) { return -1; }
+        virtual const char *tagname(int i) { return NULL; } // NULL past the last tag
         virtual void concattagtransform(part *p, int i, const matrix4x3 &m, matrix4x3 &n) {}
 
         #define looprendermeshes(type, name, body) do { \
@@ -794,6 +695,7 @@ struct animmodel : model
         }
 
         virtual void *animkey() { return this; }
+        virtual bool instanceable() const { return false; } // nothing it draws differs between instances but their records
         virtual int totalframes() const { return 1; }
         bool hasframe(int i) const { return i>=0 && i<totalframes(); }
         bool hasframes(int i, int n) const { return i>=0 && i+n<=totalframes(); }
@@ -1051,7 +953,7 @@ struct animmodel : model
             info.anim = anim;
             info.basetime = basetime;
             info.varseed = varseed;
-            info.speed = speed*100.f;
+            info.speed = 100.f/(speed > 0 ? speed : 1.f);
             if((anim&ANIM_INDEX)==ANIM_ALL)
             {
                 info.frame = 0;
@@ -1085,7 +987,7 @@ struct animmodel : model
                 {
                     info.frame = spec->frame;
                     info.range = spec->range;
-                    if(spec->speed>0) info.speed = 1000.0f/spec->speed*curspeed;
+                    if(spec->speed>0) info.speed = 1000.0f/spec->speed/(curspeed > 0 ? curspeed : 1.f);
                 }
                 else getdefaultanim(info, anim, uint(varseed + info.basetime), d);
             }
@@ -1113,7 +1015,7 @@ struct animmodel : model
             if(d && interp>=0)
             {
                 animinterpinfo &ai = d->animinterp[interp];
-                if((info.anim&(ANIM_LOOP|ANIM_CLAMP))==ANIM_CLAMP) aitime = min(aitime, int(info.range*info.speed*0.5e-3f));
+                if((info.anim&(ANIM_LOOP|ANIM_CLAMP))==ANIM_CLAMP) aitime = min(aitime, int(info.range*info.speed*0.5f));
                 void *ak = meshes->animkey();
                 if(d->ragdoll && d->ragdoll->millis != lastmillis)
                 {
@@ -1124,15 +1026,34 @@ struct animmodel : model
                 {
                     ai.prev = ai.cur = info;
                     ai.lastswitch = lastmillis-aitime*2;
+                    ai.blendtime = aitime;
+                    ai.setmillis = lastmillis;
+                    ai.prevrate = ai.currate = 0;
                 }
                 else if(ai.cur!=info)
                 {
-                    if(lastmillis-ai.lastswitch>aitime/2) ai.prev = ai.cur;
+                    if(lastmillis-ai.lastswitch>ai.blendtime/2)
+                    {
+                        ai.prev = ai.cur;
+                        ai.prevrate = ai.currate;
+                    }
+                    else ai.prev = ai.blendprev(lastmillis-ai.lastswitch); // carry on from where it's got to
                     ai.cur = info;
-                    ai.lastswitch = lastmillis;
+                    ai.lastswitch = ai.setmillis = lastmillis;
+                    ai.blendtime = aitime; // keep the blend time chosen when the switch happened
+                    ai.currate = 0;
                 }
-                else if(info.anim&ANIM_SETTIME) ai.cur.basetime = info.basetime;
+                else if(info.anim&ANIM_SETTIME)
+                {   // how fast the held time is moving, ignoring it going back round to the start
+                    if(lastmillis > ai.setmillis)
+                    {
+                        if(info.basetime >= ai.cur.basetime) ai.currate = (info.basetime-ai.cur.basetime)/float(lastmillis-ai.setmillis);
+                        ai.setmillis = lastmillis;
+                    }
+                    ai.cur.basetime = info.basetime;
+                }
                 ai.lastmodel = ak;
+                if(ai.blendtime > 0) aitime = ai.blendtime;
             }
             return true;
         }
@@ -1148,7 +1069,7 @@ struct animmodel : model
             if((anim&ANIM_REUSE) != ANIM_REUSE) loopi(numanimparts)
             {
                 animinfo info;
-                int interp = d && index+numanimparts<=MAXANIMPARTS ? index+i : -1, aitime = animationinterpolationtime;
+                int interp = d && index+numanimparts<=MAXANIMPARTS ? index+i : -1, aitime = state && state->blendtime > 0 ? state->blendtime : animationinterpolationtime;
                 if(!calcanim(i, anim, basetime, basetime2, speed, speed2, d, interp, info, aitime)) return;
                 animstate &p = as[i];
                 p.owner = this;
@@ -1159,7 +1080,7 @@ struct animmodel : model
                     int diff = lastmillis-d->animinterp[interp].lastswitch;
                     if(diff<aitime)
                     {
-                        p.prev.setframes(d->animinterp[interp].prev);
+                        p.prev.setframes(d->animinterp[interp].blendprev(diff));
                         p.interp = diff/float(aitime);
                     }
                 }
@@ -1216,7 +1137,7 @@ struct animmodel : model
                         nanim = link.anim | (anim&ANIM_FLAGS);
                         nbasetime = link.basetime;
                         nbasetime2 = 0;
-                        nspeed = link.speed;
+                        nspeed = link.speed*speed;
                         nspeed2 = 1;
                     }
                     link.p->intersect(nanim, nbasetime, nbasetime2, nspeed, nspeed2, pitch, axis, forward, state, d, o, ray);
@@ -1235,12 +1156,83 @@ struct animmodel : model
             render(anim, basetime, basetime2, speed, speed2, pitch, axis, forward, state, d, as);
         }
 
+        static_assert(sizeof(mdlrecord) <= sizeof(GlobalShaderParamState::buf), "a model draw's record must fit in the mdlrecordu uniform");
+
+        // fills in what of a record changes with the wind and the camera, which held records have refreshed each frame
+        static void fillwind(mdlrecord &r, float resize, dynent *d)
+        {
+            int animdist = getwindanimdist() + windanimfalloff;
+            float dist = camera1->o.dist(r.pos), winddist = max(1.0f - dist/animdist, 0.0f);
+            r.winddist = half(winddist);
+            r.wind = vec(0, 0, 0);
+            if(winddist <= 0) return;
+            float falloff = 1.0f;
+            if(windanimfalloff) falloff = 1.0f - clamp((dist-getwindanimdist())/windanimfalloff, 0.0f, 1.0f);
+            if(falloff > 0) r.wind = getwind(r.pos, d).mul(resize * windscale * falloff);
+        }
+
+        // fills in the record this part draws with
+        void fillrecord(mdlrecord &r, const animstate *as, const modelstate *state, dynent *d, const matrix4 &m, float resize)
+        {
+            r.pos = m.gettranslation();
+            matrix3 rot(m);
+            float scale = (rot.a.magnitude() + rot.b.magnitude() + rot.c.magnitude())/3; // tags blended between frames shrink a little
+            if(scale > 0) { rot.a.div(scale); rot.b.div(scale); rot.c.div(scale); }
+            r.size = resize*scale;
+            quat q(rot);
+            q.normalize();
+            if(q.w < 0) q.neg();
+            r.rotation[0] = short(roundf(q.x*32767)); r.rotation[1] = short(roundf(q.y*32767));
+            r.rotation[2] = short(roundf(q.z*32767)); r.rotation[3] = short(roundf(q.w*32767));
+            r.fullbright = half(state->flags&MDL_FORCEFULLBRIGHT ? 1.0f : (as->cur.anim&ANIM_FULLBRIGHT || state->flags&MDL_FULLBRIGHT ? 0.5f*fullbrightmodels/100.0f : 0.0f)); // not only from the anim, which passes without skins leave it out of
+            r.windphase = 0;
+            r.winddist = half(0.0f);
+            r.wind = vec(0, 0, 0);
+            r.windback = 0;
+            if(model->wind && windmodels)
+            {
+                fillwind(r, resize, d);
+                r.windphase = d ? 0 : r.pos.magnitude();
+                vec windback;
+                m.transformnormal(model->windback, windback);
+                windback.safenormalize();
+                loopk(3) r.windback |= (uint(int(roundf(clamp(windback[k], -1.0f, 1.0f)*511))) & 0x3FFU) << (k*10);
+                gle::colorf(0, 0, 0, 0);
+            }
+            r.color = hvec4(state->color);
+            r.matbright = hvec4(state->matbright);
+            loopk(3) r.material[k] = state->material[k].r | (state->material[k].g<<8) | (state->material[k].b<<16) | (uint(state->material[3][k])<<24);
+            // each kind of model sets its own strength, sharpness and glow for the rim light and the streak
+            r.streakcolour = 0;
+            r.streakprogress = half(clamp(state->streakprogress, 0.0f, 1.0f));
+            r.streakbright = r.streakglow = half(0.0f);
+            r.streaksharp = half(1.0f);
+            if(drawtex == DRAWTEX_NONE && state->streak.a > 0)
+            {
+                vec col = vec(state->streak).clamp(0.0f, 1.0f);
+                r.streakcolour = uint(col.r*255) | (uint(col.g*255)<<8) | (uint(col.b*255)<<16);
+                r.streakbright = half(state->streak.a);
+                r.streaksharp = half(max(state->streakshape.x, 0.5f));
+                r.streakglow = half(clamp(state->streakshape.y, 0.0f, 1.0f));
+            }
+            r.rimlight = 0;
+            r.rimglow = half(0.0f);
+            r.rimsharp = half(1.0f);
+            if(drawtex == DRAWTEX_NONE && rimlights && state->rimparams.x > 0 && state->rimlight.a > 0)
+            {   // its strength is how much of it shows times its brightness, over the brightest it can be
+                r.rimsharp = half(max(state->rimparams.y, 0.5f));
+                r.rimglow = half(clamp(state->rimparams.z, 0.0f, 1.0f));
+                vec rim = vec(state->rimlight).clamp(0.0f, 1.0f);
+                r.rimlight = uint(rim.r*255) | (uint(rim.g*255)<<8) | (uint(rim.b*255)<<16) | (uint(clamp(state->rimlight.a*state->rimparams.x/mdlrimbrightmax, 0.0f, 1.0f)*255)<<24);
+            }
+        }
+
         void render(int anim, int basetime, int basetime2, float speed, float speed2, float pitch, const vec &axis, const vec &forward, modelstate *state, dynent *d, animstate *as)
         {
             if((anim&ANIM_REUSE) != ANIM_REUSE) loopi(numanimparts)
             {
                 animinfo info;
-                int interp = d && index+numanimparts<=MAXANIMPARTS ? index+i : -1, aitime = animationinterpolationtime;
+                int interp = d && index+numanimparts<=MAXANIMPARTS ? index+i : -1, aitime = state && state->blendtime > 0 ? state->blendtime : animationinterpolationtime;
                 if(!calcanim(i, anim, basetime, basetime2, speed, speed2, d, interp, info, aitime)) return;
                 animstate &p = as[i];
                 p.owner = this;
@@ -1251,7 +1243,7 @@ struct animmodel : model
                     int diff = lastmillis-d->animinterp[interp].lastswitch;
                     if(diff<aitime)
                     {
-                        p.prev.setframes(d->animinterp[interp].prev);
+                        p.prev.setframes(d->animinterp[interp].blendprev(diff));
                         p.interp = diff/float(aitime);
                     }
                 }
@@ -1282,45 +1274,19 @@ struct animmodel : model
             }
             matrixstack[matrixpos].transposedtransformnormal(forward, oforward);
 
+            if(collecting)
+            {   // drawinstances draws them all at once from the records
+                if(!(anim&ANIM_NORENDER)) fillrecord(addmdlrecord(), as, state, d, matrixstack[matrixpos], resize);
+                matrixpos = oldpos;
+                return;
+            }
+
             if(!(anim&ANIM_NORENDER))
-            {
-                matrix4 modelmatrix;
-                modelmatrix.mul(shadowmapping ? shadowmatrix : camprojmatrix, matrixstack[matrixpos]);
-                if(resize!=1) modelmatrix.scale(resize);
-                GLOBALPARAM(modelmatrix, modelmatrix);
-
-                if(!(anim&ANIM_NOSKIN))
-                {
-                    GLOBALPARAM(modelworld, matrix3(matrixstack[matrixpos]));
-
-                    vec modelcamera;
-                    matrixstack[matrixpos].transposedtransform(camera1->o, modelcamera);
-                    modelcamera.div(resize);
-                    GLOBALPARAM(modelcamera, modelcamera);
-                }
-                if(model->wind && windmodels)
-                {
-                    vec pos = matrixstack[matrixpos].gettranslation();
-                    int animdist = getwindanimdist() + windanimfalloff;
-                    float dist = camera1->o.dist(pos);
-                    float distfactor = max(1.0f - dist/animdist, 0.0f);
-                    
-                    GLOBALPARAMF(windparams, distfactor, d ? 0 : pos.magnitude());
-                    
-                    vec wind(0, 0, 0);
-                    if(distfactor > 0)
-                    {
-                        float falloff = 1.0f;
-                        if(windanimfalloff)
-                            falloff = 1.0f - clamp((dist-getwindanimdist())/windanimfalloff, 0.0f, 1.0f);
-                        
-                        if(falloff > 0)
-                            wind = getwind(pos, d).mul(resize * model->wind * falloff);
-                    }
-                    
-                    GLOBALPARAM(windvec, wind);
-                    gle::colorf(0, 0, 0, 0);
-                }
+            {   // drawn on its own, it takes its record as a uniform, as uploading it into the stream the GPU is reading from makes the GPU wait
+                mdlrecord r;
+                fillrecord(r, as, state, d, matrixstack[matrixpos], resize);
+                GLOBALPARAMV(mdlrecordu, &r, 1);
+                GLOBALPARAMI(mdlrecord, 0, -1);
             }
 
             meshes->render(as, pitch, oaxis, oforward, state, d, this);
@@ -1355,7 +1321,7 @@ struct animmodel : model
                         nanim = link.anim | (anim&ANIM_FLAGS);
                         nbasetime = link.basetime;
                         nbasetime2 = 0;
-                        nspeed = link.speed;
+                        nspeed = link.speed*speed;
                         nspeed2 = 1;
                     }
 
@@ -1389,6 +1355,19 @@ struct animmodel : model
         {
             loopi(MAXANIMPARTS) if(anims[i]) return true;
             return false;
+        }
+
+        int animlength(int anim, dynent *d, int basetime) const
+        {
+            int len = 0;
+            loopi(numanimparts) if(anims[i])
+            {
+                vector<animspec> &specs = anims[i][anim&ANIM_INDEX];
+                if(specs.empty()) continue;
+                const animspec &spec = specs[uint(uint((size_t)d) + basetime)%specs.length()]; // same variant calcanim picks
+                len = max(len, int(spec.range*(spec.speed > 0 ? 1000.0f/spec.speed : 100.f)));
+            }
+            return len;
         }
 
         virtual void loaded()
@@ -1517,6 +1496,7 @@ struct animmodel : model
         }
 
         sizescale = state->size;
+        windscale = state->windscale;
         intersectresult = -1;
         intersectmode = mode;
         intersectdist = dist;
@@ -1644,6 +1624,7 @@ struct animmodel : model
         }
 
         sizescale = state->size;
+        windscale = state->windscale;
 
         if(anim&ANIM_NORENDER)
         {
@@ -1652,7 +1633,7 @@ struct animmodel : model
             return;
         }
 
-        if(!(anim&ANIM_NOSKIN) || drawtex == DRAWTEX_HALO)
+        if(!(anim&ANIM_NOSKIN) && !collecting) // staging a record draws nothing, and its run is drawn with the envmap the instancer found
         {
             if(envmapped()) closestenvmaptex = lookupenvmap(closestenvmap(state->o));
             else if(state->attached) for(int i = 0; state->attached[i].tag; i++) if(state->attached[i].m && state->attached[i].m->envmapped())
@@ -1662,15 +1643,57 @@ struct animmodel : model
             }
         }
 
-        if(depthoffset && !enabledepthoffset)
-        {
-            enablepolygonoffset(GL_POLYGON_OFFSET_FILL);
-            enabledepthoffset = true;
-        }
-
         render(anim, state->basetime, state->basetime2, state->speed, state->speed2, state->pitch, axis, forward, state, d);
 
         if(d) d->lastrendered = lastmillis;
+    }
+
+    bool instanceable() const
+    {
+        if(parts.length() != 1) return false;
+        const part *p = parts[0];
+        return p->meshes && p->meshes->instanceable() && p->links.empty() && !p->animated();
+    }
+
+    // stages an instance's record
+    void collectinstance(int anim, modelstate *state, dynent *d)
+    {
+        collecting = true;
+        render(anim, state, d);
+        collecting = false;
+    }
+
+    // refreshes the wind of a held record, which is all of it that changes each frame
+    void patchwind(mdlrecord &r, const entmodelstate *state, dynent *d)
+    {
+        if(!wind || !windmodels) return;
+        windscale = state->windscale;
+        part::fillwind(r, scale * state->size, d);
+    }
+
+    // draws n instances at once from the records mdlrecord gives, which must share the mixer, effect and envmap the state and envmap give,
+    // with the animation state worked out here as instanceable models have no animations
+    void drawinstances(int anim, modelstate *state, dynent *d, int n, GLuint envmap)
+    {
+        part *p = parts[0];
+        animstate as[MAXANIMPARTS];
+        loopi(p->numanimparts)
+        {
+            animinfo info;
+            int aitime = animationinterpolationtime;
+            if(!p->calcanim(i, anim, state->basetime, state->basetime2, state->speed, state->speed2, NULL, -1, info, aitime)) return;
+            as[i].owner = p;
+            as[i].cur.setframes(info);
+            as[i].interp = 1;
+        }
+        if(!(anim&ANIM_NOSKIN) && envmapped()) closestenvmaptex = envmap;
+        if(wind && windmodels) gle::colorf(0, 0, 0, 0); // what the wind reads of meshes without vertex colours, which records made in earlier passes or frames didn't set
+        instancecount = n;
+        p->meshes->render(as, 0, vec(1, 0, 0), vec(0, 1, 0), state, d, p);
+        instancecount = 1;
+        if(n <= 1) return;
+        mdlinstdraws++;
+        mdlinstances += n;
     }
 
     vector<part *> parts;
@@ -1787,6 +1810,22 @@ struct animmodel : model
         return false;
     }
 
+    void *animkey() { return parts.empty() || !parts[0]->meshes ? this : parts[0]->meshes->animkey(); }
+
+    bool windonly() const
+    {
+        if(!model::windonly()) return false;
+        loopv(parts) if(parts[i]->animated()) return false;
+        return true;
+    }
+
+    int animlength(int anim, dynent *d, int basetime) const
+    {
+        int len = 0;
+        loopv(parts) len = max(len, parts[i]->animlength(anim, d, basetime));
+        return len;
+    }
+
     bool pitched() const
     {
         return parts[0]->pitchscale != 0;
@@ -1831,11 +1870,13 @@ struct animmodel : model
     void preloadshaders()
     {
         loopv(parts) parts[i]->preloadshaders();
+        loopv(lod) if(lod[i].m) lod[i].m->preloadshaders();
     }
 
     void preloadmeshes()
     {
         loopv(parts) parts[i]->preloadmeshes();
+        loopv(lod) if(lod[i].m) lod[i].m->preloadmeshes();
     }
 
     void setshader(Shader *shader)
@@ -1931,14 +1972,14 @@ struct animmodel : model
         }
     }
 
-    void setcullhalo(bool val)
+    void setcullaura(bool val)
     {
         if(parts.empty()) loaddefaultparts();
         loopv(parts) loopvj(parts[i]->skins)
         {
             skin &s = parts[i]->skins[j];
-            if(val) s.flags |= skin::CULL_HALO;
-            else s.flags &= ~skin::CULL_HALO;
+            if(val) s.flags |= skin::CULL_AURA;
+            else s.flags &= ~skin::CULL_AURA;
         }
     }
 
@@ -1967,8 +2008,8 @@ struct animmodel : model
         loopv(parts) loopvj(parts[i]->skins)
         {
             skin &s = parts[i]->skins[j];
+            s.flags &= ~(skin::ALLOW_MIXER|skin::INHERIT_MIXER);
             if(val) s.flags |= skin::ALLOW_MIXER|(val > 1 ? skin::INHERIT_MIXER : 0);
-            else s.flags &= ~(skin::ALLOW_MIXER|(val > 1 ? skin::INHERIT_MIXER : 0));
         }
     }
 
@@ -2008,23 +2049,26 @@ struct animmodel : model
         loopv(parts) parts[i]->loaded();
     }
 
-    static bool enabletc, enablecullface, enabletangents, enablebones, enabledepthoffset, enablecolor;
-    static float sizescale;
-    static vec4 colorscale, effectcolor, effectparams, matbright;
-    static float mixerscale, modelmatsplit;
-    static bvec modelmaterial[MAXMDLMATERIALS];
+    static bool enabletc, enablecullface, enabletangents, enablebones, enablecolor;
+    static float sizescale, windscale;
     static GLuint lastvbuf, lasttcbuf, lastxbuf, lastbbuf, lastebuf, lastcolbuf, lastenvmaptex, closestenvmaptex;
-    static Texture *lasttex, *lastdecal, *lastmasks, *lastpattern, *lastmixer, *lastnormalmap;
-    static int matrixpos, effecttype;
+    static Texture *lasttex, *lastdecal, *lastmasks, *lastmixer, *lastnormalmap;
+    static int matrixpos, instancecount;
+    static bool collecting;
     static matrix4 matrixstack[64];
 
     void startrender()
     {
-        enabletc = enabletangents = enablebones = enabledepthoffset = enablecolor = false;
+        enabletc = enabletangents = enablebones = enablecolor = false;
         enablecullface = true;
         lastvbuf = lasttcbuf = lastxbuf = lastbbuf = lastebuf = lastcolbuf = lastenvmaptex = closestenvmaptex = 0;
-        lasttex = lastdecal = lastmasks = lastpattern = lastmixer = lastnormalmap = NULL;
+        lasttex = lastdecal = lastmasks = lastmixer = lastnormalmap = NULL;
         shaderparamskey::invalidate();
+        // set only when they change, as setting a global makes every shader that uses it upload it again
+        extern GlobalShaderParamState *getglobalparam(const char *name);
+        static GlobalShaderParamState *camparam = getglobalparam("camera"), *streakparam = getglobalparam("streakright");
+        if(memcmp(camparam->fval, camera1->o.v, sizeof(camera1->o.v))) GLOBALPARAM(camera, camera1->o); // model shaders find the camera from it in each instance's own space
+        if(memcmp(streakparam->fval, camright.v, sizeof(camright.v))) GLOBALPARAM(streakright, camright); // the streak sweeps across from the camera's left
     }
 
     static void disablebones()
@@ -2071,84 +2115,96 @@ struct animmodel : model
     {
         if(lastvbuf || lastebuf) disablevbo();
         if(!enablecullface) glEnable(GL_CULL_FACE);
-        if(enabledepthoffset) disablepolygonoffset(GL_POLYGON_OFFSET_FILL);
     }
 
     struct lodmdl
     {
         char *name;
-        float sqdist;
+        float sqpixels, dist;
+        model *m;
 
-        lodmdl() : name(NULL), sqdist(0) {}
+        lodmdl() : name(NULL), sqpixels(0), dist(0), m(NULL) {}
         ~lodmdl() { DELETEA(name); }
     };
     vector<lodmdl> lod;
 
-    void addlod(const char *str, float dist)
+    void addlod(const char *str, float pixels, float dist)
     {
-        if(!str || !*str || dist <= 0) return;
+        if(!str || !*str || (pixels <= 0 && dist <= 0)) return;
 
-        float sqdist = dist * dist;
-        loopv(lod) if(!strcmp(lod[i].name, str) || lod[i].sqdist == sqdist) return;
+        float sqpixels = pixels * pixels;
+        loopv(lod) if(!strcmp(lod[i].name, str) || (pixels > 0 && lod[i].sqpixels == sqpixels)) return;
 
         defformatstring(s, "%s/%s", name, str);
         lodmdl &lm = lod.add();
         lm.name = newstring(s);
-        lm.sqdist = sqdist;
+        lm.sqpixels = sqpixels;
+        lm.dist = dist;
     }
 
-    const char *bestlod(float sqdist, float sqoff)
+    model *bestlod(float sqpixels, int shift)
     {
-        if(sqdist <= 0 || lod.empty()) return NULL;
-
         int curid = -1;
-        float curdist = 0;
+        float curpixels = 0;
 
         loopv(lod)
         {
-            float curlod = lod[i].sqdist + sqoff;
-            if(sqdist >= curlod && (curid < 0 || curlod > curdist))
+            if(sqpixels < lod[i].sqpixels && (curid < 0 || lod[i].sqpixels < curpixels))
             {
                 curid = i;
-                curdist = curlod;
+                curpixels = lod[i].sqpixels;
             }
         }
 
-        return lod.inrange(curid) ? lod[curid].name : NULL;
+        loopj(shift) // that many levels simpler again, if it has them
+        {
+            int nextid = -1;
+            loopv(lod) if((curid < 0 || lod[i].sqpixels < curpixels) && (nextid < 0 || lod[i].sqpixels > lod[nextid].sqpixels)) nextid = i;
+            if(nextid < 0) break;
+            curid = nextid;
+            curpixels = lod[curid].sqpixels;
+        }
+
+        if(!lod.inrange(curid)) return NULL;
+        if(!lod[curid].m) lod[curid].m = loadmodel(lod[curid].name, -1, false, this); // cleared since this model loaded
+        return lod[curid].m;
     }
 
-    const char *lowestlod()
+    void loadlods(bool msg)
     {
-        int curid = -1;
-        float curdist = 0;
+        vec center, radius;
+        boundbox(center, radius);
         loopv(lod)
         {
-            if(curid < 0 || lod[i].sqdist > curdist)
+            if(lod[i].dist > 0) // a distance from mdllod is the width the model has there at the reference view
             {
-                curid = i;
-                curdist = lod[i].sqdist;
+                float pixels = 2*radius.magnitude()/(lod[i].dist*MDLLODREFPIXEL);
+                lod[i].sqpixels = pixels*pixels;
             }
+            lod[i].m = loadmodel(lod[i].name, -1, msg, this);
         }
+    }
 
-        return lod.inrange(curid) ? lod[curid].name : NULL;
+    void forgetlod(model *m)
+    {
+        loopv(lod) if(lod[i].m == m) lod[i].m = NULL;
     }
 
    bool haslod() const { return !lod.empty(); }
 };
 
 hashnameset<animmodel::meshgroup *> animmodel::meshgroups;
-int animmodel::intersectresult = -1, animmodel::intersectmode = 0, animmodel::effecttype = -1;
+int animmodel::intersectresult = -1, animmodel::intersectmode = 0;
 float animmodel::intersectdist = 0, animmodel::intersectscale = 1;
 bool animmodel::enabletc = false, animmodel::enabletangents = false, animmodel::enablebones = false,
-     animmodel::enablecullface = true, animmodel::enabledepthoffset = false, animmodel::enablecolor = false;
+     animmodel::enablecullface = true, animmodel::enablecolor = false;
 float animmodel::sizescale = 1;
-vec4 animmodel::colorscale = vec4(1, 1, 1, 1), animmodel::effectcolor = vec4(1, 1, 1, 1), animmodel::effectparams = vec4(0, 0, 0, 0), animmodel::matbright = vec4(1, 1, 1, 1);
-float animmodel::mixerscale = 1, animmodel::modelmatsplit = -1;
-bvec animmodel::modelmaterial[MAXMDLMATERIALS] = { bvec(255, 255, 255), bvec(255, 255, 255), bvec(255, 255, 255), bvec(255, 255, 255) };
+float animmodel::windscale = 1;
 GLuint animmodel::lastvbuf = 0, animmodel::lasttcbuf = 0, animmodel::lastxbuf = 0, animmodel::lastbbuf = 0, animmodel::lastebuf = 0,
        animmodel::lastcolbuf = 0, animmodel::lastenvmaptex = 0, animmodel::closestenvmaptex = 0;
-Texture *animmodel::lasttex = NULL, *animmodel::lastdecal = NULL, *animmodel::lastmasks = NULL, *animmodel::lastpattern = NULL, *animmodel::lastmixer = NULL, *animmodel::lastnormalmap = NULL;
-int animmodel::matrixpos = 0;
+Texture *animmodel::lasttex = NULL, *animmodel::lastdecal = NULL, *animmodel::lastmasks = NULL, *animmodel::lastmixer = NULL, *animmodel::lastnormalmap = NULL;
+int animmodel::matrixpos = 0, animmodel::instancecount = 1;
+bool animmodel::collecting = false;
 matrix4 animmodel::matrixstack[64];
 
 static inline uint hthash(const animmodel::shaderparams &k)
@@ -2283,9 +2339,19 @@ template<class MDL, class MESH> struct modelcommands
         });
     }
 
-    static void setcullhalo(char *meshname, int *cullhalo)
+    static void setcullaura(char *meshname, int *cullaura)
     {
-        loopskins(meshname, s, { if(*cullhalo) s.flags |= skin::CULL_HALO; else s.flags &= ~skin::CULL_HALO; });
+        loopskins(meshname, s, { if(*cullaura) s.flags |= skin::CULL_AURA; else s.flags &= ~skin::CULL_AURA; });
+    }
+
+    static void setwind(char *meshname, float *wind, float *bend, float *lean, int *numargs)
+    {
+        loopskins(meshname, s,
+        {
+            s.wind = max(*wind, 0.0f);
+            if(*numargs >= 3) s.windbend = max(*bend, 0.0f);
+            if(*numargs >= 4) s.windlean = max(*lean, 0.0f);
+        });
     }
 
     static void setcolor(char *meshname, float *r, float *g, float *b)
@@ -2310,14 +2376,17 @@ template<class MDL, class MESH> struct modelcommands
         loopskins(meshname, s, s.normalmap = normalmaptex);
     }
 
-    static void setpattern(char *meshname, char *patternfile, float *patternscale)
+    // each channel of a mixer is a colour, so a single channel texture can't be one
+    static void setmixertex(char *meshname, char *mixerfile)
     {
-        Texture *patterntex = textureload(makerelpath(MDL::dir, patternfile), 0, true, false);
-        loopskins(meshname, s,
+        Texture *mixertex = textureload(makerelpath(MDL::dir, mixerfile), 0, true, false);
+        if(mixertex == notexture) return;
+        if(mixertex->bpp <= 2)
         {
-            s.pattern = patterntex;
-            s.patternscale = *patternscale > 0.0f ? *patternscale : 1.f;
-        });
+            conoutf(colourred, "Error: %s mixer needs an RGBA texture: %s", MDL::formatname(), mixerfile);
+            return;
+        }
+        loopskins(meshname, s, { s.mixer = mixertex; s.flags |= skin::ENABLE_MIXER; });
     }
 
     static void setdecal(char *meshname, char *decal)
@@ -2371,8 +2440,8 @@ template<class MDL, class MESH> struct modelcommands
     {
         loopskins(meshname, s,
         {
+            s.flags &= ~(skin::ALLOW_MIXER|skin::INHERIT_MIXER);
             if(*mixer) s.flags |= skin::ALLOW_MIXER|(*mixer > 1 ? skin::INHERIT_MIXER : 0);
-            else s.flags &= ~(skin::ALLOW_MIXER|(*mixer > 1 ? skin::INHERIT_MIXER : 0));
         });
     }
 
@@ -2403,19 +2472,20 @@ template<class MDL, class MESH> struct modelcommands
             modelcommand(setblend, "blend", "sf");
             modelcommand(setblendmode, "blendmode", "si");
             modelcommand(setcullface, "cullface", "si");
-            modelcommand(setcullhalo, "cullhalo", "si");
+            modelcommand(setcullaura, "cullaura", "si");
             modelcommand(setcolor, "color", "sfff");
+            modelcommand(setwind, "wind", "sfffN");
             modelcommand(setenvmap, "envmap", "ssgg");
             modelcommand(setbumpmap, "bumpmap", "ss");
-            modelcommand(setpattern, "pattern", "ssg");
             modelcommand(setdecal, "decal", "ss");
             modelcommand(setfullbright, "fullbright", "sf");
             modelcommand(setshader, "shader", "ss");
             modelcommand(setscroll, "scroll", "sfff");
             modelcommand(setnoclip, "noclip", "si");
             modelcommand(settricollide, "tricollide", "s");
-            modelcommand(setmaterial, "material", "siif");
+            modelcommand(setmaterial, "material", "siiif");
             modelcommand(setmixer, "mixer", "si");
+            modelcommand(setmixertex, "mixertex", "ss");
         }
         if(MDL::multiparted()) modelcommand(setlink, "link", "iisffffff");
     }

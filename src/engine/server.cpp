@@ -45,6 +45,22 @@ SVARR(versionvname, VERSION_VNAME);
 SVARR(versionrelease, VERSION_RELEASE);
 SVARR(versionurl, VERSION_URL);
 SVARR(versioncopy, VERSION_COPY);
+// the version variables go both to the game's own text and to what takes UTF-8 (paths, the caption, Steam, Discord, HTTP, mail), which agree only on ASCII
+static constexpr bool versionascii(const char *s) { return !*s || (uchar(*s) < 0x80 && versionascii(s + 1)); }
+#define VERSION_ASCII(x) static_assert(versionascii(x), #x " must be ASCII, as the game and the programs it talks to read it differently otherwise")
+VERSION_ASCII(VERSION_STRING); VERSION_ASCII(VERSION_NAME); VERSION_ASCII(VERSION_FNAME); VERSION_ASCII(VERSION_UNAME); VERSION_ASCII(VERSION_VNAME);
+VERSION_ASCII(VERSION_RELEASE); VERSION_ASCII(VERSION_URL); VERSION_ASCII(VERSION_COPY); VERSION_ASCII(VERSION_PUBLISHER); VERSION_ASCII(VERSION_RDNS);
+VERSION_ASCII(VERSION_DESC); VERSION_ASCII(VERSION_DISCORD);
+// VERSION_AUTHORS is the exception: the game's own text isn't UTF-8, so the names are converted once before the variable takes them
+static const char *versionauthorstext()
+{
+    static string text = "";
+    if(!*text) text[decodeutf8((uchar *)text, sizeof(text)-1, (const uchar *)VERSION_AUTHORS, strlen(VERSION_AUTHORS))] = '\0';
+    return text;
+}
+SVARR(versionauthors, versionauthorstext());
+SVARR(versionpublisher, VERSION_PUBLISHER);
+SVARR(versionrdns, VERSION_RDNS);
 SVARR(versiondesc, VERSION_DESC);
 SVARR(versioncomp, VERSION_COMP);
 SVARR(versionplatname, plat_name(CUR_PLATFORM));
@@ -153,6 +169,7 @@ const char *timestr(int dur, int style)
 ICOMMAND(0, timestr, "ii", (int *d, int *s), result(timestr(*d, *s)));
 
 vector<ipinfo> control;
+int ipinfo::lastid = 0;
 void addipinfo(vector<ipinfo> &info, int type, const char *name, const char *reason)
 {
     union { uchar b[sizeof(enet_uint32)]; enet_uint32 i; } ip, mask;
@@ -173,8 +190,9 @@ void addipinfo(vector<ipinfo> &info, int type, const char *name, const char *rea
     p.type = clamp(type, 0, int(ipinfo::MAXTYPES)-1);
     p.flag = ipinfo::LOCAL;
     p.time = totalmillis ? totalmillis : 1;
+    p.added = int(::time(NULL));
 #ifdef STANDALONE
-    p.version = nextcontrolversion();
+    p.version = master::controlchanged(p.type);
 #endif
     if(reason && *reason) p.reason = newstring(reason);
     server::updatecontrols = true;
@@ -183,9 +201,15 @@ ICOMMAND(0, addallow, "ss", (char *name, char *reason), addipinfo(control, ipinf
 ICOMMAND(0, addban, "ss", (char *name, char *reason), addipinfo(control, ipinfo::BAN, name, reason));
 ICOMMAND(0, addmute, "ss", (char *name, char *reason), addipinfo(control, ipinfo::MUTE, name, reason));
 ICOMMAND(0, addlimit, "ss", (char *name, char *reason), addipinfo(control, ipinfo::LIMIT, name, reason));
+ICOMMAND(0, addexcept, "ss", (char *name, char *reason), addipinfo(control, ipinfo::EXCEPT, name, reason));
 ICOMMAND(0, addtrust, "ss", (char *name, char *reason), addipinfo(control, ipinfo::TRUST, name, reason));
+ICOMMAND(0, addreap, "ss", (char *name, char *reason), addipinfo(control, ipinfo::REAP, name, reason));
+ICOMMAND(0, addblock, "ss", (char *name, char *reason), addipinfo(control, ipinfo::BLOCK, name, reason));
+ICOMMAND(0, addwatch, "ss", (char *name, char *reason), addipinfo(control, ipinfo::WATCH, name, reason));
+ICOMMAND(0, addproxy, "ss", (char *name, char *reason), addipinfo(control, ipinfo::PROXY, name, reason));
 
-const char *ipinfotypes[ipinfo::MAXTYPES] = { "allow", "ban", "mute", "limit", "trust" };
+const char *ipinfotypes[] = { "allow", "ban", "mute", "limit", "except", "trust", "reap", "block", "watch", "proxy" };
+static_assert(sizeof(ipinfotypes)/sizeof(ipinfotypes[0]) == ipinfo::MAXTYPES, "ipinfotypes needs a name for every ipinfo type");
 char *printipinfo(const ipinfo &info, char *buf)
 {
     static string ipinfobuf = "";
@@ -209,6 +233,27 @@ ipinfo *checkipinfo(vector<ipinfo> &info, int type, enet_uint32 ip)
 {
     loopv(info) if(info[i].type == type && (ip & info[i].mask) == info[i].ip) return &info[i];
     return NULL;
+}
+
+// the entry of a type that holds for an address: any except lifts a server's own entries, but only the master's lift its global ones
+ipinfo *checkcontrol(vector<ipinfo> &info, int type, enet_uint32 ip, bool trust)
+{
+    bool lifted = false, globallifted = false;
+    loopv(info) if((info[i].type == ipinfo::EXCEPT || (trust && info[i].type == ipinfo::TRUST)) && (ip & info[i].mask) == info[i].ip)
+    {
+        lifted = true;
+        if(info[i].global()) globallifted = true;
+    }
+    if(globallifted) return NULL;
+    loopv(info) if(info[i].type == type && (ip & info[i].mask) == info[i].ip && (!lifted || info[i].global())) return &info[i];
+    return NULL;
+}
+
+// whether one of the master's excepts protects an address, which nobody on the server can lift
+bool globalexcept(vector<ipinfo> &info, enet_uint32 ip)
+{
+    loopv(info) if(info[i].type == ipinfo::EXCEPT && info[i].global() && (ip & info[i].mask) == info[i].ip) return true;
+    return false;
 }
 
 #define LOGSTRLEN 512
@@ -264,6 +309,7 @@ void logoutf(const char *fmt, ...)
 void conoutf(int color, const char *s, ...)
 {
     defvformatbigstring(sf, s, s);
+    if(color == colourred && scriptconsoleerror(sf)) return;
     bigstring osf;
     filterstring(osf, sf);
     if(*logtimeformat) logoutf("%s %s", gettime(logtimelocal ? currenttime : clocktime, logtimeformat), osf);
@@ -353,7 +399,9 @@ ICOMMAND(0, filterword, "ss", (char *s, char *t),
 });
 
 
-bool filterstring(char *dst, const char *src, bool newline, bool colour, bool whitespace, bool wsstrip, size_t len)
+#define NAMEFILTERCHARS "(){}<>:"
+
+bool filterstring(char *dst, const char *src, bool newline, bool colour, bool whitespace, bool wsstrip, bool namechars, size_t len)
 {
     bool filtered = false;
     size_t n = 0;
@@ -374,16 +422,18 @@ bool filterstring(char *dst, const char *src, bool newline, bool colour, bool wh
                     if(c) c = *++src;
                     if(!c) break;
                 }
-                else if(c == '[' || c == '(' || c == '{')
+                else if(c == '[' || c == '(' || c == '{' || c == '<')
                 {
-                    const char *end = strchr(src, c == '[' ? ']' : (c == '(' ? ')' : '}'));
-                    src += end ? end-src : strlen(src);
+                    const char *end = strchr(src, c == '[' ? ']' : (c == '(' ? ')' : (c == '{' ? '}' : '>')));
+                    if(!end) break;
+                    src = end;
                 }
 
             }
             continue;
         }
-        if(iscubeprint(c) || (iscubespace(c) && whitespace && (!wsstrip || n)))
+        if(namechars && strchr(NAMEFILTERCHARS, c)) filtered = true;
+        else if(iscubeprint(c) || (iscubespace(c) && whitespace && (!wsstrip || n)))
             dst[n++] = c;
         else filtered = true;
     }
@@ -395,7 +445,7 @@ ICOMMAND(0, filter, "siiiiN", (char *s, int *a, int *b, int *c, int *d, int *num
 {
     size_t len = strlen(s);
     char *d = newstring(len);
-    filterstring(d, s, *numargs >= 2 ? *a>0 : true, *numargs >= 3 ? *b>0 : true, *numargs >= 4 ? *c>0 : true, *numargs >= 5 ? *d>0 : false, len);
+    filterstring(d, s, *numargs >= 2 ? *a>0 : true, *numargs >= 3 ? *b>0 : true, *numargs >= 4 ? *c>0 : true, *numargs >= 5 ? *d>0 : false, false, len);
     stringret(d);
 });
 
@@ -450,6 +500,9 @@ int addclient(int type)
     }
     c->info = server::newinfo();
     c->type = type;
+    static uint sessions = 0;
+    c->session = ++sessions;
+    memset(c->transfers, 0, sizeof(c->transfers));
     switch(type)
     {
         case ST_TCPIP: nonlocalclients++; break;
@@ -472,7 +525,8 @@ void cleanupserver()
 {
     server::shutdown();
     cleanupserversockets();
-    cleanupmaster();
+    master::cleanup();
+    cleanuphtmlpages();
     irccleanup();
     http::cleanup();
     cdpi::cleanup();
@@ -490,7 +544,9 @@ int getservermtu() { return serverhost ? serverhost->mtu : -1; }
 void *getinfo(int i)            { return !clients.inrange(i) || clients[i]->type==ST_EMPTY ? NULL : clients[i]->info; }
 const char *gethostip(int i)    { int o = server::peerowner(i); return !clients.inrange(o) || clients[o]->type==ST_EMPTY ? "0.0.0.0" : clients[o]->hostip; }
 int getnumclients()             { return clients.length(); }
+int freeconnections()           { return serverhost ? max(int(serverhost->peerCount) - nonlocalclients, 0) : 0; } // how many more the network host lets connect
 uint getclientip(int n)         { int o = server::peerowner(n); return clients.inrange(o) && clients[o]->type==ST_TCPIP ? clients[o]->peer->address.host : 0; }
+int getclientrtt(int n)         { if(!clients.inrange(n)) return -1; switch(clients[n]->type) { case ST_TCPIP: return clients[n]->peer->roundTripTime; case ST_LOCAL: return 0; default: return -1; } } // as measured here, -1 for no connection
 
 void sendpacket(int n, int chan, ENetPacket *packet, int exclude)
 {
@@ -512,11 +568,13 @@ void sendpacket(int n, int chan, ENetPacket *packet, int exclude)
         }
         case ST_TCPIP:
         {
+            if(chan == 1 && server::holdpacket(n, packet)) break;
             enet_peer_send(clients[n]->peer, chan, packet);
             break;
         }
         case ST_LOCAL:
         {
+            if(chan == 1 && server::holdpacket(n, packet)) break;
             localservertoclient(chan, packet);
             break;
         }
@@ -635,14 +693,49 @@ void sendfile(int cn, int chan, stream *file, const char *format, ...)
     }
 
     ENetPacket *packet = p.finalize();
-    if(cn >= 0) sendpacket(cn, chan, packet);
+    if(cn >= 0) sendtransfer(cn, chan, packet, TRANSFER_MAP);
 #ifndef STANDALONE
     else sendclientpacket(packet, chan);
 #endif
 }
 
+// a file-sized packet (a map file or a demo) is counted against its client until it's acknowledged or dropped,
+// so a client can be refused another of the same kind while one is still queued
+struct transfertoken
+{
+    int num, kind;
+    uint session;
+};
+
+static void transferfreed(ENetPacket *packet)
+{
+    transfertoken *t = (transfertoken *)packet->userData;
+    if(!t) return;
+    packet->userData = NULL;
+    if(clients.inrange(t->num) && clients[t->num]->session == t->session && clients[t->num]->transfers[t->kind] > 0) clients[t->num]->transfers[t->kind]--;
+    delete t;
+}
+
+void sendtransfer(int cn, int chan, ENetPacket *packet, int kind)
+{
+    if(clients.inrange(cn) && clients[cn]->type != ST_EMPTY && kind >= 0 && kind < TRANSFER_MAX && !packet->freeCallback)
+    {
+        transfertoken *t = new transfertoken;
+        t->num = cn;
+        t->kind = kind;
+        t->session = clients[cn]->session;
+        packet->userData = t;
+        packet->freeCallback = transferfreed;
+        clients[cn]->transfers[kind]++;
+    }
+    sendpacket(cn, chan, packet);
+}
+
+int clienttransfers(int cn, int kind) { return clients.inrange(cn) && clients[cn]->type != ST_EMPTY && kind >= 0 && kind < TRANSFER_MAX ? clients[cn]->transfers[kind] : 0; }
+
 void disconnect_client(int n, int reason)
 {
+    if(!clients.inrange(n) || clients[n]->type == ST_EMPTY) return; // the slot is already gone, e.g. parsepacket() dropped this sender before process() saw the overread
     bool waslocal = clients[n]->type==ST_LOCAL;
     if(clients[n]->type==ST_TCPIP) enet_peer_disconnect(clients[n]->peer, reason);
     server::clientdisconnect(n, waslocal, reason);
@@ -653,6 +746,89 @@ void disconnect_client(int n, int reason)
         server::clientdisconnect(c.num, true);
         delclient(c.num);
     }
+}
+
+// a packed cube is a material, edges and textures, or 0xFF and its eight children, which split at most until the smallest size
+static bool checkpackedcube(ucharbuf &buf, int splits)
+{
+    int mat = buf.get();
+    if(buf.overread()) return false;
+    if(mat == 0xFF)
+    {
+        if(splits <= 0) return false;
+        loopi(8) if(!checkpackedcube(buf, splits-1)) return false;
+        return true;
+    }
+    if(buf.remaining() < PACKEDIT_CUBELEN-1) return false;
+    buf.pad(PACKEDIT_CUBELEN-1);
+    return true;
+}
+
+// whether an entity in an undo record may be pasted: a known type, a finite position near the world and a bounded index
+bool checkundoent(int idx, const entbase &e, int numattrs)
+{
+    if(idx < 0 || idx >= MAXENTS || numattrs < 0 || numattrs > MAXENTATTRS || !server::validenttype(e.type)) return false;
+    loopk(3) if(!isfinite(e.o[k]) || fabs(e.o[k]) > PACKEDIT_ENTRANGE) return false;
+    return true;
+}
+
+// an undo record's entities, each checked, then exactly their attributes
+static bool checkpackedents(ucharbuf &buf, int numents)
+{
+    if(numents > MAXENTS || buf.remaining() < numents*int(sizeof(undoenthdr))) return false;
+    const undoenthdr *hdr = (const undoenthdr *)buf.pad(numents*sizeof(undoenthdr));
+    int numattrs = 0;
+    loopi(numents)
+    {
+        undoenthdr h;
+        memcpy(&h, &hdr[i], sizeof(h));
+        h.i = lilswap(h.i);
+        if(!checkundoent(h.i, h.e, h.numattrs)) return false;
+        numattrs += h.numattrs;
+    }
+    return buf.remaining() == numattrs*int(sizeof(int));
+}
+
+// whether an unpacked edit holds all it claims: an undo record (its entities, or a block, its grid sizes and what follows),
+// or with undo false a copied block; what follows a block (texture slots and paint) is left to whoever pastes it
+bool checkpackededit(const uchar *data, int len, bool undo)
+{
+    ucharbuf buf((uchar *)data, len);
+    if(undo)
+    {
+        if(buf.remaining() < 2) return false;
+        int numents = lilswap(*(const ushort *)buf.pad(2));
+        if(numents) return checkpackedents(buf, numents);
+    }
+    if(buf.remaining() < 8*int(sizeof(int))) return false;
+    int hdr[8]; // the block's origin, size, grid and orientation
+    memcpy(hdr, buf.pad(sizeof(hdr)), sizeof(hdr));
+    lilswap(hdr, 8);
+    if(undo && !hdr[3] && !hdr[4] && !hdr[5]) return true; // paint only
+    loopk(3) if(hdr[3+k] <= 0 || hdr[3+k] > PACKBLOCK_MAXSIZE) return false;
+    int grid = hdr[6], orient = hdr[7];
+    if((long long)hdr[3]*hdr[4]*hdr[5] > PACKBLOCK_MAXSIZE || grid <= 0 || grid > PACKBLOCK_MAXGRID || grid&(grid-1) || orient < 0 || orient > 5) return false;
+    int splits = 0, size = hdr[3]*hdr[4]*hdr[5];
+    while(1<<splits < grid) splits++;
+    loopi(size) if(!checkpackedcube(buf, splits)) return false;
+    if(undo)
+    {
+        if(buf.remaining() < size) return false;
+        buf.pad(size);
+    }
+    return true;
+}
+
+// the bytes a packed edit of a kind (PACKEDIT_*) really unpacks to, or -1 if it doesn't unpack or a block doesn't hold what it
+// claims (see checkpackededit)
+int uncompressedit(const uchar *inbuf, int inlen, int outlen, int kind)
+{
+    if(inlen <= 0 || outlen <= 0 || outlen > PACKEDIT_MAXLEN) return -1;
+    static uchar *outbuf = NULL;
+    if(!outbuf) outbuf = new uchar[PACKEDIT_MAXLEN];
+    uLongf len = outlen;
+    if(uncompress((Bytef *)outbuf, &len, (const Bytef *)inbuf, inlen) != Z_OK || (kind != PACKEDIT_PAINT && !checkpackededit(outbuf, int(len), kind == PACKEDIT_UNDO))) return -1;
+    return int(len);
 }
 
 void kicknonlocalclients(int reason)
@@ -720,12 +896,47 @@ int connectwithtimeout(ENetSocket sock, const char *hostname, const ENetAddress 
 static ENetSocket mastersock = ENET_SOCKET_NULL;
 ENetAddress masteraddress = { ENET_HOST_ANY, ENET_PORT_ANY };
 static ENetAddress serveraddress = { ENET_HOST_ANY, ENET_PORT_ANY };
+
+// the address serverip resolved to, as the master takes only an address, or * for any
+const char *serveraddressip()
+{
+    static string ip;
+    if(serveraddress.host == ENET_HOST_ANY || enet_address_get_host_ip(&serveraddress, ip, sizeof(ip)) < 0) return "*";
+    return ip;
+}
 static int masterconnecting = 0, masterconnected = 0;
 static vector<char> masterout, masterin;
-static int masteroutpos = 0, masterinpos = 0;
+static int masteroutpos = 0, masterinpos = 0, masterscanpos = 0; // masterscanpos: where the newline search resumes
+#define MASTERINPUTMAX (64*1024) // most unconsumed master input without a complete line
+
+// the master's Web API link, tried before the legacy socket; the same lines travel over either
+VAR(0, servermasterlink, 0, 1, 1);
+VAR(0, servermasterlinkport, 1, HTTP_LISTEN, 65535);
+VAR(0, servermasterlinktls, 0, 1, 1);
+static int masterlink = -1, linkfailed = 0;
+// with a link over checked TLS the plain text protocol is never used instead, as anyone in the way could force that and answer for the master
+static bool masterlinkonly() { return servermasterlink && servermasterlinktls; }
+static bool linkopen = false, linksecure = false;
+void (*serverlinkjson)(const char *data, int len) = NULL; // the relay's messages on the link
+
+bool masterlinked() { return masterlink >= 0 && linkopen; }
+bool masterlinksecure() { return masterlinked() && linksecure; } // wss://, so what the relay carries is encrypted the whole way
+bool masterlinksend(const char *data, int len, bool binary) { return masterlinked() && http::wssend(masterlink, data, len, binary ? WS_BINARY : WS_TEXT); }
 
 void disconnectmaster()
 {
+    if(masterlink >= 0)
+    {
+        http::wsclose(masterlink);
+        masterlink = -1;
+        if(!linkopen) linkfailed = totalmillis ? totalmillis : 1;
+        if(linkopen)
+        {
+            linkopen = false;
+            server::masterdisconnected();
+            if(servertype >= 2 && masterconnected) conoutf(colourred, "Disconnected from master server");
+        }
+    }
     if(mastersock != ENET_SOCKET_NULL)
     {
         server::masterdisconnected();
@@ -736,7 +947,7 @@ void disconnectmaster()
 
     masterout.setsize(0);
     masterin.setsize(0);
-    masteroutpos = masterinpos = 0;
+    masteroutpos = masterinpos = masterscanpos = 0;
 
     masteraddress.host = ENET_HOST_ANY;
     masteraddress.port = ENET_PORT_ANY;
@@ -746,10 +957,82 @@ void disconnectmaster()
 VARF(0, servermasterport, 1, MASTER_PORT, INT_MAX-1, disconnectmaster());
 SVARF(0, servermaster, "", disconnectmaster());
 
+void processmasterinput();
+
+static void masterlinkevent(httpwsevent &e, void *ctx)
+{
+    if(e.id != masterlink) return;
+    switch(e.type)
+    {
+        case WSEV_OPEN:
+            linkopen = true;
+            masterconnecting = 0;
+            masterconnected = totalmillis ? totalmillis : 1;
+            if(servertype >= 2) conoutf(colourwhite, "Connected to master server over its Web API link");
+            server::masterconnected();
+            break;
+        case WSEV_MESSAGE:
+            if(e.len && e.data[0] == '{') { if(serverlinkjson) serverlinkjson(e.data, e.len); break; }
+            masterin.put(e.data, e.len);
+            if(e.len && e.data[e.len-1] != '\n') masterin.add('\n');
+            processmasterinput();
+            break;
+        case WSEV_CLOSE:
+        {
+            bool wasopen = linkopen;
+            masterlink = -1;
+            linkopen = false;
+            if(!wasopen)
+            {
+                linkfailed = totalmillis ? totalmillis : 1;
+                masterconnecting = 0;
+                if(masterlinkonly())
+                {
+                    if(servertype >= 2) conoutf(colourorange, "Master server link unavailable (%.*s), trying again in a minute; set servermasterlinktls 0 for a master without one", e.len, e.data ? e.data : "closed");
+                }
+                else
+                {
+                    if(servertype >= 2) conoutf(colourorange, "Master server link unavailable (%.*s), using the legacy protocol", e.len, e.data ? e.data : "closed");
+                    connectmaster(true);
+                }
+            }
+            else
+            {
+                server::masterdisconnected();
+                if(servertype >= 2) conoutf(colourred, "Disconnected from master server");
+                masterout.setsize(0);
+                masterin.setsize(0);
+                masteroutpos = masterinpos = masterscanpos = 0;
+                masterconnecting = masterconnected = 0;
+            }
+            break;
+        }
+    }
+}
+
 ENetSocket connectmaster(bool reuse)
 {
     if(reuse && mastersock != ENET_SOCKET_NULL) return mastersock;
     if(!servermaster[0]) return ENET_SOCKET_NULL;
+    if(reuse && masterlink >= 0) return ENET_SOCKET_NULL;
+    if(reuse && servermasterlink && (masterlinkonly() || !linkfailed || totalmillis - linkfailed >= 10*60*1000))
+    {
+        defformatstring(url, "%s://%s:%d" HTTP_API "/link", servermasterlinktls ? "wss" : "ws", servermaster, servermasterlinkport);
+        masterlink = http::wsopen(url, masterlinkevent);
+        linksecure = servermasterlinktls != 0;
+        if(masterlink >= 0)
+        {
+            masterconnecting = totalmillis ? totalmillis : 1;
+            if(servertype >= 2) conoutf(colourgrey, "Connecting to %s..", url);
+            return ENET_SOCKET_NULL;
+        }
+        linkfailed = totalmillis ? totalmillis : 1;
+        if(masterlinkonly())
+        {
+            if(servertype >= 2) conoutf(colourorange, "Could not open the master server link to %s", url);
+            return ENET_SOCKET_NULL;
+        }
+    }
     if(masteraddress.host == ENET_HOST_ANY)
     {
         if(servertype >= 2) conoutf(colourgrey, "Looking up %s:[%d]..", servermaster, servermasterport);
@@ -764,6 +1047,12 @@ ENetSocket connectmaster(bool reuse)
     if(sock == ENET_SOCKET_NULL)
     {
         conoutf(colourred, "Could not open master server socket");
+        return ENET_SOCKET_NULL;
+    }
+    if(!SOCKETSETVALID(sock))
+    {
+        enet_socket_destroy(sock);
+        conoutf(colourred, "Could not open master server socket, too many open sockets");
         return ENET_SOCKET_NULL;
     }
     if(!reuse || serveraddress.host == ENET_HOST_ANY || !enet_socket_bind(sock, &serveraddress))
@@ -785,11 +1074,11 @@ ENetSocket connectmaster(bool reuse)
     return ENET_SOCKET_NULL;
 }
 
-bool connectedmaster() { return mastersock != ENET_SOCKET_NULL; }
+bool connectedmaster() { return mastersock != ENET_SOCKET_NULL || masterlink >= 0; }
 
 bool requestmaster(const char *req)
 {
-    if(mastersock == ENET_SOCKET_NULL) return false;
+    if(mastersock == ENET_SOCKET_NULL && masterlink < 0) return false;
     if(masterout.length() >= 4096) return false;
     masterout.put(req, strlen(req));
     return true;
@@ -805,7 +1094,9 @@ void processmasterinput()
 {
     if(masterinpos >= masterin.length()) return;
 
-    char *input = &masterin[masterinpos], *end = (char *)memchr(input, '\n', masterin.length() - masterinpos);
+    // resume past what earlier calls already searched, so a long partial line isn't rescanned
+    int scanpos = max(masterscanpos, masterinpos);
+    char *input = &masterin[masterinpos], *end = (char *)memchr(&masterin[scanpos], '\n', masterin.length() - scanpos);
     while(end)
     {
         *end = '\0';
@@ -823,9 +1114,19 @@ void processmasterinput()
         end = (char *)memchr(input, '\n', masterin.length() - masterinpos);
     }
 
+    masterscanpos = masterin.length();
     if(masterinpos >= masterin.length())
     {
         masterin.setsize(0);
+        masterinpos = masterscanpos = 0;
+    }
+    else if(masterinpos > 0)
+    {
+        // keep only the partial line, so consumed input doesn't accumulate
+        int remain = masterin.length() - masterinpos;
+        memmove(masterin.getbuf(), masterin.getbuf() + masterinpos, remain);
+        masterin.setsize(remain);
+        masterscanpos -= masterinpos;
         masterinpos = 0;
     }
 }
@@ -838,6 +1139,13 @@ void flushmasteroutput()
         disconnectmaster();
     }
     if(masterout.empty() || !masterconnected) return;
+    if(masterlink >= 0)
+    {
+        if(linkopen) http::wssend(masterlink, masterout.getbuf(), masterout.length());
+        masterout.setsize(0);
+        masteroutpos = 0;
+        return;
+    }
 
     ENetBuffer buf;
     buf.data = &masterout[masteroutpos];
@@ -868,6 +1176,11 @@ void flushmasterinput()
     {
         masterin.advance(recv);
         processmasterinput();
+        if(masterin.length() - masterinpos > MASTERINPUTMAX)
+        {
+            conoutf(colourred, "Master server sent a line longer than %d bytes, disconnecting", MASTERINPUTMAX);
+            disconnectmaster();
+        }
     }
     else disconnectmaster();
 }
@@ -883,6 +1196,76 @@ void sendqueryreply(ucharbuf &p)
 }
 
 #define MAXPINGDATA 32
+#define QUERYLIMITSIZE 256
+
+VAR(0, serverqueryrate, 0, 4, VAR_MAX); // info query replies per second to one address, 0 = no limit
+VAR(0, serverqueryburst, 1, 16, VAR_MAX); // info query replies one address can use at once
+VAR(0, serverquerytotal, 0, 500, VAR_MAX); // info query replies per second to all addresses, 0 = no limit
+
+struct querylimiter
+{
+    struct entry
+    {
+        enet_uint32 host;
+        int tokens, last;
+    };
+
+    entry entries[QUERYLIMITSIZE];
+    int numentries, windowstart, windowcount, dropped, lastlog;
+
+    querylimiter() : numentries(0), windowstart(0), windowcount(0), dropped(0), lastlog(0) {}
+
+    bool allowaddress(enet_uint32 host)
+    {
+        if(!serverqueryrate) return true;
+        int full = min(serverqueryburst, VAR_MAX/1000)*1000;
+        entry *e = NULL, *oldest = NULL;
+        loopi(numentries)
+        {
+            entry &t = entries[i];
+            if(t.host == host) { e = &t; break; }
+            if(!oldest || totalmillis - t.last > totalmillis - oldest->last) oldest = &t;
+        }
+        if(!e)
+        {
+            e = numentries < QUERYLIMITSIZE ? &entries[numentries++] : oldest;
+            e->host = host;
+            e->tokens = full;
+        }
+        else
+        {
+            int elapsed = totalmillis - e->last;
+            if(elapsed < 0 || elapsed >= full/serverqueryrate) e->tokens = full;
+            else e->tokens = min(e->tokens + elapsed*serverqueryrate, full);
+        }
+        e->last = totalmillis;
+        if(e->tokens < 1000) return false;
+        e->tokens -= 1000;
+        return true;
+    }
+
+    bool allow(const ENetAddress &addr)
+    {
+        if(totalmillis - windowstart >= 1000 || totalmillis < windowstart)
+        {
+            windowstart = totalmillis;
+            windowcount = 0;
+        }
+        if((serverquerytotal && windowcount >= serverquerytotal) || !allowaddress(addr.host))
+        {
+            dropped++;
+            if(!lastlog || totalmillis - lastlog >= 60000)
+            {
+                conoutf(colouryellow, "Dropped %d server info queries over the rate limit", dropped);
+                lastlog = totalmillis ? totalmillis : 1;
+                dropped = 0;
+            }
+            return false;
+        }
+        windowcount++;
+        return true;
+    }
+} querylimit;
 
 void checkserversockets()        // reply all server info requests
 {
@@ -891,7 +1274,7 @@ void checkserversockets()        // reply all server info requests
     ENET_SOCKETSET_EMPTY(writeset);
     ENetSocket maxsock = ENET_SOCKET_NULL;
 #define ADDSOCKET(sock, write) \
-    if(sock != ENET_SOCKET_NULL) \
+    if(sock != ENET_SOCKET_NULL && SOCKETSETVALID(sock)) \
     { \
         maxsock = maxsock == ENET_SOCKET_NULL ? sock : max(maxsock, sock); \
         ENET_SOCKETSET_ADD(readset, sock); \
@@ -900,7 +1283,6 @@ void checkserversockets()        // reply all server info requests
     ADDSOCKET(pongsock, false);
     ADDSOCKET(mastersock, true);
     ADDSOCKET(lansock, false);
-    bool ircsocks = ircaddsockets(maxsock, readset, writeset);
     if(maxsock == ENET_SOCKET_NULL || enet_socketset_select(maxsock, &readset, &writeset, 0) <= 0) return;
 
     if(serverhost)
@@ -915,7 +1297,7 @@ void checkserversockets()        // reply all server info requests
             buf.data = pong;
             buf.dataLength = sizeof(pong);
             int len = enet_socket_receive(sock, &pongaddr, &buf, 1);
-            if(len < 0 || len > MAXPINGDATA) continue;
+            if(len < 0 || len > MAXPINGDATA || !querylimit.allow(pongaddr)) continue;
             ucharbuf req(pong, len), p(pong, sizeof(pong));
             p.len += len;
             server::queryreply(req, p);
@@ -941,16 +1323,24 @@ void checkserversockets()        // reply all server info requests
         if(mastersock != ENET_SOCKET_NULL && ENET_SOCKETSET_CHECK(readset, mastersock)) flushmasterinput();
     }
 
-    if(ircsocks) ircchecksockets(readset, writeset);
 }
+
+volatile sig_atomic_t reloadsig = 0;
 
 void serverslice(uint timeout)  // main server update, called from main loop in sp, or from below in dedicated server
 {
+    if(reloadsig)
+    {
+        reloadsig = 0;
+        rehash(true);
+    }
+
     http::runframe();
     server::serverupdate();
 
     flushmasteroutput();
     checkserversockets();
+    flushscripterrors();
 
     if(!serverhost)
     {
@@ -1035,18 +1425,39 @@ Uint32 getclockticks()
 }
 ICOMMANDV(0, clockticks, getclockticks());
 
+#ifndef STANDALONE
+static int getclockraw()
+{
+    int millis = getclockticks() - clockrealbase;
+    if(clockfix) millis = int(millis*(double(clockerror)/1000000));
+    return millis + clockvirtbase;
+}
+#endif
+
 Uint32 getclockmillis()
 {
 #ifdef STANDALONE
     return enet_time_get();
 #else
-    int millis = getclockticks() - clockrealbase;
-    if(clockfix) millis = int(millis*(double(clockerror)/1000000));
-    millis += clockvirtbase;
-    return max(millis, totalmillis);
+    return max(getclockraw(), totalmillis);
 #endif
 }
 ICOMMANDV(0, clockmillis, getclockmillis());
+
+#ifndef STANDALONE
+// hold a movie's fixed steps to real time, falling behind rather than rushing to catch up when a frame takes too long
+static void limitmovie(int due, int step)
+{
+    // only a game on its own can run faster than real time, anyone else would see it as a speed hack
+    if(!moviepace && !connected(false, false) && !multiplayer(false)) return;
+    int delay = due - getclockraw();
+    if(delay > 0) SDL_Delay(delay);
+    else if(delay < -step) clockreset(); // carry on from the movie's time
+}
+#endif
+
+#define FRAMESTEPMAX 200 // most game time a frame plays offline, or online after a stall
+#define FRAMESTALL 1000 // an online frame longer than this is a stall, played as FRAMESTEPMAX
 
 int updatetimer(bool limit)
 {
@@ -1056,7 +1467,13 @@ int updatetimer(bool limit)
 
     int millis = getclockmillis();
 #ifndef STANDALONE
-    if(limit) limitfps(millis, totalmillis);
+    if(limit && recorder::isrecording())
+    {
+        int step = recorder::step();
+        limitmovie(totalmillis + step, step);
+        millis = totalmillis + step; // movies take a fixed step each frame, however long it takes
+    }
+    else if(limit) limitfps(millis, totalmillis);
 #endif
     elapsedtime = millis - totalmillis;
 
@@ -1074,7 +1491,8 @@ int updatetimer(bool limit)
     }
 
 #ifndef STANDALONE
-    if(limit && curtime > 200 && !connected(false, false) && !hasnonlocalclients()) curtime = 200;
+    // a long frame plays as one capped step; online only a stall does, as replaying it would flood the server with everything that happened meanwhile
+    if(limit && curtime > FRAMESTEPMAX && (curtime > FRAMESTALL || (!connected(false, false) && !hasnonlocalclients()))) curtime = FRAMESTEPMAX;
 #endif
 
     lastmillis += curtime;
@@ -1383,7 +1801,7 @@ void serverloop()
     {
         updatetimer(false);
         cdpi::runframe();
-        checkmaster();
+        master::check();
         serverslice(5);
         ircslice();
 #ifdef WIN32
@@ -1404,6 +1822,21 @@ void limitdupclients()
     if(!serverhost) return;
     int dupclients = server::dupclients();
     serverhost->duplicatePeers = dupclients ? dupclients : serverhost->peerCount;
+}
+
+// whether a game server at this address and port is the one this process runs: from the address it binds, or with none set,
+// from one of this machine's, as no other process here can hold its port on any of them then
+bool ownserveraddress(enet_uint32 host, int port)
+{
+    if(!serverhost || port != serverport) return false;
+    if(serveraddress.host != ENET_HOST_ANY) return host == serveraddress.host;
+    if((ENET_NET_TO_HOST_32(host)>>24) == 127) return true;
+    ENetSocket sock = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
+    if(sock == ENET_SOCKET_NULL) return false;
+    ENetAddress address = { host, ENET_PORT_ANY };
+    bool local = enet_socket_bind(sock, &address) >= 0;
+    enet_socket_destroy(sock);
+    return local;
 }
 
 int setupserversockets()
@@ -1489,7 +1922,7 @@ bool setupserver()
     server::changemap(load && *load ? load : NULL);
     if(servertype)
     {
-        setupmaster();
+        master::setup();
         conoutf(colourwhite, "Loading server (%s:%d)..", *serverip ? serverip : "*", serverport);
         if(setupserversockets() && verbose) conoutf(colourwhite, "Game server started");
     }
@@ -1586,6 +2019,34 @@ void setlocations(const char *bin)
 {
     string cwd;
     cwd[0] = 0;
+    // a program started for a link, as from a browser, starts wherever that was, so the binary's own folder is tried next
+    if(!fileexists(findfile("config/version.cfg", "r"), "r"))
+    {
+        string exe = "";
+#ifdef WIN32
+        DWORD len = GetModuleFileNameA(NULL, exe, sizeof(exe));
+        if(len >= sizeof(exe)) len = 0;
+#elif defined(__linux__)
+        ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if(len < 0) len = 0;
+#else
+        int len = 0;
+#endif
+        exe[len] = '\0';
+        char *sep = strrchr(exe, PATHDIV);
+        bool found = false;
+        if(sep)
+        {
+            *sep = '\0';
+            for(int i = 0; i < 4 && !found; i++)
+            {
+                if(i) concformatstring(exe, "%c..", PATHDIV);
+                defformatstring(check, "%s%cconfig%cversion.cfg", exe, PATHDIV, PATHDIV);
+                found = fileexists(check, "r");
+            }
+        }
+        if(found && chdir(exe) < 0) found = false;
+    }
     loopi(4)
     {
         if(!getcwd(cwd, sizeof(cwd))) fatal("Could not query current working directory");
@@ -1624,6 +2085,7 @@ void setlocations(const char *bin)
             delete[] extrafile;
         }
     }
+    execfile("config/redirect.cfg", false); // before anything loads, so content naming a removed file finds its redirect
 
     string dir;
     dir[0] = 0;
@@ -1669,7 +2131,7 @@ void writecfg(const char *name, int flags)
     stream *f = openutf8file(name, "w");
     if(!f) return;
     vector<ident *> ids;
-    enumerate(idents, ident, id, if(id.flags&flags) ids.add(&id));
+    enumerate(idents, ident, id, if(id.flags&flags && !(id.flags&IDF_MAP)) ids.add(&id)); // what a map made is never saved
     ids.sortname();
     bool found = false;
     loopv(ids)
@@ -1706,9 +2168,10 @@ void writecfg(const char *name, int flags)
     }
     delete f;
 }
-ICOMMAND(0, writecfg, "i", (int *icfg), if(!(identflags&IDF_MAP)) writecfg(*icfg ? "init.cfg" : "config.cfg", *icfg ? IDF_INIT : IDF_PERSIST));
+ICOMMAND(0, writecfg, "i", (int *icfg), writecfg(*icfg ? "init.cfg" : "config.cfg", *icfg ? IDF_INIT : IDF_PERSIST));
 #endif
 
+// a server's secrets.cfg, such as its serverauthkey, goes first, so servinit.cfg can be shared without them and still change anything
 void rehash(bool reload)
 {
     if(reload)
@@ -1723,16 +2186,24 @@ void rehash(bool reload)
 #endif
     }
     reloadserver();
-    reloadmaster();
+    master::reload();
+    resethtmlpages();
 #ifdef STANDALONE
+    execfile("secrets.cfg", false, EXEC_VERSION);
     execfile("servinit.cfg", false, EXEC_VERSION);
+    master::loadfiles();
 #else
-    if(servertype >= 3) execfile("servinit.cfg", false, EXEC_VERSION);
+    if(servertype >= 3)
+    {
+        execfile("secrets.cfg", false, EXEC_VERSION);
+        execfile("servinit.cfg", false, EXEC_VERSION);
+    }
     else execfile("localinit.cfg", false, EXEC_VERSION);
+    master::loadfiles();
     initing = INIT_DEFAULTS;
     execfile("config/defaults.cfg");
     initing = INIT_LOAD;
-    execfile("servers.cfg", false);
+    loadservercfg();
     if(!noconfigfile) execfile("config.cfg", false);
     execfile("history.cfg", false);
     client::rehash();
@@ -1745,7 +2216,7 @@ void rehash(bool reload)
     if(reload) engineready = true;
 #endif
 }
-ICOMMAND(IDF_NOECHO, rehash, "i", (int *nosave), if(!(identflags&IDF_MAP)) rehash(*nosave ? false : true));
+ICOMMAND(IDF_NOECHO, rehash, "i", (int *nosave), rehash(*nosave ? false : true));
 
 #ifndef WIN32
 #include <pwd.h>
@@ -1804,9 +2275,10 @@ void fatalsignal(int signum)
     }
 }
 
+// a rehash frees and runs config, which can't happen inside a signal handler, so the next serverslice does it
 void reloadsignal(int signum)
 {
-    rehash(true);
+    reloadsig = 1;
 }
 
 void shutdownsignal(int signum)
@@ -1886,7 +2358,11 @@ int main(int argc, char **argv)
     bool shouldload = initgame();
     if(shouldload)
     {
-        if(initscript) execute(initscript);
+        if(initscript)
+        {
+            scriptscope scope(SCRIPT_STARTUP);
+            execute(initscript);
+        }
         serverloop();
     }
     cleanupserver();
@@ -1894,4 +2370,4 @@ int main(int argc, char **argv)
 }
 #endif
 
-ICOMMAND(0, fatal, "s", (char *s), if(!(identflags&IDF_MAP)) fatal("%s", s));
+ICOMMAND(0, fatal, "s", (char *s), fatal("%s", s));

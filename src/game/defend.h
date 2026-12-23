@@ -14,7 +14,7 @@ struct defendstate
         string name;
 #ifndef CPP_GAME_SERVER
         bool hasflag;
-        int lasthad;
+        int lasthad, changetime; // changetime is when it last changed hands
         vec render;
 #endif
         int owners, enemies, converted, points;
@@ -39,7 +39,7 @@ struct defendstate
             yaw = pitch = owners = points = 0;
 #ifndef CPP_GAME_SERVER
             hasflag = false;
-            lasthad = 0;
+            lasthad = changetime = 0;
 #endif
             ent = -1;
         }
@@ -203,7 +203,7 @@ struct defendstate
 
     bool insideaffinity(const flag &b, const vec &o, float radius = 0)
     {
-        if(radius <= 0) radius = enttype[AFFINITY].radius;
+        if(radius <= 0) radius = G(defendarea);
         float dx = (b.o.x-o.x), dy = (b.o.y-o.y), dz = (b.o.z-o.z);
         return dx*dx + dy*dy <= radius*radius && fabs(dz) <= radius;
     }
@@ -213,14 +213,14 @@ struct defendstate
 namespace defend
 {
     extern defendstate st;
-    extern bool haloallow(const vec &o, int id, int render = 0, bool justtest = false);
+    extern bool auraallow(const vec &o, int id, int render = 0, bool justtest = false);
+    extern bool rimlightallow(const vec &o, int id, int render = 0, bool justtest = false);
     extern int hasaffinity(gameent *d);
-    extern void sendaffinity(packetbuf &p);
+    extern void sendnames(packetbuf &p);
     extern void parseaffinity(ucharbuf &p);
     extern void updateaffinity(int i, int owner, int owners, int enemy, int enemies, int converted, int points);
     extern void setscore(int team, int total);
     extern void reset();
-    extern void setup();
     extern void preload();
     extern void render();
     extern void adddynlights();
@@ -229,9 +229,9 @@ namespace defend
     extern bool aidefense(gameent *d, ai::aistate &b);
     extern bool aipursue(gameent *d, ai::aistate &b);
     extern bool aicheckpos(gameent *d, ai::aistate &b);
+    extern bool aitask(gameent *d, ai::aistate &b, vec &pos, float &radius);
     extern void removeplayer(gameent *d);
-    extern void checkcams(vector<cament *> &cameras);
-    extern void updatecam(cament *c);
+    extern void spectvobjectives(vector<spectv::objective> &objs);
     extern void checkui();
 }
 #endif

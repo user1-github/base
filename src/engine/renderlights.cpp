@@ -8,7 +8,9 @@ GLuint scalefbo[2] = { 0, 0 }, scaletex[2] = { 0, 0 };
 GLuint hdrfbo = 0, hdrtex = 0, bloompbo = 0, bloomfbo[6] = { 0, 0, 0, 0, 0, 0 }, bloomtex[6] = { 0, 0, 0, 0, 0, 0 };
 int hdrclear = 0;
 GLuint earlydepthfbo = 0, earlydepthtex = 0;
-GLenum bloomformat = 0, hdrformat = 0, stencilformat = 0;
+GLuint uidepthfbo = 0, uidepthrb = 0;
+int uidepthw = -1, uidepthh = -1;
+GLenum bloomformat = 0, hdrformat = 0, stencilformat = 0, gglowformat = 0; // what the g-buffer glow was made with, as the transparent depth reuses it
 bool hdrfloat = false;
 GLuint msfbo = 0, msdepthtex = 0, mscolortex = 0, msnormaltex = 0, msglowtex = 0, msdepthrb = 0, msstencilrb = 0, mshdrfbo = 0, mshdrtex = 0, msearlydepthfbo = 0, msearlydepthtex = 0;
 vector<vec2> msaapositions;
@@ -20,8 +22,8 @@ extern int amd_pf_bug;
 
 int gethdrformat(int prec, int fallback = GL_RGB)
 {
-    if(prec >= 3 && hasTF) return GL_RGB16F;
-    if(prec >= 2 && hasPF && !amd_pf_bug) return GL_R11F_G11F_B10F;
+    if(prec >= 3) return GL_RGB16F;
+    if(prec >= 2 && !amd_pf_bug) return GL_R11F_G11F_B10F;
     if(prec >= 1) return GL_RGB10;
     return fallback;
 }
@@ -62,13 +64,12 @@ void setupbloom(int w, int h)
     {
         glGenBuffers_(1, &bloompbo);
         glBindBuffer_(GL_PIXEL_PACK_BUFFER, bloompbo);
-        glBufferData_(GL_PIXEL_PACK_BUFFER, 4*(hasTF ? sizeof(GLfloat) : sizeof(GLushort))*(hasTRG ? 1 : 3), NULL, GL_DYNAMIC_COPY);
+        glBufferData_(GL_PIXEL_PACK_BUFFER, 4*sizeof(GLfloat), NULL, GL_DYNAMIC_COPY);
         glBindBuffer_(GL_PIXEL_PACK_BUFFER, 0);
     }
 
-    static const uchar gray[12] = { 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32 };
     static const float grayf[12] = { 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f };
-    createtexture(bloomtex[4], bloompbo ? 4 : 1, 1, hasTF ? (const void *)grayf : (const void *)gray, 3, 1, hasTF ? (hasTRG ? GL_R16F : GL_RGB16F) : (hasTRG ? GL_R16 : GL_RGB16));
+    createtexture(bloomtex[4], bloompbo ? 4 : 1, 1, grayf, 3, 1, GL_R16F);
 
     loopi(5 + (bloomformat != GL_RGB ? 1 : 0))
     {
@@ -184,7 +185,7 @@ void setupao(int w, int h)
     delete[] noise;
 
     bool upscale = aoreduce && aobilateral && aobilateralupscale;
-    GLenum format = aoprec && hasTRG ? GL_R8 : GL_RGBA8,
+    GLenum format = aoprec ? GL_R8 : GL_RGBA8,
            packformat = aobilateral && aopackdepth ? (aodepthformat ? GL_RG16F : GL_RGBA8) : format;
     int packfilter = upscale && aopackdepth && !aodepthformat ? 0 : 1;
     loopi(upscale ? 3 : 2)
@@ -231,23 +232,14 @@ void cleanupao()
     clearbilateralshaders();
 }
 
-#define GETVARMPV(name, var, type) \
-    type get##name##var() \
-    { \
-        if(checkmapvariant(MPV_ALTERNATE)) return name##var##alt; \
-        return name##var; \
-    }
+#define GETVARMPV(name, var, type) type get##name##var() { return MPV(name##var); }
 
-#define AOVARS(name) \
-    FVAR(IDF_MAP, aoradius##name, 0, 5, 256); \
-    FVAR(IDF_MAP, aodark##name, 1e-3f, 11.0f, 1e3f); \
-    FVAR(IDF_MAP, aomin##name, 0, 0.25f, 1); \
-    VARF(IDF_MAP, aosun##name, 0, 1, 1, cleardeferredlightshaders()); \
-    FVAR(IDF_MAP, aosunmin##name, 0, 0.5f, 1); \
-    FVAR(IDF_MAP, aosharp##name, 1e-3f, 1, 1e3f);
-
-AOVARS();
-AOVARS(alt);
+MPVDECL(FVAR, IDF_MAP, aoradius, 0, 5, 256);
+MPVDECL(FVAR, IDF_MAP, aodark, 1e-3f, 11.0f, 1e3f);
+MPVDECL(FVAR, IDF_MAP, aomin, 0, 0.25f, 1);
+MPVDECL(VARF, IDF_MAP, aosun, 0, 1, 1, cleardeferredlightshaders());
+MPVDECL(FVAR, IDF_MAP, aosunmin, 0, 0.5f, 1);
+MPVDECL(FVAR, IDF_MAP, aosharp, 1e-3f, 1, 1e3f);
 
 GETVARMPV(ao, radius, float);
 GETVARMPV(ao, dark, float);
@@ -278,7 +270,7 @@ VAR(0, debugao, 0, 0, 1);
 
 void initao()
 {
-    aodepthformat = aofloatdepth && hasTRG && hasTF ? aofloatdepth : 0;
+    aodepthformat = aofloatdepth;
 }
 
 void viewao()
@@ -404,7 +396,7 @@ vec2 renderdepthscale(int w, int h)
 {
     int sw = renderw, sh = renderh;
     if(gscale != 100)
-    {   // world UI's use gdepth, so it needs to be at gscale
+    {
         sw = max((renderw*gscale + 99)/100, 1);
         sh = max((renderh*gscale + 99)/100, 1);
     }
@@ -529,16 +521,13 @@ void initgbuffer()
     msaamaxsamples = msaamaxdepthtexsamples = msaamaxcolortexsamples = msaaminsamples = msaasamples = msaalight = 0;
     msaapositions.setsize(0);
 
-    if(hasFBMS && hasFBB && hasTMS)
-    {
-        GLint val;
-        glGetIntegerv(GL_MAX_SAMPLES, &val);
-        msaamaxsamples = val;
-        glGetIntegerv(GL_MAX_DEPTH_TEXTURE_SAMPLES, &val);
-        msaamaxdepthtexsamples = val;
-        glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &val);
-        msaamaxcolortexsamples = val;
-    }
+    GLint val;
+    glGetIntegerv(GL_MAX_SAMPLES, &val);
+    msaamaxsamples = val;
+    glGetIntegerv(GL_MAX_DEPTH_TEXTURE_SAMPLES, &val);
+    msaamaxdepthtexsamples = val;
+    glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &val);
+    msaamaxcolortexsamples = val;
 
     int maxsamples = min(msaamaxsamples, msaamaxcolortexsamples), reqsamples = min(msaa, maxsamples);
     if(reqsamples >= 2)
@@ -558,18 +547,17 @@ void initgbuffer()
         else if(msaalineardepth >= 0) lineardepth = msaalineardepth;
     }
 
-    if(lineardepth > 1 && (!hasAFBO || !hasTF || !hasTRG)) gdepthformat = 1;
-    else gdepthformat = lineardepth;
+    gdepthformat = lineardepth;
 
     if(msaaminsamples)
     {
-        ghasstencil = (msaadepthstencil > 1 || (msaadepthstencil && gdepthformat)) && hasDS ? 2 : (msaastencil ? 1 : 0);
+        ghasstencil = msaadepthstencil > 1 || (msaadepthstencil && gdepthformat) ? 2 : (msaastencil ? 1 : 0);
 
         checkmsaasamples();
 
         if(msaapreserve >= 0) msaalight = hasMSS ? 3 : (msaasamples==2 ? 2 : msaapreserve);
     }
-    else ghasstencil = (gdepthstencil > 1 || (gdepthstencil && gdepthformat)) && hasDS ? 2 : (gstencil ? 1 : 0);
+    else ghasstencil = gdepthstencil > 1 || (gdepthstencil && gdepthformat) ? 2 : (gstencil ? 1 : 0);
 
     initao();
 }
@@ -668,7 +656,8 @@ void setupmsbuffer(int w, int h)
     {
         if(!msglowtex) glGenTextures(1, &msglowtex);
         glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msglowtex);
-        glTexImage2DMultisample_(GL_TEXTURE_2D_MULTISAMPLE, msaasamples, hasAFBO ? hdrformat : GL_RGBA8, w, h, GL_TRUE);
+        glTexImage2DMultisample_(GL_TEXTURE_2D_MULTISAMPLE, msaasamples, hdrformat, w, h, GL_TRUE);
+        gglowformat = hdrformat;
     }
 
     bindmsdepth();
@@ -679,10 +668,11 @@ void setupmsbuffer(int w, int h)
 
     if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
     {
-        if(msaalight && hasAFBO)
+        if(msaalight)
         {
             glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msglowtex);
             glTexImage2DMultisample_(GL_TEXTURE_2D_MULTISAMPLE, msaasamples, GL_RGBA8, w, h, GL_TRUE);
+            gglowformat = GL_RGBA8;
             glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D_MULTISAMPLE, msglowtex, 0);
             if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
                 fatal("Failed allocating MSAA g-buffer!");
@@ -739,8 +729,8 @@ void setupmsbuffer(int w, int h)
         glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msearlydepthtex);
         glTexImage2DMultisample_(GL_TEXTURE_2D_MULTISAMPLE, msaasamples, GL_RGB, w, h, GL_TRUE);
 
+        // colour alone: its copies sample the g-buffer's depth, which can't be attached while they do
         glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, msearlydepthtex, 0);
-        bindmsdepth();
 
         if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
             fatal("Failed allocating MSAA earlydepth buffer!");
@@ -758,6 +748,12 @@ void setupmsbuffer(int w, int h)
         useshaderbyname("msaatonemap");
         if(msaalight > 2) useshaderbyname("msaatonemapsample");
     }
+}
+
+void binduidepth()
+{
+    glFramebufferRenderbuffer_(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, uidepthrb);
+    glFramebufferRenderbuffer_(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, uidepthrb);
 }
 
 void bindgdepth()
@@ -839,7 +835,8 @@ void setupgbuffer()
 
         createtexture(gcolortex, gw, gh, NULL, 3, 0, GL_RGBA8, GL_TEXTURE_RECTANGLE);
         createtexture(gnormaltex, gw, gh, NULL, 3, 0, GL_RGBA8, GL_TEXTURE_RECTANGLE);
-        createtexture(gglowtex, gw, gh, NULL, 3, 0, hasAFBO ? hdrformat : GL_RGBA8, GL_TEXTURE_RECTANGLE);
+        createtexture(gglowtex, gw, gh, NULL, 3, 0, hdrformat, GL_TEXTURE_RECTANGLE);
+        gglowformat = hdrformat;
 
         bindgdepth();
         glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, gcolortex, 0);
@@ -849,14 +846,11 @@ void setupgbuffer()
 
         if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         {
-            if(hasAFBO)
-            {
-                createtexture(gglowtex, gw, gh, NULL, 3, 0, GL_RGBA8, GL_TEXTURE_RECTANGLE);
-                glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_RECTANGLE, gglowtex, 0);
-                if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-                    fatal("Failed allocating g-buffer!");
-            }
-            else fatal("Failed allocating g-buffer!");
+            createtexture(gglowtex, gw, gh, NULL, 3, 0, GL_RGBA8, GL_TEXTURE_RECTANGLE);
+            gglowformat = GL_RGBA8;
+            glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_RECTANGLE, gglowtex, 0);
+            if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                fatal("Failed allocating g-buffer!");
         }
 
         glClearColor(0, 0, 0, 0);
@@ -885,12 +879,34 @@ void setupgbuffer()
 
         createtexture(earlydepthtex, gw, gh, NULL, 3, 0, GL_RGB, GL_TEXTURE_RECTANGLE);
 
+        // colour alone: its copies sample the g-buffer's depth, which can't be attached while they do
         glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, earlydepthtex, 0);
-        bindgdepth();
 
         if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
             fatal("Failed allocating earlydepth buffer!");
     }
+
+    // World UIs are drawn at the screen resolution whatever the gscale, so their depth is too
+    uidepthw = hudw;
+    uidepthh = hudh;
+    if(!uidepthrb) glGenRenderbuffers_(1, &uidepthrb);
+    glBindRenderbuffer_(GL_RENDERBUFFER, uidepthrb);
+    glRenderbufferStorage_(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, uidepthw, uidepthh); // the stencil clips World UIs
+    glBindRenderbuffer_(GL_RENDERBUFFER, 0);
+
+    if(!uidepthfbo) glGenFramebuffers_(1, &uidepthfbo);
+    glBindFramebuffer_(GL_FRAMEBUFFER, uidepthfbo);
+    glFramebufferRenderbuffer_(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, uidepthrb);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+
+    if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        fatal("Failed allocating World UI depth buffer!");
+
+    useshaderbyname("uidepth");
+    useshaderbyname("area");
+    useshaderbyname("areadepth");
+    useshaderbyname("areaglass");
 
     glBindFramebuffer_(GL_FRAMEBUFFER, renderfbo);
 
@@ -910,6 +926,9 @@ void cleanupgbuffer()
     if(hdrtex) { glDeleteTextures(1, &hdrtex); hdrtex = 0; }
     if(earlydepthfbo) { glDeleteFramebuffers_(1, &earlydepthfbo); earlydepthfbo = 0; }
     if(earlydepthtex) { glDeleteTextures(1, &earlydepthtex); earlydepthtex = 0; }
+    if(uidepthfbo) { glDeleteFramebuffers_(1, &uidepthfbo); uidepthfbo = 0; }
+    if(uidepthrb) { glDeleteRenderbuffers_(1, &uidepthrb); uidepthrb = 0; }
+    uidepthw = uidepthh = -1;
     gw = gh = -1;
     cleanupscale();
     cleanupmsbuffer();
@@ -981,11 +1000,7 @@ void resolvemsaacolor(int w = vieww, int h = viewh)
     endtimer(resolvetimer);
 }
 
-#define HDRVARS(name) \
-    FVAR(IDF_MAP, hdrbright##name, 1e-4f, 1.0f, 1e4f);
-
-HDRVARS();
-HDRVARS(alt);
+MPVDECL(FVAR, IDF_MAP, hdrbright, 1e-4f, 1.0f, 1e4f);
 
 GETVARMPV(hdr, bright, float);
 
@@ -1202,7 +1217,7 @@ void processhdr(GLuint outfbo, int aa)
         {
             glBindBuffer_(GL_PIXEL_PACK_BUFFER, bloompbo);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(0, 0, 4, 1, hasTRG ? GL_RED : GL_RGB, hasTF ? GL_FLOAT : GL_UNSIGNED_SHORT, NULL);
+            glReadPixels(0, 0, 4, 1, GL_RED, GL_FLOAT, NULL);
             glBindBuffer_(GL_PIXEL_PACK_BUFFER, 0);
         }
 
@@ -1213,7 +1228,7 @@ void processhdr(GLuint outfbo, int aa)
     {
         gle::bindvbo(bloompbo);
         gle::enablecolor();
-        gle::colorpointer(hasTF ? sizeof(GLfloat) : sizeof(GLushort), (const void *)0, hasTF ? GL_FLOAT : GL_UNSIGNED_SHORT, 1);
+        gle::colorpointer(sizeof(GLfloat), (const void *)0, GL_FLOAT, 1);
         gle::clearvbo();
     }
 
@@ -1464,7 +1479,7 @@ void clearrhshaders()
 
 void setupradiancehints()
 {
-    GLenum rhformat = hasTF && rhprec >= 1 ? GL_RGBA16F : GL_RGBA8;
+    GLenum rhformat = rhprec >= 1 ? GL_RGBA16F : GL_RGBA8;
 
     loopi(!rhrect && rhcache ? 8 : 4)
     {
@@ -1568,23 +1583,15 @@ VARF(IDF_PERSIST, rhtaps, 0, 20, 32, cleanupradiancehints());
 VAR(0, rhdyntex, 0, 0, 1);
 VAR(0, rhdynmm, 0, 0, 1);
 
-#define RHVARS(name) \
-    VARF(IDF_MAP, rhnearplane##name, 1, 1, 16, clearradiancehintscache()); \
-    VARF(IDF_MAP, rhfarplane##name, 64, 1024, 16384, clearradiancehintscache());
-
-RHVARS();
-RHVARS(alt);
+MPVDECL(VARF, IDF_MAP, rhnearplane, 1, 1, 16, clearradiancehintscache());
+MPVDECL(VARF, IDF_MAP, rhfarplane, 64, 1024, 16384, clearradiancehintscache());
 
 GETVARMPV(rh, nearplane, float);
 GETVARMPV(rh, farplane, float);
 
-#define GIVARS(name) \
-    VARF(IDF_MAP, gidist##name, 0, 384, 1024, { clearradiancehintscache(); cleardeferredlightshaders(); if(!gidist##name) cleanupradiancehints(); }); \
-    FVARF(IDF_MAP, giscale##name, 0, 1.5f, 1e3f, { cleardeferredlightshaders(); if(!giscale##name) cleanupradiancehints(); }); \
-    FVAR(IDF_MAP, giaoscale##name, 0, 3, 1e3f);
-
-GIVARS();
-GIVARS(alt);
+MPVDECL(VARF, IDF_MAP, gidist, 0, 384, 1024, { clearradiancehintscache(); cleardeferredlightshaders(); if(!*id->storage.i) cleanupradiancehints(); });
+MPVDECL(FVARF, IDF_MAP, giscale, 0, 1.5f, 1e3f, { cleardeferredlightshaders(); if(!*id->storage.f) cleanupradiancehints(); });
+MPVDECL(FVAR, IDF_MAP, giaoscale, 0, 3, 1e3f);
 
 GETVARMPV(gi, dist, float);
 GETVARMPV(gi, scale, float);
@@ -1762,15 +1769,17 @@ struct shadowmapinfo
     uchar sidemask, transparent;
     int light;
     shadowcacheval *cached;
+    uint staticshadow[6];
 };
 
 struct shadowcacheval
 {
     ushort x, y, size;
     uchar sidemask, transparent;
+    uint staticshadow[6];
 
     shadowcacheval() {}
-    shadowcacheval(const shadowmapinfo &sm) : x(sm.x), y(sm.y), size(sm.size), sidemask(sm.sidemask), transparent(sm.transparent) {}
+    shadowcacheval(const shadowmapinfo &sm) : x(sm.x), y(sm.y), size(sm.size), sidemask(sm.sidemask), transparent(sm.transparent) { loopi(6) staticshadow[i] = sm.staticshadow[i]; }
 };
 
 struct shadowcache : hashtable<shadowcachekey, shadowcacheval>
@@ -1934,7 +1943,7 @@ void cleanupshadowatlas()
     if(shadowatlasfbo) { glDeleteFramebuffers_(1, &shadowatlasfbo); shadowatlasfbo = 0; }
     if(shadowfiltertex) { glDeleteTextures(1, &shadowfiltertex); shadowfiltertex = 0; }
     if(shadowfilterfbo) { glDeleteFramebuffers_(1, &shadowfilterfbo); shadowfilterfbo = 0; }
-    clearshadowcache();
+    clearshadowmapcache();
     clearsmshaders();
 }
 
@@ -1959,7 +1968,7 @@ FVAR(0, smprec, 1e-3f, 1, 1e3f);
 FVAR(0, smcubeprec, 1e-3f, 1, 1e3f);
 FVAR(0, smspotprec, 1e-3f, 1, 1e3f);
 
-VARF(IDF_PERSIST, smsize, 10, 12, 15, cleanupshadowatlas());
+VARF(IDF_PERSIST, smsize, 10, 12, 15, { cleanupshadowatlas(); changedshadowmeshes(); });
 VARF(IDF_PERSIST, smdepthprec, 0, 0, 2, cleanupshadowatlas());
 VAR(0, smsidecull, 0, 1, 1);
 VAR(0, smviscull, 0, 1, 1);
@@ -1973,6 +1982,8 @@ VAR(0, smused, 1, 0, 0);
 VAR(0, smquery, 0, 1, 1);
 VARF(0, smcullside, 0, 1, 1, cleanupshadowatlas());
 VARF(0, smcache, 0, 1, 2, cleanupshadowatlas());
+VAR(0, smonepass, 0, 1, 1); // draw a point light's world and models into all its shadow sides, and the sun's models into all its cascade splits, at once, 0 draws them into each on its own
+VAR(0, smviewports, 0, 1, 1); // where vertex shaders can pick their viewport, give those draws a viewport for each side or split rather than clipping them to it in one
 VARF(IDF_PERSIST, smfilter, 0, 2, 3, { cleardeferredlightshaders(); cleanupshadowatlas(); cleanupvolumetric(); });
 VARF(IDF_PERSIST, smgather, 0, 0, 1, { cleardeferredlightshaders(); cleanupshadowatlas(); cleanupvolumetric(); });
 VAR(0, smnoshadow, 0, 0, 1);
@@ -1988,11 +1999,7 @@ VARN(0, lightbatchstacks, lightbatchstacksused, 1, 0, 0);
 
 VARF(IDF_MAP, alphashadow, 0, 1, 2, { cleardeferredlightshaders(); cleanupshadowatlas(); });
 
-#define ALPHASHADOWVARS(name) \
-    FVARF(IDF_MAP, alphashadowscale##name, 0, 1, 2, clearshadowcache());
-
-ALPHASHADOWVARS();
-ALPHASHADOWVARS(alt);
+MPVDECL(FVARF, IDF_MAP, alphashadowscale, 0, 1, 2, clearshadowcache());
 
 GETVARMPV(alphashadow, scale, float);
 
@@ -2004,7 +2011,7 @@ enum
 VARF(0, lighttilebatch, 0, MAXLIGHTTILEBATCH, MAXLIGHTTILEBATCH, cleardeferredlightshaders());
 VARF(0, batchsunlight, 0, 2, 2, cleardeferredlightshaders());
 
-int shadowmapping = 0;
+int shadowmapping = 0, shadowmapsize = 0; // the texels across a side of the light shadow being drawn
 
 struct lightrect
 {
@@ -2101,11 +2108,28 @@ hashset<lightbatch> lightbatcher(128);
 vector<lightbatch *> lightbatches;
 vector<shadowmapinfo> shadowmaps;
 
-void clearshadowcache()
+// the texels across each side of a light's shadow at a distance from the camera, as the atlas packs it
+int calcshadowmapsize(float radius, int spot, float dist)
+{
+    int atlas = min(1<<smsize, hwtexsize); // as setupshadowatlas sizes it
+    float prec = smprec, lod;
+    if(spot) { prec *= tan360(spot); lod = smspotprec; }
+    else lod = smcubeprec;
+    lod *= clamp(radius * prec / sqrtf(max(1.0f, dist/radius)), float(smminsize), float(smmaxsize));
+    return (clamp(int(ceil((lod * atlas) / SHADOWATLAS_SIZE)), 1, spot ? atlas : atlas / 3) + smalign)&~smalign;
+}
+
+// what the atlas holds of lights' and the sun's shadows, which its settings change, but not the lights' static meshes, which only the map does
+void clearshadowmapcache()
 {
     shadowmaps.setsize(0);
 
     clearradiancehintscache();
+}
+
+void clearshadowcache()
+{
+    clearshadowmapcache();
     clearshadowmeshes();
 }
 
@@ -2120,15 +2144,16 @@ static shadowmapinfo *addshadowmap(ushort x, ushort y, int size, int &idx, int l
     sm->sidemask = 0;
     sm->transparent = 0;
     sm->cached = cached;
+    loopi(6) sm->staticshadow[i] = 0;
     return sm;
 }
 
 #define CSM_MAXSPLITS 8
 
-VARF(0, csmmaxsize, 256, 768, 2048, clearshadowcache());
-VARF(0, csmsplits, 1, 3, CSM_MAXSPLITS, { cleardeferredlightshaders(); clearshadowcache(); });
+VARF(0, csmmaxsize, 256, 768, 2048, clearshadowmapcache());
+VARF(0, csmsplits, 1, 3, CSM_MAXSPLITS, { cleardeferredlightshaders(); clearshadowmapcache(); });
 FVAR(0, csmsplitweight, 0.20f, 0.75f, 0.95f);
-VARF(0, csmshadowmap, 0, 1, 1, { cleardeferredlightshaders(); clearshadowcache(); });
+VARF(0, csmshadowmap, 0, 1, 1, { cleardeferredlightshaders(); clearshadowmapcache(); });
 
 // cascaded shadow maps
 struct cascadedshadowmap
@@ -2186,12 +2211,8 @@ FVAR(0, csmpolyoffset2, -1e4f, 0, 1e4f);
 FVAR(0, csmbias2, -1e16f, 2e-4f, 1e6f);
 VAR(0, csmcull, 0, 1, 1);
 
-#define CSMVARS(name) \
-    VAR(IDF_MAP, csmnearplane##name, 1, 1, 16); \
-    VAR(IDF_MAP, csmfarplane##name, 64, 1024, 16384);
-
-CSMVARS();
-CSMVARS(alt);
+MPVDECL(VAR, IDF_MAP, csmnearplane, 1, 1, 16);
+MPVDECL(VAR, IDF_MAP, csmfarplane, 64, 1024, 16384);
 
 GETVARMPV(csm, nearplane, float);
 GETVARMPV(csm, farplane, float);
@@ -2472,6 +2493,27 @@ int calcspherersmsplits(const vec &center, float radius)
     return 1;
 }
 
+// texels per unit of the shadow being drawn at a point, on the finest side in the mask, so a model's shadow size can choose its detail
+float shadowtexelscale(const vec &center, int mask)
+{
+    switch(shadowmapping)
+    {
+        case SM_CASCADE:
+            loopi(csmsplits) if(mask&(1<<i)) return csm.splits[i].scale.x;
+            break;
+        case SM_REFLECT:
+            return rsm.scale.x;
+        case SM_CUBEMAP: case SM_SPOT:
+        {
+            if(shadowmapsize <= 0) break;
+            float scale = 0.5f*shadowmapsize/max(center.dist(shadoworigin), 1.0f); // a side spans 90 degrees
+            if(shadowmapping == SM_SPOT) scale *= cotan360(shadowspot);
+            return scale;
+        }
+    }
+    return 0;
+}
+
 struct radiancehints
 {
     struct splitinfo
@@ -2563,8 +2605,12 @@ void radiancehints::bindparams()
 
 bool useradiancehints()
 {
-    return !worldcols[WORLDCOL_F_SUNLIGHT].iszero() && csmshadowmap && gi && getgiscale() && getgidist();
+    return !getworldcol(WORLDCOL_S_SUNLIGHT).iszero() && csmshadowmap && gi && getgiscale() && getgidist();
 }
+
+// UI viewports go without GI, it costs as much as the rest of their lighting and moves the main view's cached GI
+static inline bool nogiview() { return drawtex == DRAWTEX_SCENE; }
+static inline bool drawradiancehints() { return !nogiview() && useradiancehints(); }
 
 FVAR(0, avatarshadowdist, 0, 12, 100);
 FVAR(0, avatarshadowbias, 0, 8, 100);
@@ -2689,12 +2735,8 @@ FVAR(IDF_PERSIST, volprefilter, 0, 4, 1e3f);
 FVAR(0, voldistclamp, 0, 0.99f, 2);
 VAR(0, volderiv, -1, 1, 1);
 
-#define VOLVARS(name) \
-    CVAR(IDF_MAP, volcolour##name, 0x808080); \
-    FVAR(IDF_MAP, volscale##name, 0, 1, 16);
-
-VOLVARS();
-VOLVARS(alt);
+MPVDECL(CVAR, IDF_MAP, volcolour, 0x808080);
+MPVDECL(FVAR, IDF_MAP, volscale, 0, 1, 16);
 
 GETVARMPV(vol, colour, const bvec &);
 GETVARMPV(vol, scale, float);
@@ -2709,19 +2751,23 @@ void viewvol()
     debugquad(0, 0, w, h, 0, 0, gw, gh);
 }
 
-static Shader *deferredlightshader = NULL, *deferredminimapshader = NULL, *deferredmsaapixelshader = NULL, *deferredmsaasampleshader = NULL;
+// indexed by whether GI is left out for views
+static Shader *deferredlightshader[2] = { NULL, NULL }, *deferredmsaapixelshader[2] = { NULL, NULL }, *deferredmsaasampleshader[2] = { NULL, NULL }, *deferredminimapshader = NULL;
 
 void cleardeferredlightshaders()
 {
-    deferredlightshader = NULL;
+    loopi(2)
+    {
+        deferredlightshader[i] = NULL;
+        deferredmsaapixelshader[i] = NULL;
+        deferredmsaasampleshader[i] = NULL;
+    }
     deferredminimapshader = NULL;
-    deferredmsaapixelshader = NULL;
-    deferredmsaasampleshader = NULL;
 }
 
 extern int nospeclights, smalphalights;
 
-Shader *loaddeferredlightshader(const char *type = NULL)
+Shader *loaddeferredlightshader(const char *type = NULL, bool nogi = false)
 {
     string common, shadow, sun;
     int commonlen = 0, shadowlen = 0, sunlen = 0;
@@ -2757,7 +2803,7 @@ Shader *loaddeferredlightshader(const char *type = NULL)
     shadow[shadowlen] = '\0';
 
     int usecsm = 0, userh = 0;
-    if(!getpielight().iszero() && csmshadowmap)
+    if(!getworldcol(WORLDCOL_S_SUNLIGHT).iszero() && csmshadowmap)
     {
         usecsm = csmsplits;
         sun[sunlen++] = 'c';
@@ -2766,7 +2812,7 @@ Shader *loaddeferredlightshader(const char *type = NULL)
         if(!minimap)
         {
             if(avatar && ao && getaosun()) sun[sunlen++] = 'A';
-            if(gi && getgiscale() && getgidist())
+            if(!nogi && gi && getgiscale() && getgidist())
             {
                 userh = rhsplits;
                 sun[sunlen++] = 'r';
@@ -2785,7 +2831,7 @@ Shader *loaddeferredlightshader(const char *type = NULL)
     return generateshader(name, "deferredlightshader \"%s\" \"%s\" \"%s\" %d %d %d", common, shadow, sun, usecsm, userh, !minimap ? lighttilebatch : 0);
 }
 
-void loaddeferredlightshaders()
+void loaddeferredlightshaders(bool nogi)
 {
     if(msaasamples)
     {
@@ -2793,11 +2839,11 @@ void loaddeferredlightshaders()
         if(msaalight > 2) copystring(opts, "MS");
         else if(msaalight==2) copystring(opts, ghasstencil || !msaaedgedetect ? "MO" : "MOT");
         else formatstring(opts, ghasstencil || !msaaedgedetect ? "MR%d" : "MRT%d", msaasamples);
-        deferredmsaasampleshader = loaddeferredlightshader(opts);
-        deferredmsaapixelshader = loaddeferredlightshader("M");
-        deferredlightshader = msaalight ? deferredmsaapixelshader : loaddeferredlightshader("D");
+        deferredmsaasampleshader[nogi] = loaddeferredlightshader(opts, nogi);
+        deferredmsaapixelshader[nogi] = loaddeferredlightshader("M", nogi);
+        deferredlightshader[nogi] = msaalight ? deferredmsaapixelshader[nogi] : loaddeferredlightshader("D", nogi);
     }
-    else deferredlightshader = loaddeferredlightshader();
+    else deferredlightshader[nogi] = loaddeferredlightshader(NULL, nogi);
 }
 
 static inline bool sortlights(int x, int y)
@@ -2954,8 +3000,31 @@ namespace lightsphere
 
 VAR(0, depthtestlights, 0, 2, 2);
 FVAR(0, depthtestlightsclamp, 0, 0.999995f, 1);
+VAR(0, depthtestlightsbits, 0, 4, 23);
 VAR(0, depthfaillights, 0, 1, 1);
 FVAR(0, lightradiustweak, 1, 1.11f, 2);
+
+// keeps the leading bits of x > 0, rounding up or down
+static inline float roundlightdepth(float x, bool up)
+{
+    if(x <= 0) return 0;
+    int e;
+    float m = frexpf(x, &e), s = float(1<<depthtestlightsbits);
+    return ldexpf((up ? ceilf(m*s) : floorf(m*s))/s, e);
+}
+
+// takes NDC depths; the range is only ever widened, so drivers that make a state object per range (Mesa) see few distinct ones
+static void setlightdepthbounds(float sz1, float sz2)
+{
+    float z1 = clamp(sz1*0.5f + 0.5f, 0.0f, 1.0f), z2 = clamp(sz2*0.5f + 0.5f, 0.0f, 1.0f);
+    if(depthtestlightsbits)
+    {
+        // 1 - z is roughly proportional to 1/distance, so rounding it keeps the same relative slack at any distance
+        z1 = 1 - roundlightdepth(1 - z1, true);
+        z2 = 1 - roundlightdepth(1 - z2, false);
+    }
+    glDepthBounds_(max(z1, 0.0f), min(z2, depthtestlightsclamp));
+}
 
 static inline void lightquad(float z = -1, float sx1 = -1, float sy1 = -1, float sx2 = 1, float sy2 = 1)
 {
@@ -3037,7 +3106,7 @@ static void bindlighttexs(int msaapass = 0, bool transparent = false)
         glActiveTexture_(GL_TEXTURE5);
         glBindTexture(GL_TEXTURE_RECTANGLE, aotex[2] ? aotex[2] : aotex[0]);
     }
-    if(useradiancehints()) loopi(4)
+    if(drawradiancehints()) loopi(4)
     {
         glActiveTexture_(GL_TEXTURE6 + i);
         glBindTexture(GL_TEXTURE_3D, rhtex[i]);
@@ -3073,7 +3142,7 @@ static inline void setlightglobals(bool transparent = false)
         GLOBALPARAMF(lightscale, fullbrightlevel*lightscale, fullbrightlevel*lightscale, fullbrightlevel*lightscale, 255*lightscale);
     else
     {
-        bvec curambient = worldcols[WORLDCOL_F_AMBIENT];
+        bvec curambient = getworldcol(WORLDCOL_S_AMBIENT);
         float curambientscale = getambientscale();
         GLOBALPARAMF(lightscale, curambient.x*lightscale*curambientscale, curambient.y*lightscale*curambientscale, curambient.z*lightscale*curambientscale, 255*lightscale);
     }
@@ -3091,8 +3160,8 @@ static inline void setlightglobals(bool transparent = false)
         }
         else
         {
-            bvec pie = worldcols[WORLDCOL_F_SUNLIGHT];
-            bvec piesky = getskylight();
+            bvec pie = getworldcol(WORLDCOL_S_SUNLIGHT);
+            bvec piesky = getworldcol(WORLDCOL_S_SKYLIGHT);
             vec piedir = getpielightdir();
             float piescale = getpielightscale(), pieskyscale = getskylightscale();
             GLOBALPARAM(sunlightdir, piedir);
@@ -3215,7 +3284,7 @@ static void renderlightsnobatch(Shader *s, int stencilref, bool transparent, flo
                 tx2 = int(ceil((sx2*0.5f+0.5f)*vieww)), ty2 = int(ceil((sy2*0.5f+0.5f)*viewh));
             glScissor(tx1, ty1, tx2-tx1, ty2-ty1);
 
-            if(hasDBT && depthtestlights > 1) glDepthBounds_(l.sz1*0.5f + 0.5f, min(l.sz2*0.5f + 0.5f, depthtestlightsclamp));
+            if(hasDBT && depthtestlights > 1) setlightdepthbounds(l.sz1, l.sz2);
 
             if(camera1->o.dist(l.o) <= l.radius*lightradiustweak + nearplane + 1 && depthfaillights)
             {
@@ -3288,7 +3357,7 @@ static void renderlightbatches(Shader *s, int stencilref, bool transparent, floa
 
         lightpassesused++;
 
-        if(hasDBT && depthtestlights > 1) glDepthBounds_(sz1*0.5f + 0.5f, min(sz2*0.5f + 0.5f, depthtestlightsclamp));
+        if(hasDBT && depthtestlights > 1) setlightdepthbounds(sz1, sz2);
         gle::begin(GL_QUADS);
         loopvj(batch.rects)
         {
@@ -3334,7 +3403,7 @@ static void renderlightbatches(Shader *s, int stencilref, bool transparent, floa
             if(n) setlightshader(s, n, baselight, shadowmap, spotlight, false, false, true);
             else s->setvariant(0, 24);
 
-            if(hasDBT && depthtestlights > 1) glDepthBounds_(sz1*0.5f + 0.5f, min(sz2*0.5f + 0.5f, depthtestlightsclamp));
+            if(hasDBT && depthtestlights > 1) setlightdepthbounds(sz1, sz2);
             lightquad(sz1, sx1, sy1, sx2, sy2, tilemask);
             lightpassesused++;
         }
@@ -3345,7 +3414,8 @@ static void renderlightbatches(Shader *s, int stencilref, bool transparent, floa
 
 void renderlights(float bsx1 = -1, float bsy1 = -1, float bsx2 = 1, float bsy2 = 1, const uint *tilemask = NULL, int stencilmask = 0, int msaapass = 0, bool transparent = false)
 {
-    Shader *s = drawtex == DRAWTEX_MINIMAP ? deferredminimapshader : (msaapass <= 0 ? deferredlightshader : (msaapass > 1 ? deferredmsaasampleshader : deferredmsaapixelshader));
+    int nogi = nogiview() ? 1 : 0;
+    Shader *s = drawtex == DRAWTEX_MINIMAP ? deferredminimapshader : (msaapass <= 0 ? deferredlightshader[nogi] : (msaapass > 1 ? deferredmsaasampleshader[nogi] : deferredmsaapixelshader[nogi]));
     if(!s || s == nullshader) return;
 
     bool depth = true;
@@ -3706,7 +3776,7 @@ void collectlights()
     if(!editmode || !fullbright) loopv(ents)
     {
         const extentity &e = *ents[i];
-        if(e.type != ET_LIGHT || e.flags&EF_VIRTUAL) continue;
+        if(e.type != ET_LIGHT || e.flags&EF_VIRTUAL || e.attrs[6]&L_COLOURONLY) continue;
 
         int radius = e.attrs[0], spotlight = -1;
         vec color(255, 255, 255);
@@ -3800,14 +3870,7 @@ void collectlights()
         shadowcacheval *cached = shadowcache.access(l);
         if(!cached) continue;
 
-        float prec = smprec, lod;
-        int w, h;
-        if(l.spot) { w = 1; h = 1; prec *= tan360(l.spot); lod = smspotprec; }
-        else { w = 3; h = 2; lod = smcubeprec; }
-        lod *= clamp(l.radius * prec / sqrtf(max(1.0f, l.dist/l.radius)), float(smminsize), float(smmaxsize));
-        int size = (clamp(int(ceil((lod * shadowatlaspacker.w) / SHADOWATLAS_SIZE)), 1, shadowatlaspacker.w / w) + smalign)&~smalign;
-        w *= size;
-        h *= size;
+        int size = calcshadowmapsize(l.radius, l.spot, l.dist), w = l.spot ? size : 3*size, h = l.spot ? size : 2*size;
 
         if(mismatched)
         {
@@ -3989,14 +4052,7 @@ void packlights()
 
         if(!l.noshadow() && !smnoshadow && l.shadowmap < 0)
         {
-            float prec = smprec, lod;
-            int w, h;
-            if(l.spot) { w = 1; h = 1; prec *= tan360(l.spot); lod = smspotprec; }
-            else { w = 3; h = 2; lod = smcubeprec; }
-            lod *= clamp(l.radius * prec / sqrtf(max(1.0f, l.dist/l.radius)), float(smminsize), float(smmaxsize));
-            int size = (clamp(int(ceil((lod * shadowatlaspacker.w) / SHADOWATLAS_SIZE)), 1, shadowatlaspacker.w / w) + smalign)&~smalign;
-            w *= size;
-            h *= size;
+            int size = calcshadowmapsize(l.radius, l.spot, l.dist), w = l.spot ? size : 3*size, h = l.spot ? size : 2*size;
             ushort x = USHRT_MAX, y = USHRT_MAX;
             if(shadowatlaspacker.insert(x, y, w, h))
             {
@@ -4427,7 +4483,7 @@ void radiancehints::renderslices()
 void renderradiancehints()
 {
     if(rhinoq && !inoq && shouldworkinoq()) return;
-    if(!useradiancehints()) return;
+    if(!drawradiancehints()) return;
 
     timer *rhcputimer = begintimer("Radiance Hints", false);
     timer *rhtimer = begintimer("Radiance Hints");
@@ -4543,13 +4599,75 @@ void rendershadowtransparent(int idx, int side, bool cullside = false, bool clea
     if(smfilter) shadowcolorblurs.add(idx * 6 + side);
 }
 
+// draws the world geometry and models into all the sun's cascade splits in splits at once, with a viewport for each split's tile where vertex shaders can pick
+// one, otherwise one viewport over the atlas, where the shadow shaders place each instance in its split's tile and clip it to that tile; shadowmatrix projects
+// the depth alone, which the splits share, and each split scales and offsets it across
+static void rendershadowsplits(int splits)
+{
+    matrix4 depthproj;
+    depthproj.identity();
+    loopi(csmsplits) if(splits&(1<<i))
+    {
+        const cascadedshadowmap::splitinfo &split = csm.splits[i];
+        depthproj.settranslation(0, 0, 2*split.offset.z - 1);
+        depthproj.setscale(1, 1, 2*split.scale.z);
+        break;
+    }
+    shadowmatrix.mul(depthproj, csm.model);
+    GLOBALPARAM(shadowmatrix, shadowmatrix);
+
+    static GlobalShaderParam shadowsplits("shadowsplits"), shadowsplittiles("shadowsplittiles");
+    vec4 *splitv = shadowsplits.reserve<vec4>(CSM_MAXSPLITS), *tilev = shadowsplittiles.reserve<vec4>(CSM_MAXSPLITS);
+    int x1 = INT_MAX, y1 = INT_MAX, x2 = 0, y2 = 0;
+    float aw = shadowatlaspacker.w, ah = shadowatlaspacker.h;
+    loopi(csmsplits) if(splits&(1<<i))
+    {
+        const cascadedshadowmap::splitinfo &split = csm.splits[i];
+        const shadowmapinfo &sm = shadowmaps[split.idx];
+        splitv[i] = vec4(2*split.scale.x/sm.size, 2*split.scale.y/sm.size, 2*split.offset.x/sm.size - 1, 2*split.offset.y/sm.size - 1);
+        tilev[i] = vec4(sm.size/aw, sm.size/ah, (2*sm.x + sm.size)/aw - 1, (2*sm.y + sm.size)/ah - 1);
+        x1 = min(x1, int(sm.x));
+        y1 = min(y1, int(sm.y));
+        x2 = max(x2, sm.x + sm.size);
+        y2 = max(y2, sm.y + sm.size);
+    }
+
+    bool onepass = (splits&(splits-1)) != 0, viewports = onepass && smviewports && glvertexviewport;
+    if(viewports)
+    {
+        GLfloat views[4*CSM_MAXSPLITS];
+        GLint scissors[4*CSM_MAXSPLITS];
+        loopi(csmsplits)
+        {
+            const shadowmapinfo *sm = splits&(1<<i) ? &shadowmaps[csm.splits[i].idx] : NULL;
+            views[4*i] = scissors[4*i] = sm ? sm->x : 0;
+            views[4*i+1] = scissors[4*i+1] = sm ? sm->y : 0;
+            views[4*i+2] = views[4*i+3] = scissors[4*i+2] = scissors[4*i+3] = sm ? sm->size : 0;
+        }
+        glViewportArrayv_(0, csmsplits, views);
+        glScissorArrayv_(0, csmsplits, scissors);
+    }
+    else
+    {
+        glViewport(0, 0, shadowatlaspacker.w, shadowatlaspacker.h);
+        glScissor(x1, y1, x2 - x1, y2 - y1);
+        if(onepass) loopi(4) glEnable(GL_CLIP_DISTANCE0 + i);
+    }
+    GLOBALPARAMF(shadowcube, 0, 0, 0, -1);
+    GLOBALPARAMI(shadowviewports, viewports ? 1 : 0);
+    rendershadowmapworld(splits);
+    rendershadowmodelbatches(true, splits);
+    GLOBALPARAMF(shadowcube, 0, 0, 0, 0);
+    if(onepass && !viewports) loopi(4) glDisable(GL_CLIP_DISTANCE0 + i);
+}
+
 void rendercsmshadowmaps()
 {
     if(csminoq && !debugshadowatlas && !inoq && shouldworkinoq()) return;
 
     csm.rendered = 0;
 
-    if(worldcols[WORLDCOL_F_SUNLIGHT].iszero() || !csmshadowmap) return;
+    if(getworldcol(WORLDCOL_S_SUNLIGHT).iszero() || !csmshadowmap) return;
 
     csm.rendered = 1;
 
@@ -4586,6 +4704,7 @@ void rendercsmshadowmaps()
     shadowmaskbatchedmodels(smdynshadow!=0);
     batchshadowmapmodels();
 
+    int splitmask = 0;
     loopi(csmsplits) if(csm.splits[i].idx >= 0)
     {
         const cascadedshadowmap::splitinfo &split = csm.splits[i];
@@ -4600,9 +4719,15 @@ void rendercsmshadowmaps()
 
         shadowside = i;
 
-        rendershadowmapworld();
-        rendershadowmodelbatches();
+        rendershadowgrass(1/split.scale.x);
+        if(smonepass) splitmask |= 1<<i;
+        else
+        {
+            rendershadowmapworld();
+            rendershadowmodelbatches();
+        }
     }
+    if(splitmask) rendershadowsplits(splitmask);
 
     if(shadowtransparent || envshadow)
     {
@@ -4680,6 +4805,50 @@ int calcshadowinfo(const extentity &e, vec &origin, float &radius, vec &spotloc,
 
 matrix4 shadowmatrix;
 
+static inline bool shadowcubeviewports(int sides) { return (sides&(sides-1)) && smviewports && glvertexviewport; }
+
+// sets up drawing into the shadow sides in sides of a point light at once, with a viewport for each side the shadow shaders pick for each instance where they can,
+// otherwise with one viewport over all its sides, where they place each instance in its side's tile and clip it to that tile
+static void beginshadowcube(const shadowmapinfo &sm, const lightinfo &l, int sides, int border, float smnearclip, float smfarclip)
+{
+    bool viewports = shadowcubeviewports(sides);
+    GLOBALPARAMI(shadowviewports, viewports ? 1 : 0);
+    if(viewports)
+    {
+        GLfloat views[4*6];
+        GLint scissors[4*6];
+        loop(side, 6)
+        {
+            views[4*side] = scissors[4*side] = sm.x + (side>>1)*sm.size;
+            views[4*side+1] = scissors[4*side+1] = sm.y + (side&1)*sm.size;
+            views[4*side+2] = views[4*side+3] = scissors[4*side+2] = scissors[4*side+3] = sm.size;
+        }
+        glViewportArrayv_(0, 6, views);
+        glScissorArrayv_(0, 6, scissors);
+    }
+    else if(sides&(sides-1))
+    {
+        glViewport(sm.x, sm.y, 3*sm.size, 2*sm.size);
+        glScissor(sm.x, sm.y, 3*sm.size, 2*sm.size);
+        loopi(4) glEnable(GL_CLIP_DISTANCE0 + i);
+    }
+    else
+    {
+        glViewport(sm.x, sm.y, 3*sm.size, 2*sm.size);
+        int side = 0;
+        while(!(sides&(1<<side))) side++;
+        glScissor(sm.x + (side>>1)*sm.size, sm.y + (side&1)*sm.size, sm.size, sm.size);
+    }
+    GLOBALPARAMF(shadowcube, l.o.x, l.o.y, l.o.z, 1.0f/l.radius);
+    GLOBALPARAMF(shadowcubeproj, float(sm.size - border) / sm.size, -(smfarclip + smnearclip) / (smfarclip - smnearclip), -2*smnearclip*smfarclip / (smfarclip - smnearclip));
+}
+
+static void endshadowcube(int sides)
+{
+    GLOBALPARAMF(shadowcube, 0, 0, 0, 0);
+    if((sides&(sides-1)) && !shadowcubeviewports(sides)) loopi(4) glDisable(GL_CLIP_DISTANCE0 + i);
+}
+
 void rendershadowmaps(int offset = 0)
 {
     if(!(sminoq && !debugshadowatlas && !inoq && shouldworkinoq())) offset = 0;
@@ -4732,6 +4901,7 @@ void rendershadowmaps(int offset = 0)
 
         shadoworigin = l.o;
         shadowradius = l.radius;
+        shadowmapsize = sm.size - border;
         shadowbias = border / float(sm.size - border);
         shadowdir = l.dir;
         shadowspot = l.spot;
@@ -4753,11 +4923,12 @@ void rendershadowmaps(int offset = 0)
         int cachemask = 0;
         if(smcache)
         {
-            int dynmask = smcache <= 1 ? (batcheddynamicmodels() | dynamicshadowvas()) : 0;
+            int moving = batchedshadowmodels(sm.staticshadow), dynmask = smcache <= 1 ? (moving | dynamicshadowvas()) : 0;
             cached = sm.cached;
             if(cached)
             {
                 if(!debugshadowatlas) cachemask = cached->sidemask & ~dynmask;
+                if(smcache <= 1) loop(side, 6) if(sm.staticshadow[side] != cached->staticshadow[side]) cachemask &= ~(1<<side);
                 sm.sidemask |= cachemask;
             }
             sm.sidemask &= ~dynmask;
@@ -4809,7 +4980,24 @@ void rendershadowmaps(int offset = 0)
                 glScissor(sm.x + cx1, sm.y + cy1, cx2 - cx1, cy2 - cy1);
                 glClear(GL_DEPTH_BUFFER_BIT);
             }
-            loop(side, 6) if(sidemask&(1<<side))
+            if(smonepass)
+            {
+                if(cachemask) loop(side, 6) if(sidemask&(1<<side))
+                {
+                    glScissor(sm.x + (side>>1)*sm.size, sm.y + (side&1)*sm.size, sm.size, sm.size);
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                }
+                beginshadowcube(sm, l, sidemask, border, smnearclip, smfarclip);
+                loopk(2) if(sidemask&SHADOWSIDEGROUP(k))
+                {
+                    int sides = sidemask&SHADOWSIDEGROUP(k);
+                    glCullFace(k ^ smcullside ? GL_FRONT : GL_BACK);
+                    if(mesh) rendershadowmesh(mesh, sides); else rendershadowmapworld(sides);
+                }
+                rendershadowmodelbatches(true, sidemask);
+                endshadowcube(sidemask);
+            }
+            else loop(side, 6) if(sidemask&(1<<side))
             {
                 int sidex = (side>>1)*sm.size, sidey = (side&1)*sm.size;
                 glViewport(sm.x + sidex, sm.y + sidey, sm.size, sm.size);
@@ -4827,7 +5015,9 @@ void rendershadowmaps(int offset = 0)
                 shadowside = side;
 
                 if(mesh) rendershadowmesh(mesh); else rendershadowmapworld();
-                rendershadowmodelbatches();
+                beginshadowcube(sm, l, 1<<side, border, smnearclip, smfarclip);
+                rendershadowmodelbatches(true, 1<<side);
+                endshadowcube(1<<side);
             }
             if(shadowtransparent)
             {
@@ -5014,9 +5204,8 @@ FVAR(0, currentdepthscale, 1e-3f, 16, 1e3f);
 int transparentlayer = 0;
 
 void renderearlydepth()
-{
+{   // the early depth buffer has no depth of its own, so every pixel is copied, however near
     glBindFramebuffer_(GL_FRAMEBUFFER, msaalight ? msearlydepthfbo : earlydepthfbo);
-    glDepthMask(GL_FALSE);
 
     GLOBALPARAMF(currentdepthscale, 1.0f/currentdepthscale);
     SETSHADER(copydepth);
@@ -5028,8 +5217,237 @@ void renderearlydepth()
 
     screenquad();
 
-    glDepthMask(GL_TRUE);
     glBindFramebuffer_(GL_FRAMEBUFFER, msaalight ? mshdrfbo : hdrfbo);
+}
+
+// areas painted onto the world where their edge meets it, such as an objective's, with a faint fill fading inward
+VAR(0, areas, 0, 1, 1);
+VAR(0, areaglass, 0, 1, 1); // also paint the nearest glass, water and other transparent surfaces
+FVAR(0, areacover, 0, 1, 64); // nearer than the world by this much is something drawn over it, which the area isn't painted on
+
+struct areastate
+{
+    struct area
+    {
+        vec o, colour;
+        float radius, height, blend, edge, fill, fillblend, darken;
+        vec4 slope; // the upward facing of a surface where it's gone and where it's full, and the band's and fill's strength where it's gone
+    };
+    vector<area> list;
+    bool hasdepth = false; // the world's depth was copied before anything else was drawn over it
+} arearings;
+
+void addarea(const vec &o, float radius, float height, const vec &colour, float blend, float edge, float fill, float fillblend, float darken, float slopeat, float slopecut, float wallband, float wallfill)
+{
+    if(!areas || drawtex || radius <= 0 || blend <= 0) return;
+    areastate::area &a = arearings.list.add();
+    a.o = o;
+    a.colour = colour;
+    a.radius = radius;
+    a.height = height;
+    a.blend = min(blend, 1.0f);
+    a.edge = max(edge, 0.01f);
+    a.fill = max(fill, a.edge);
+    a.fillblend = clamp(fillblend, 0.0f, 1.0f);
+    a.darken = clamp(darken, 0.0f, 1.0f);
+    if(slopecut >= 180) a.slope = vec4(-2, -1.5f, 1, 1); // every surface, ceilings too
+    else
+    {
+        slopecut = max(slopecut, 0.5f);
+        slopeat = clamp(slopeat, 0.0f, slopecut - 0.5f);
+        a.slope = vec4(cosf(slopecut*RAD), cosf(slopeat*RAD), clamp(wallband, 0.0f, 1.0f), clamp(wallfill, 0.0f, 1.0f));
+    }
+}
+
+void clearareas()
+{
+    arearings.list.setsize(0);
+    arearings.hasdepth = false;
+}
+
+void copyareadepth()
+{   // the early depth buffer holds the world's depth until the scene's is copied over it, so players and items drawn after can be told apart
+    arearings.hasdepth = false;
+    if(!areas || drawtex) return;
+    loopvrev(arearings.list)
+    {   // those out of view cost nothing more, and with none in view there's nothing to copy
+        areastate::area &a = arearings.list[i];
+        float reach = a.height > 0 ? sqrtf(a.radius*a.radius + a.height*a.height) : a.radius;
+        if(isvisiblesphere(reach, a.o) >= VFC_FOGGED) arearings.list.remove(i);
+    }
+    if(arearings.list.empty()) return;
+
+    // without msaa lighting the g-buffer is still multisampled here, and the ring pass reads its single sampled copy
+    glBindFramebuffer_(GL_FRAMEBUFFER, msaalight ? msearlydepthfbo : earlydepthfbo);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_DEPTH_TEST);
+
+    SETSHADER(areadepth);
+
+    glActiveTexture_(GL_TEXTURE0 + TEX_CURRENT_DEPTH);
+    if(msaasamples) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msdepthtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, gdepthtex);
+    glActiveTexture_(GL_TEXTURE0);
+
+    screenquad();
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glBindFramebuffer_(GL_FRAMEBUFFER, msaasamples ? msfbo : gfbo);
+    arearings.hasdepth = true;
+}
+
+// draws each area clipped to its rectangle on screen, with the shader and textures already set; on the screen,
+// or on the transparent surfaces drawn again
+static void drawareas(int hasalphavas = 0, int hasmats = 0)
+{
+    bool glass = hasalphavas || hasmats;
+    glDepthMask(GL_FALSE);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_SCISSOR_TEST);
+    if(glass) glDisable(GL_CULL_FACE);
+
+    loopv(arearings.list)
+    {
+        areastate::area &a = arearings.list[i];
+        float reach = a.height > 0 ? a.height : a.radius;
+        ivec bbmin(vec(a.o).sub(vec(a.radius, a.radius, reach)).sub(1)), bbmax(vec(a.o).add(vec(a.radius, a.radius, reach)).add(2));
+        float sx1, sy1, sx2, sy2;
+        if(!calcbbscissor(bbmin, bbmax, sx1, sy1, sx2, sy2)) continue;
+        int x1 = clamp(int(floor((sx1*0.5f+0.5f)*vieww)), 0, vieww), y1 = clamp(int(floor((sy1*0.5f+0.5f)*viewh)), 0, viewh),
+            x2 = clamp(int(ceil((sx2*0.5f+0.5f)*vieww)), 0, vieww), y2 = clamp(int(ceil((sy2*0.5f+0.5f)*viewh)), 0, viewh);
+        if(x1 >= x2 || y1 >= y2) continue;
+        glScissor(x1, y1, x2-x1, y2-y1);
+
+        float bright = ldrscale*a.blend;
+        LOCALPARAMF(areaparams, a.edge, a.fill, a.fillblend, arearings.hasdepth ? areacover : -1);
+        LOCALPARAMF(areacenter, a.o.x, a.o.y, a.o.z, a.radius);
+        LOCALPARAMF(areashape, a.height);
+        LOCALPARAMF(areaslope, a.slope.x, a.slope.y, a.slope.z, a.slope.w);
+        LOCALPARAMF(areacolor, a.colour.x*bright, a.colour.y*bright, a.colour.z*bright, a.darken*a.blend);
+        if(!glass) screenquad();
+        else
+        {
+            if(hasmats) renderareamaterials(); // not fog volumes, which are never seen as surfaces
+            if(hasalphavas) renderalphadepth();
+        }
+    }
+
+    if(glass) glEnable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+}
+
+void renderareas()
+{
+    if(!areas || drawtex || arearings.list.empty()) return;
+
+    timer *areatimer = begintimer("Areas");
+
+    glActiveTexture_(GL_TEXTURE0 + TEX_CURRENT_DEPTH);
+    if(msaalight) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msdepthtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, gdepthtex);
+    glActiveTexture_(GL_TEXTURE0 + TEX_EARLY_DEPTH);
+    if(msaalight) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msearlydepthtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, earlydepthtex);
+    glActiveTexture_(GL_TEXTURE1); // without msaa lighting the normals are never resolved, so lighting reads them multisampled too
+    if(msaasamples) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msnormaltex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, gnormaltex);
+    glActiveTexture_(GL_TEXTURE0);
+
+    GLOBALPARAM(linearworldmatrix, linearworldmatrix);
+    SETSHADER(area);
+    drawareas();
+
+    endtimer(areatimer);
+}
+
+void renderuidepth()
+{   // World UIs are hidden by the opaque scene only, and are drawn after anti-aliasing has overwritten the g-buffer depth,
+    // so they get a single sampled copy that keeps the nearest depth of each pixel's samples, scaled up to the screen
+    glBindFramebuffer_(GL_FRAMEBUFFER, uidepthfbo);
+    glViewport(0, 0, uidepthw, uidepthh);
+    glDepthFunc(GL_ALWAYS);
+
+    SETSHADER(uidepth);
+    LOCALPARAMF(uidepthscale, vieww / float(uidepthw), viewh / float(uidepthh));
+
+    if(msaalight) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msdepthtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, gdepthtex);
+
+    screenquad();
+
+    glDepthFunc(GL_LESS);
+    glBindFramebuffer_(GL_FRAMEBUFFER, msaalight ? mshdrfbo : hdrfbo);
+    glViewport(0, 0, vieww, viewh);
+}
+
+// the bias on the transparent depth, so a stored depth a little short of the surface leaves a faint double at it rather than a gap
+#define TRANSDEPTH_BIAS 0.98f
+#define TRANSDEPTH_CLEAR 65000.0f
+
+// particles drawn under the transparent layers are seen through them, refracted or fogged, so they leave out what lies in front of
+// the nearest transparent surface, which the pass after the layers draws; that depth is kept in the g-buffer glow, unused between
+// shading the opaque scene and the layers writing it again, by min blending
+static void rendertransdepth(int hasalphavas, int hasmats, bool hasmodels)
+{
+    bool isfloat = gglowformat == GL_R11F_G11F_B10F || gglowformat == GL_RGB16F || gglowformat == GL_RGBA16F;
+    float scale = isfloat ? 1.0f : 1.0f/farplane;
+    timer *transdepthtimer = drawtex ? NULL : begintimer("Transparent depth");
+
+    glBindFramebuffer_(GL_FRAMEBUFFER, msaalight ? msfbo : gfbo);
+    maskgbuffer("g");
+    glClearColor(isfloat ? TRANSDEPTH_CLEAR : 1.0f, 1, 1, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0, 0, 0, 0);
+
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendEquation_(GL_MIN);
+    glDisable(GL_CULL_FACE);
+
+    GLOBALPARAMF(transclip, 0, 1.0f/scale, scale, TRANSDEPTH_BIAS); // before the shader is set, which is when it takes them
+    SETSHADER(transdepth);
+    if(hasmats) rendermaterialmask();
+    if(hasalphavas) renderalphadepth();
+    glEnable(GL_CULL_FACE); // models expect it, and cull their faces as the transparent pass does
+    if(hasmodels) rendertransdepthmodelbatches();
+
+    glBlendEquation_(GL_FUNC_ADD);
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    maskgbuffer("cndg");
+
+    glBindFramebuffer_(GL_FRAMEBUFFER, msaalight ? mshdrfbo : hdrfbo);
+    glActiveTexture_(GL_TEXTURE0 + TEX_CURRENT_LIGHT);
+    if(msaalight) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msglowtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, gglowtex);
+    glActiveTexture_(GL_TEXTURE0);
+    GLOBALPARAMF(transclip, 1, 1.0f/scale, scale, TRANSDEPTH_BIAS);
+    if(transdepthtimer) endtimer(transdepthtimer);
+}
+
+// areas painted onto glass, water and other transparent surfaces in front of the world, drawing them again once they're shaded,
+// so each spot on them is exact; faded models are players and items, never painted
+static void renderareasglass(int hasalphavas, int hasmats)
+{
+    if(!areas || !areaglass || drawtex || arearings.list.empty()) return;
+
+    timer *areatimer = begintimer("Areas on glass");
+
+    glActiveTexture_(GL_TEXTURE0 + TEX_EARLY_DEPTH);
+    if(msaalight) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msearlydepthtex);
+    else glBindTexture(GL_TEXTURE_RECTANGLE, earlydepthtex);
+    glActiveTexture_(GL_TEXTURE0);
+
+    SETSHADER(areaglass);
+    drawareas(hasalphavas, hasmats);
+
+    endtimer(areatimer);
 }
 
 void rendertransparent()
@@ -5038,11 +5456,21 @@ void rendertransparent()
     bool hasmodels = transmdlsx1 < transmdlsx2 && transmdlsy1 < transmdlsy2;
     if(!hasalphavas && !hasmats && !hasmodels)
     {
+        renderhazetint();
+        hazesurf.prepare(false);
         if(!editmode && !drawtex) renderparticles();
         return;
     }
 
-    if(!editmode && particlelayers && ghasstencil && !drawtex) renderparticles(PL_UNDER);
+    // the world haze needs the transparent depth too, to split its tint and bend at the nearest transparent surface
+    bool layered = !editmode && particlelayers && ghasstencil && !drawtex,
+         hazed = (gethaze() != 0 || hashazeparticles()) && DRAWTEX_HAZE&(1<<drawtex);
+    if(layered || hazed) rendertransdepth(hasalphavas, hasmats, hasmodels);
+    renderhazetint();
+    hazesurf.prepare(hazed);
+    if(layered) renderparticles(PL_UNDER);
+    if(layered || hazed) GLOBALPARAMF(transclip, 0, 1, 1, 1);
+    hazesurf.apply(false);
 
     timer *transtimer = begintimer("Transparent");
 
@@ -5191,6 +5619,8 @@ void rendertransparent()
 
     if(editmode || drawtex) return;
 
+    if(hasalphavas || hasmats) renderareasglass(hasalphavas, hasmats);
+
     if(particlelayers && ghasstencil)
     {
         bool scissor = allsx1 > -1 || allsy1 > -1 || allsx2 < 1 || allsy2 < 1;
@@ -5264,7 +5694,7 @@ void setupscreenparams()
     GLOBALPARAMF(millis, lastmillis/1000.0f);
 }
 
-void preparegbuffer(bool depthclear)
+void preparegbuffer(bool depthclear, bool resetbatches)
 {
     glBindFramebuffer_(GL_FRAMEBUFFER, msaasamples && (msaalight || !drawtex) ? msfbo : gfbo);
     glViewport(0, 0, vieww, viewh);
@@ -5295,7 +5725,7 @@ void preparegbuffer(bool depthclear)
 
     if(depthclear) resetlights();
 
-    resetmodelbatches();
+    if(resetbatches) resetmodelbatches();
 }
 
 void rendergbuffer(bool depthclear)
@@ -5325,6 +5755,8 @@ void rendergbuffer(bool depthclear)
     }
     else
     {
+        copyareadepth();
+        GLERROR;
         rendermodelbatches();
         GLERROR;
         if(!drawtex)
@@ -5356,7 +5788,9 @@ void shademinimap(const vec &color)
     GLERROR;
 }
 
-void shademodelpreview(GLuint outfbo, int x, int y, int w, int h, bool background, bool scissor, const vec &skycol, const vec &suncol, const vec &sundir, const vec &excol, const vec &exdir)
+FVAR(IDF_PERSIST, modelpreviewrimblur, 0, 2, 8); // radius in pixels the normal lighting a model preview's rim is smoothed across
+
+void shademodelpreview(GLuint outfbo, int x, int y, int w, int h, bool background, bool scissor, const vec &skycol, const vec &suncol, const vec &sundir, const vec &excol, const vec &exdir, float opacity, const vec4 &rim, float glow)
 {
     GLERROR;
 
@@ -5383,15 +5817,45 @@ void shademodelpreview(GLuint outfbo, int x, int y, int w, int h, bool backgroun
     SETSHADER(modelpreview);
 
     LOCALPARAMF(cutout, background ? -1 : 0);
+    LOCALPARAMF(opacity, clamp(opacity, 0.0f, 1.0f));
+    LOCALPARAMF(rimlight, rim.x*lightscale, rim.y*lightscale, rim.z*lightscale, max(rim.w, 0.1f));
+    LOCALPARAMF(glowboost, glow);
+
+    // supersampled previews resolve each pixel from its own block of texels, their coverage blending the edges
+    float txk = vieww/float(w), tyk = viewh/float(h);
+    int taps = clamp(int(min(txk, tyk) + 0.5f), 1, 4);
+    bool resolve = taps > 1;
+    LOCALPARAMF(ssstep, txk, tyk, taps);
+    LOCALPARAMF(rimblur, modelpreviewrimblur);
+
+    // the model is drawn opaque into the gbuffer, so fading happens as it is composited
+    GLboolean blended = glIsEnabled(GL_BLEND);
+    GLint blendsrc = GL_ONE, blenddst = GL_ZERO, blendsrcalpha = GL_ONE, blenddstalpha = GL_ZERO;
+    bool blend = opacity < 1 || resolve;
+    if(blend)
+    {
+        glGetIntegerv(GL_BLEND_SRC_RGB, &blendsrc);
+        glGetIntegerv(GL_BLEND_DST_RGB, &blenddst);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendsrcalpha);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &blenddstalpha);
+        if(!blended) glEnable(GL_BLEND);
+        glBlendFuncSeparate_(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
 
     if(scissor) glEnable(GL_SCISSOR_TEST);
 
     int sx = clamp(x, 0, hudw), sy = clamp(y, 0, hudh),
         sw = clamp(x + w, 0, hudw) - sx, sh = clamp(y + h, 0, hudh) - sy;
-    float sxk = 2.0f/hudw, syk = 2.0f/hudh, txk = vieww/float(w), tyk = viewh/float(h);
+    float sxk = 2.0f/hudw, syk = 2.0f/hudh;
     hudquad(sx*sxk - 1, sy*syk - 1, sw*sxk, sh*syk, (sx-x)*txk, (sy-y)*tyk, sw*txk, sh*tyk);
 
     if(scissor) glDisable(GL_SCISSOR_TEST);
+
+    if(blend)
+    {
+        glBlendFuncSeparate_(blendsrc, blenddst, blendsrcalpha, blenddstalpha);
+        if(!blended) glDisable(GL_BLEND);
+    }
 
     GLERROR;
 }
@@ -5440,8 +5904,9 @@ void setuplights()
     if(ao && (aow < 0 || aoh < 0)) setupao(gw, gh);
     if((volumetriclights || game::volumetrics()) && volumetric && (volw < 0 || volh < 0)) setupvolumetric(gw, gh);
     if(!shadowatlasfbo) setupshadowatlas();
-    if(useradiancehints() && !rhfbo) setupradiancehints();
-    if(!deferredlightshader) loaddeferredlightshaders();
+    if(drawradiancehints() && !rhfbo) setupradiancehints();
+    if(!deferredlightshader[0]) loaddeferredlightshaders();
+    if(nogiview() && !deferredlightshader[1]) loaddeferredlightshaders(true);
     if(drawtex == DRAWTEX_MINIMAP && !deferredminimapshader) deferredminimapshader = loaddeferredlightshader(msaalight ? "mM" : "m");
     setupaa(gw, gh);
     GLERROR;
@@ -5459,7 +5924,7 @@ bool debuglights()
     else if(debugrh) viewrh();
     else if(debugvol) viewvol();
     else if(debughaze) hazesurf.debug(hudw, hudh, 0, debughaze == 2);
-    else if(debughalo) halosurf.debug(hudw, hudh, 0, debughalo == 2);
+    else if(debugaura) aurasurf.debug(hudw, hudh, 0, debugaura == 2);
     else if(debugvisor) visorsurf.debug(hudw, hudh, 0, debugvisor == 2);
     else if(!debugaa()) return false;
     return true;
@@ -5472,6 +5937,7 @@ void cleanuplights()
     cleanupao();
     cleanupvolumetric();
     cleanupshadowatlas();
+    clearshadowmeshes(); // their buffers go with the context, and the map makes them again
     cleanupradiancehints();
     lightsphere::cleanup();
     cleanupaa();

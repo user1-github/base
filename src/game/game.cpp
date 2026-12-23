@@ -5,7 +5,7 @@ namespace game
 {
     int nextmode = G_EDITING, nextmuts = 0, gamestate = G_S_WAITING, gamemode = G_EDITING, mutators = 0,
         maptime = 0, mapstart = 0, timeremaining = 0, timeelapsed = 0, timelast = 0, timewait = 0, timesync = 0,
-        lastcamera = 0, lasttvcam = 0, lasttvchg = 0, lastzoom = 0, lastcamcn = -1;
+        lastcamera = 0, lastzoom = 0;
     bool zooming = false, inputmouse = false, inputview = false, inputmode = false, wantsloadoutmenu = false, hasspotlights = false;
     float swayfade = 0, swayspeed = 0, swaydist = 0, bobfade = 0, bobdist = 0;
     vec swaydir(0, 0, 0), swaypush(0, 0, 0);
@@ -16,14 +16,13 @@ namespace game
     gameent *player1 = new gameent(), *focus = player1, *lastfocus = focus, *previewent = NULL;
     avatarent avatarmodel, bodymodel;
     vector<gameent *> players, waiting;
-    vector<cament *> cameras;
 
     VAR(IDF_PERSIST, playersoundpos, 0, 2, 2);
 
     vec *getplayersoundpos(physent *d)
     {
         static vec nullvec = vec(0);
-        if(d && gameent::is(d) && d == focus && playersoundpos >= (thirdpersonview(true) ? 2 : 1))
+        if(d && gameent::is(d) && d == focus && !tvmode() && playersoundpos >= (thirdpersonview(true) ? 2 : 1)) // a SpecTV shot can be anywhere, so the Subject is heard where they are
             return &camera1->o;
         return d ? &d->o : &nullvec;
     }
@@ -36,7 +35,7 @@ namespace game
         {
             "S_W_CLAW_", "S_W_PISTOL_",
             "S_W_SWORD_", "S_W_SHOTGUN_", "S_W_SMG_", "S_W_FLAMER_", "S_W_PLASMA_", "S_W_ZAPPER_", "S_W_RIFLE_", "S_W_CORRODER_",
-            "S_W_GRENADE_", "S_W_MINE_", "S_W_ROCKET_", "S_W_MINIGUN_", "S_W_JETSAW_", "S_W_ECLIPSE_", "S_W_MELEE_"
+            "S_W_TRIDENT_", "S_W_GRENADE_", "S_W_MINE_", "S_W_ROCKET_", "S_W_MINIGUN_", "S_W_JETSAW_", "S_W_ECLIPSE_", "S_W_MELEE_"
         };
 
         static const char *names[S_W_MAX] =
@@ -106,7 +105,8 @@ namespace game
             fx::getfxhandle("FX_W_BEAM1"),
             fx::getfxhandle("FX_W_BEAM2"),
             fx::getfxhandle("FX_W_SPLASH1"),
-            fx::getfxhandle("FX_W_SPLASH2")
+            fx::getfxhandle("FX_W_SPLASH2"),
+            fx::getfxhandle("FX_W_TRIDENT_P")
         };
 
         return type >= 0 && type < FX_W_TYPES ? weapfx[type] : fx::FxHandle();
@@ -116,9 +116,9 @@ namespace game
 
     void start()
     {
-        player1->version.major = VERSION_MAJOR;
-        player1->version.minor = VERSION_MINOR;
-        player1->version.patch = VERSION_PATCH;
+        player1->version.major = versionmajor;
+        player1->version.minor = versionminor;
+        player1->version.patch = versionpatch;
         player1->version.game = VERSION_GAME;
         player1->version.build = versionbuild;
         player1->version.platform = versionplatform;
@@ -139,8 +139,8 @@ namespace game
 
         loopi(2) if(player1->colours[i] < 0)
         {
-            player1->colours[i] = i ? client::playercolour2 : client::playercolour;
-            if(player1->colours[i] < 0) setvar(i ? "playercolour2" : "playercolour", rnd(0xFFFFFF), true);
+            player1->colours[i] = i ? client::playercolouraccent : client::playercolourbody;
+            if(player1->colours[i] < 0) setvar(i ? "playercolouraccent" : "playercolourbody", rnd(0xFFFFFF), true);
         }
         if(player1->model < 0)
         {
@@ -159,21 +159,10 @@ namespace game
     VAR(IDF_PERSIST, flashlightmax, 1, 4, VAR_MAX);
     VAR(IDF_PERSIST, flashlightmaxdark, 1, 16, VAR_MAX);
 
-    #define FLASHLIGHTVARS(name) \
-        VAR(IDF_MAP|IDF_HEX, flashlightcolour##name, 0, 0, 0xFFFFFF); \
-        FVAR(IDF_MAP, flashlightlevel##name, 0, 1.5f, FVAR_MAX); \
-        FVAR(IDF_MAP, flashlightradius##name, 0, 512, FVAR_MAX); \
-        VAR(IDF_MAP, flashlightspot##name, 0, 35, 89);
-
-    FLASHLIGHTVARS();
-    FLASHLIGHTVARS(alt);
-
-    #define GETMPV(name, type) \
-    type get##name() \
-    { \
-        if(checkmapvariant(MPV_ALTERNATE)) return name##alt; \
-        return name; \
-    }
+    MPVDECL(VAR, IDF_MAP|IDF_HEX, flashlightcolour, 0, 0, 0xFFFFFF);
+    MPVDECL(FVAR, IDF_MAP, flashlightlevel, 0, 1.5f, FVAR_MAX);
+    MPVDECL(FVAR, IDF_MAP, flashlightradius, 0, 512, FVAR_MAX);
+    MPVDECL(VAR, IDF_MAP, flashlightspot, 0, 35, 89);
 
     GETMPV(flashlightcolour, int);
     GETMPV(flashlightlevel, float);
@@ -259,6 +248,8 @@ namespace game
     FVAR(IDF_PERSIST, firstpersonswaystep, 1, 50.f, 1000);
     FVAR(IDF_PERSIST, firstpersonswayside, 0, 0.05f, 10);
     FVAR(IDF_PERSIST, firstpersonswayup, 0, 0.05f, 10);
+    FVAR(IDF_PERSIST, firstpersonjolt, 0, 0.5f, 10); // how far a full Gun jolt moves the weapon
+    FVAR(IDF_PERSIST, firstpersonjoltpitch, 0, 2, 45); // how far a full Gun jolt tips the weapon, in degrees
 
     VAR(IDF_PERSIST, firstpersonbob, 0, 0, 1);
     FVAR(IDF_PERSIST, firstpersonbobmin, 0, 0.2f, 1);
@@ -290,58 +281,17 @@ namespace game
     FVAR(IDF_PERSIST, followside, FVAR_MIN, 8, FVAR_MAX);
     FVAR(IDF_PERSIST, followblend, 0, 1, 1);
 
-    VAR(IDF_PERSIST, followtvspeed, 1, 100, VAR_MAX);
-    VAR(IDF_PERSIST, followtvyawspeed, 1, 500, VAR_MAX);
-    VAR(IDF_PERSIST, followtvpitchspeed, 1, 500, VAR_MAX);
-    FVAR(IDF_PERSIST, followtvrotate, FVAR_MIN, 0, FVAR_MAX); // rotate style, < 0 = absolute angle, 0 = scaled, > 0 = scaled with max angle
-    FVAR(IDF_PERSIST, followtvyawscale, FVAR_MIN, 0.5f, 1000);
-    FVAR(IDF_PERSIST, followtvpitchscale, FVAR_MIN, 0.25f, 1000);
-
-    VAR(0, spectvcamera, -1, -1, VAR_MAX); // use this specific camera id
-    VAR(0, spectvcameraaim, 0, 1, 1); // use this specific camera aiming
     VAR(0, spectvintermthresh, 0, 1000, VAR_MAX); // wait this long before exiting intermission camera
-    VAR(IDF_PERSIST, spectviters, 1, 6, 6);
-    VAR(IDF_PERSIST, spectvmintime, 1, 5000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvtime, 1000, 10000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvmaxtime, 0, 20000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvspeed, 1, 250, VAR_MAX);
-    VAR(IDF_PERSIST, spectvyawspeed, 1, 500, VAR_MAX);
-    VAR(IDF_PERSIST, spectvpitchspeed, 1, 500, VAR_MAX);
-    FVAR(IDF_PERSIST, spectvrotate, FVAR_MIN, 0, FVAR_MAX); // rotate style, < 0 = absolute angle, 0 = scaled, > 0 = scaled with max angle
-    FVAR(IDF_PERSIST, spectvyawscale, FVAR_MIN, 1, 1000);
-    FVAR(IDF_PERSIST, spectvpitchscale, FVAR_MIN, 1, 1000);
-    VAR(IDF_PERSIST, spectvdead, 0, 1, 2); // 0 = never, 1 = in all but duel/survivor, 2 = always
-    VAR(IDF_PERSIST, spectvfirstperson, 0, 2, 3); // bit: 0 = aim in direction followed player is facing, 1 = aim in direction determined by spectv when dead, 2 = aim in direction
-    VAR(IDF_PERSIST, spectvthirdperson, 0, 2, 3);
+    int spectvfollow = -1; // the player SpecTV keeps as its Subject, -1 when SpecTV chooses
 
-    VAR(IDF_PERSIST, spectvintermiters, 1, 6, 6);
-    VAR(IDF_PERSIST, spectvintermmintime, 1000, 5000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvintermtime, 1000, 10000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvintermmaxtime, 0, 20000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvintermspeed, 1, 500, VAR_MAX);
-    VAR(IDF_PERSIST, spectvintermyawspeed, 1, 500, VAR_MAX);
-    VAR(IDF_PERSIST, spectvintermpitchspeed, 1, 500, VAR_MAX);
-    FVAR(IDF_PERSIST, spectvintermrotate, FVAR_MIN, 0, FVAR_MAX); // rotate style, < 0 = absolute angle, 0 = scaled, > 0 = scaled with max angle
-    FVAR(IDF_PERSIST, spectvintermyawscale, FVAR_MIN, 0.5f, 1000);
-    FVAR(IDF_PERSIST, spectvintermpitchscale, FVAR_MIN, 0.25f, 1000);
-
-    VAR(0, spectvfollow, -1, -1, VAR_MAX); // attempts to always keep this client in view
-    VAR(IDF_PERSIST, spectvfollowself, 0, 1, 2); // if we are not spectating, spectv should show us; 0 = off, 1 = not duel/survivor, 2 = always
-    VAR(IDF_PERSIST, spectvfollowiters, 1, 6, 6);
-    VAR(IDF_PERSIST, spectvfollowmintime, 1000, 5000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvfollowtime, 1000, 10000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvfollowmaxtime, 0, 20000, VAR_MAX);
-    VAR(IDF_PERSIST, spectvfollowspeed, 1, 100, VAR_MAX);
-    VAR(IDF_PERSIST, spectvfollowyawspeed, 1, 500, VAR_MAX);
-    VAR(IDF_PERSIST, spectvfollowpitchspeed, 1, 500, VAR_MAX);
-    FVAR(IDF_PERSIST, spectvfollowrotate, FVAR_MIN, 0, FVAR_MAX); // rotate style, < 0 = absolute angle, 0 = scaled, > 0 = scaled with max angle
-    FVAR(IDF_PERSIST, spectvfollowyawscale, FVAR_MIN, 0.75f, 1000);
-    FVAR(IDF_PERSIST, spectvfollowpitchscale, FVAR_MIN, 0.5f, 1000);
-
-    FVAR(IDF_PERSIST, spectvmindist, 0, 4, FVAR_MAX);
-    FVAR(IDF_PERSIST, spectvmaxdist, 0, 1024, FVAR_MAX);
-    FVAR(IDF_PERSIST, spectvfollowmindist, 0, 4, FVAR_MAX);
-    FVAR(IDF_PERSIST, spectvfollowmaxdist, 0, 512, FVAR_MAX);
+    // spectvfollow <cn>: SpecTV keeps this player as its Subject, or chooses for itself again when given none
+    static void setspectvfollow(int *cn)
+    {
+        gameent *d = *cn >= 0 ? getclient(*cn) : NULL;
+        spectvfollow = d && !d->isspectator() && d->actortype < A_ENEMY ? d->clientnum : -1;
+    }
+    COMMANDN(0, spectvfollow, setspectvfollow, "b");
+    ICOMMANDV(0, spectvfollowing, spectvfollow);
 
     VAR(IDF_PERSIST, deathcamstyle, 0, 1, 2); // 0 = no follow, 1 = follow attacker, 2 = follow self
     VAR(IDF_PERSIST, deathcamspeed, 0, 250, VAR_MAX);
@@ -374,12 +324,12 @@ namespace game
     FVAR(IDF_PERSIST, damagecritical, 0, 0.25f, 1);
     VAR(IDF_PERSIST, damagecriticalsound, 0, 1, 3);
 
-    VAR(IDF_PERSIST, damagemergedelay, 0, 300, VAR_MAX); // time before being marked as ready
+    VAR(IDF_PERSIST, damagemergedelay, 0, 150, VAR_MAX); // time before being marked as ready
     VAR(IDF_PERSIST, damagemergecombine, 0, 0, VAR_MAX); // time after being ready in which can still merge
     VAR(IDF_PERSIST, damagemergetime, 0, 2000, VAR_MAX); // time that merges last
 
     VAR(IDF_PERSIST, playdamagetones, 0, 1, 1);
-    VAR(IDF_PERSIST, playdamageticks, 0, 0, 1);
+    VAR(IDF_PERSIST, playhitmarkers, 0, 0, 1); // plays the tick sound with each Hit marker
     FVAR(IDF_PERSIST, damagetonealarm, 0, 0.25f, FVAR_MAX);
     FVAR(IDF_PERSIST, damagetonegain, 0, 0.5f, FVAR_MAX);
     VAR(IDF_PERSIST, damagetoneself, 0, 0, 1);
@@ -411,19 +361,17 @@ namespace game
     FVAR(IDF_PERSIST, playerghostblend, 0, 0.35f, 1);
 
     VAR(IDF_PERSIST, playershadow, 0, 2, 2);
-    VAR(IDF_PERSIST, playershadowsqdist, 32, 512, VAR_MAX);
+    FVAR(IDF_PERSIST, playershadowdist, 32, 512, FVAR_MAX);
 
-    FVAR(IDF_PERSIST, playertonecombine, 0, 0.5f, 1); // when primary and secondary colours are combined
+    VAR(IDF_PERSIST, playertonebody, -1, CTONE_BODY, CTONE_MAX-1);
+    FVAR(IDF_PERSIST, playertonebodylevel, 0.f, 1.f, 10.f);
+    FVAR(IDF_PERSIST, playertonebodymix, 0, 0.75f, 1); // when colour and team are combined
+    FVAR(IDF_PERSIST, playertonebodybright, 0.f, 1.f, 10.f);
 
-    VAR(IDF_PERSIST, playertoneprimary, -1, CTONE_PRIMARY_TEAM_MIX, CTONE_MAX-1);
-    FVAR(IDF_PERSIST, playertoneprimarylevel, 0.f, 1.f, 10.f);
-    FVAR(IDF_PERSIST, playertoneprimarymix, 0, 0.5f, 1); // when colour and team are combined
-    FVAR(IDF_PERSIST, playertoneprimarybright, 0.f, 1.f, 10.f);
-
-    VAR(IDF_PERSIST, playertonesecondary, -1, CTONE_SECONDARY_TEAM_MIX, CTONE_MAX-1);
-    FVAR(IDF_PERSIST, playertonesecondarylevel, 0.f, 1.f, 10.f);
-    FVAR(IDF_PERSIST, playertonesecondarymix, 0, 0.75f, 1); // when colour and team are combined
-    FVAR(IDF_PERSIST, playertonesecondarybright, 0.f, 1.f, 10.f);
+    VAR(IDF_PERSIST, playertoneaccent, -1, CTONE_ACCENT, CTONE_MAX-1);
+    FVAR(IDF_PERSIST, playertoneaccentlevel, 0.f, 1.f, 10.f);
+    FVAR(IDF_PERSIST, playertoneaccentmix, 0, 0.75f, 1); // when colour and team are combined
+    FVAR(IDF_PERSIST, playertoneaccentbright, 0.f, 1.f, 10.f);
 
     VAR(IDF_PERSIST, playertoneteam, -1, CTONE_TEAM, CTONE_MAX-1);
     FVAR(IDF_PERSIST, playertoneteamlevel, 0.f, 1.f, 10.f);
@@ -434,32 +382,81 @@ namespace game
     FVAR(IDF_PERSIST, playertonedisplaylevel, 0.f, 1.f, 10.f);
     FVAR(IDF_PERSIST, playertonedisplaymix, 0, 0.75f, 1); // when colour and team are combined
 
-    VAR(IDF_PERSIST, playerhalos, 0, 3, 3); // bitwise: 1 = self, 2 = others
-    VAR(IDF_PERSIST, playerhalodamage, 0, 3, 7); // bitwise: 1 = from self, 2 = to self, 4 = others
-    VAR(IDF_PERSIST, playerhalodamagetime, 0, 500, VAR_MAX);
-    VAR(IDF_PERSIST, playerhalotone, -1, CTONE_TEAM, CTONE_MAX-1);
-    FVAR(IDF_PERSIST, playerhalotonelevel, 0.f, 1.f, 10.f);
-    FVAR(IDF_PERSIST, playerhalotonemix, 0, 0.75f, 1); // when colour and team are combined
+    VAR(IDF_PERSIST, playerauras, 0, 7, 7); // bitwise: 1 = self, 2 = self in first person, 4 = others
+    VAR(IDF_PERSIST, playerauradamage, 0, 3, 7); // bitwise: 1 = from self, 2 = to self, 4 = others
+    VAR(IDF_PERSIST, playerauradamagetime, 0, 500, VAR_MAX);
+    VAR(IDF_PERSIST, playerauratone, -1, CTONE_TEAM, CTONE_MAX-1);
+    FVAR(IDF_PERSIST, playerauratonelevel, 0.f, 1.f, 10.f);
+    FVAR(IDF_PERSIST, playerauratonemix, 0, 0.75f, 1); // when colour and team are combined
+
+    // the rim light on what you see through in first person, yourself or whoever you follow in third person, other players and objectives
+    FVAR(IDF_PERSIST, firstpersonrimbright, 0, 0.5f, 4); // strength of the light catching the edges, 0 turns it off
+    FVAR(IDF_PERSIST, firstpersonrimsharp, 0.5f, 5, 16); // how tightly it hugs the edges
+    FVAR(IDF_PERSIST, firstpersonrimglow, 0, 0.4f, 1); // how much it glows, too much and it blooms to white
+    FVAR(IDF_PERSIST, thirdpersonrimbright, 0, 0.75f, 4);
+    FVAR(IDF_PERSIST, thirdpersonrimsharp, 0.5f, 3, 16);
+    FVAR(IDF_PERSIST, thirdpersonrimglow, 0, 0.75f, 1);
+    FVAR(IDF_PERSIST, playerrimbright, 0, 0.75f, 4);
+    FVAR(IDF_PERSIST, playerrimsharp, 0.5f, 3, 16);
+    FVAR(IDF_PERSIST, playerrimglow, 0, 0.75f, 1);
+    FVAR(IDF_PERSIST, affinityrimbright, 0, 0.75f, 4);
+    FVAR(IDF_PERSIST, affinityrimsharp, 0.5f, 3, 16);
+    FVAR(IDF_PERSIST, affinityrimglow, 0, 0.75f, 1);
+    VAR(IDF_PERSIST, playerrimlightdamage, 0, 3, 7); // bitwise: 1 = from self, 2 = to self, 4 = others
+    VAR(IDF_PERSIST, playerrimlightdamagetime, 0, 500, VAR_MAX);
+    VAR(IDF_PERSIST, playerrimlighttone, -1, CTONE_TEAM, CTONE_MAX-1);
+    FVAR(IDF_PERSIST, playerrimlighttonelevel, 0.f, 1.f, 10.f);
+    FVAR(IDF_PERSIST, playerrimlighttonemix, 0, 0.75f, 1); // when colour and team are combined
 
     FVAR(IDF_PERSIST, playerrotdecay, 0, 0.994f, 0.9999f);
     FVAR(IDF_PERSIST, playerrotinertia, 0, 0.2f, 1);
     FVAR(IDF_PERSIST, playerrotmaxinertia, 0, 32.0f, FVAR_MAX);
     FVAR(IDF_PERSIST, playerrotthresh, FVAR_NONZERO, 5, FVAR_MAX);
 
-    VAR(IDF_PERSIST, playerregeneffects, 0, 1, 1);
-    FVAR(IDF_PERSIST, playerregentime, 0, 1, 1);
-    FVAR(IDF_PERSIST, playerregenfade, 0, 1.0f, 16);
-    FVAR(IDF_PERSIST, playerregenslice, 0, 0.125f, 1);
-    FVAR(IDF_PERSIST, playerregenblend, 0, 0.25f, 1);
-    FVAR(IDF_PERSIST, playerregendecayblend, 0, 0.5f, 1);
-    FVAR(IDF_PERSIST, playerregenbright, -16, 1.0f, 16);
-    FVAR(IDF_PERSIST, playerregendecaybright, -16, -1.0f, 16);
+    VAR(IDF_PERSIST, spawnstreak, 0, 1, 1); // a streak across players as they spawn and while they're protected
+    VAR(IDF_PERSIST, regenstreak, 0, 1, 1); // a streak across players with each tick of their health regenerating or decaying
+    FVAR(IDF_PERSIST, regenstreaktime, 0, 1, 1); // how much of the time between ticks it takes to sweep across
+    VAR(IDF_PERSIST, buffstreak, 0, 1, 1); // a streak across players again and again while they're buffed
+    VAR(IDF_PERSIST, buffstreaktime, 1, 1500, 30000); // how long it takes to sweep across, in milliseconds, pausing as long between sweeps
 
-    VAR(IDF_PERSIST, playereffect, 0, 1, 1);
-    FVAR(IDF_PERSIST, playereffectfade, 0, 1.0f, 16);
-    FVAR(IDF_PERSIST, playereffectslice, 0, 0.125f, 1);
-    FVAR(IDF_PERSIST, playereffectblend, 0, 1.0f, 1);
-    FVAR(IDF_PERSIST, playereffectbright, -16, 0.75f, 16);
+    // the streak on what you see through in first person, yourself or whoever you follow in third person, other players and objectives
+    FVAR(IDF_PERSIST, firstpersonstreakbright, 0, 0.75f, 4); // strength of the line of light, 0 turns it off
+    FVAR(IDF_PERSIST, firstpersonstreaksharp, 0.5f, 5, 64); // how thin it is
+    FVAR(IDF_PERSIST, firstpersonstreakglow, 0, 0.5f, 1); // how much it glows, too much and it blooms to white
+    FVAR(IDF_PERSIST, thirdpersonstreakbright, 0, 1, 4);
+    FVAR(IDF_PERSIST, thirdpersonstreaksharp, 0.5f, 4, 64);
+    FVAR(IDF_PERSIST, thirdpersonstreakglow, 0, 0.65f, 1);
+    FVAR(IDF_PERSIST, playerstreakbright, 0, 1, 4);
+    FVAR(IDF_PERSIST, playerstreaksharp, 0.5f, 4, 64);
+    FVAR(IDF_PERSIST, playerstreakglow, 0, 0.65f, 1);
+    FVAR(IDF_PERSIST, affinitystreakbright, 0, 1, 4);
+    FVAR(IDF_PERSIST, affinitystreaksharp, 0.5f, 4, 64);
+    FVAR(IDF_PERSIST, affinitystreakglow, 0, 0.65f, 1);
+    VAR(IDF_PERSIST, affinitystreaktime, 1, 1000, VAR_MAX); // how long an objective's streak takes to sweep across, in milliseconds, pausing as long between sweeps that repeat
+
+    // the rings painted on the world at the edge of where an objective is taken, secured or scored, and of where it buffs
+    VAR(IDF_PERSIST, affinityrings, 0, 1, 1);
+    FVAR(IDF_PERSIST, affinityringedge, 0.01f, 0.25f, 64); // width of the bright band inside the edge
+    FVAR(IDF_PERSIST, affinityringfill, 0, 16, 256); // how far inward the fill fades from the edge
+    FVAR(IDF_PERSIST, affinityringfillblend, 0, 0.25f, 1); // strength of the fill against the band
+    FVAR(IDF_PERSIST, affinityringdarken, 0, 0.5f, 1); // how much the band darkens what's under it, so it shows on bright floors
+    FVAR(IDF_PERSIST, affinityringbright, 0, 2, 16); // brightness of the band in the lit scene
+    FVAR(IDF_PERSIST, affinityringslopeat, 0, 45, 180); // a ring is full on surfaces up to this many degrees from flat
+    FVAR(IDF_PERSIST, affinityringslopecut, 0, 70, 180); // and gone on those this steep, as they can't be stood on; 180 paints walls and ceilings too
+    FVAR(IDF_PERSIST, affinityringwallband, 0, 0, 1); // the band stays this strong on walls, closing the ring's edge where it meets them
+    FVAR(IDF_PERSIST, affinityringwallfill, 0, 0, 1); // and the fill this strong
+    FVAR(IDF_PERSIST, affinityringblend, 0, 1, 1); // strength of an objective's own ring, in its team's colour
+    FVAR(IDF_PERSIST, affinityringbuffblend, 0, 1, 1); // strength of a buff ring while it's buffing someone
+    FVAR(IDF_PERSIST, affinityringidleblend, 0, 0.35f, 1); // strength of a buff ring nobody is being buffed by, against the above
+    FVAR(IDF_PERSIST, affinityringenemyblend, 0, 0.5f, 1); // the other teams' objective and carrier rings are this strong against your own
+    FVAR(IDF_PERSIST, affinityringfadeat, 0, 512, FVAR_MAX); // an objective's own ring is full strength up to this far from its edge
+    FVAR(IDF_PERSIST, affinityringfadecut, 0, 768, FVAR_MAX); // and gone by this far
+    FVAR(IDF_PERSIST, affinityringbufffadeat, 0, 512, FVAR_MAX); // a buff ring is full strength up to this far from its edge
+    FVAR(IDF_PERSIST, affinityringbufffadecut, 0, 1024, FVAR_MAX); // and gone by this far
+    VAR(IDF_PERSIST, affinityringshift, 1, 250, VAR_MAX); // how long the buff colour takes to shift while buffing, in milliseconds
+    VAR(IDF_PERSIST, affinityringpulse, 0, 2000, VAR_MAX); // how long a buff ring takes to brighten and fade again, in milliseconds, 0 holds it steady
+    FVAR(IDF_PERSIST, affinityringpulsedepth, 0, 0.4f, 1); // how far it fades between the brightest and dimmest
+    VAR(IDF_PERSIST, affinityringcarrycycle, 1, 1000, VAR_MAX); // how long a carrier's ring holds each colour when they carry more than one objective
 
     FVAR(IDF_PERSIST, affinityfadeat, 0, 64, FVAR_MAX);
     FVAR(IDF_PERSIST, affinityfadecut, 0, 16, FVAR_MAX);
@@ -519,6 +516,8 @@ namespace game
 
     float gettimeprogress()
     {
+        float snapshot = client::snapshotprogress();
+        if(snapshot >= 0) return snapshot;
         if(!gettimeremain()) return 0.0f;
         int total = gettimetotal();
         return total > 0 ? gettimeelapsed()/float(gettimetotal()) : 0.0f;
@@ -533,7 +532,7 @@ namespace game
 
     int getprogresswait()
     {
-        if(discmillis) return PROGRESS_DISCONNECT;
+        if(discmillis || discleanup) return PROGRESS_DISCONNECT;
         if(maploading) return PROGRESS_MAPLOAD;
         if(mapsaving) return PROGRESS_MAPSAVE;
         if(client::needsmap || client::gettingmap) return PROGRESS_MAPDL;
@@ -615,7 +614,7 @@ namespace game
         v.cond = cond;
         v.style = style;
 
-        if(!vanitytypetags.inrange(type)) conoutf(colourorange, "WARNING: Vanity type %d is not declared", type);
+        if(!vanitytypetags.inrange(type)) scriptconoutf(colourorange, "WARNING: Vanity type %d is not declared", type);
 
         return num;
     }
@@ -694,7 +693,8 @@ namespace game
         return playertypes[d->model%PLAYERTYPES][5];
     }
 
-    const char *vanityfname(gameent *d, int n, int head, bool proj)
+    // shared by drawing and preloading, so both always build the same model name
+    const char *vanityfile(int n, int head, const char *mdl, const char *priv, bool proj)
     {
         const char *file = NULL;
         if(vanities.inrange(n))
@@ -708,12 +708,12 @@ namespace game
                 if(vanities[n].style&VANITYSTYLE_HEAD)
                 {
                     bool hashead = head >= 0 && vanities.inrange(head);
-                    concformatstring(id, "/%s", hashead ? vanities[head].ref : vanitymodel(d));
-                    if(hashead && vanities[head].style&VANITYSTYLE_MODEL) concformatstring(id, "/%s", vanitymodel(d));
+                    concformatstring(id, "/%s", hashead ? vanities[head].ref : mdl);
+                    if(hashead && vanities[head].style&VANITYSTYLE_MODEL) concformatstring(id, "/%s", mdl);
                 }
-                else if(vanities[n].style&VANITYSTYLE_MODEL) concformatstring(id, "/%s", vanitymodel(d));
+                else if(vanities[n].style&VANITYSTYLE_MODEL) concformatstring(id, "/%s", mdl);
 
-                if(vanities[n].style&VANITYSTYLE_PRIV) concformatstring(id, "/%s", server::privnamex(d->privilege, d->actortype, true));
+                if(vanities[n].style&VANITYSTYLE_PRIV) concformatstring(id, "/%s", priv);
                 if(proj) concatstring(id, "/proj");
 
                 // Check if we've already found the file.
@@ -726,7 +726,54 @@ namespace game
         return file;
     }
 
+    const char *vanityfname(gameent *d, int n, int head, bool proj)
+    {
+        return vanityfile(n, head, vanitymodel(d), server::privnamex(d->privilege, d->actortype, true), proj);
+    }
+
+    // queue every model name a wearer can be drawn with, so nobody joining mid-match loads one while being drawn;
+    // not every combination has a model, and those draw nothing
+    void vanitypreload(const char *mdl, bool hashead, const vector<const char *> &privs)
+    {
+        vector<int> heads;
+        if(hashead) { loopv(vanities) if(!vanities[i].type) heads.add(i); }
+        else heads.add(-1);
+
+        loopv(vanities)
+        {
+            if(!vanities[i].type && !hashead) continue;
+            int numheads = vanities[i].style&VANITYSTYLE_HEAD ? heads.length() : 1, numprivs = vanities[i].style&VANITYSTYLE_PRIV ? privs.length() : 1;
+            loopj(numheads) loopk(numprivs)
+            {
+                preloadmodel(vanityfile(i, heads[j], mdl, privs[k], false), true);
+                if(vanities[i].cond&6) preloadmodel(vanityfile(i, heads[j], mdl, privs[k], true), true);
+            }
+        }
+    }
+
+    void vanitypreload()
+    {
+        vector<const char *> privs, botprivs;
+        loopi(PRIV_LAST+1) loopj(2) privs.add(server::privnamex(i|(j ? int(PRIV_LOCAL) : 0), A_PLAYER, true));
+        botprivs.add(server::privnamex(PRIV_NONE, A_BOT, true));
+        privs.add(botprivs[0]);
+
+        loopi(PLAYERTYPES) vanitypreload(playertypes[i][5], actors[A_PLAYER].hashead, privs);
+        vanitypreload(actors[A_JANITOR].name, actors[A_JANITOR].hashead, botprivs);
+    }
+
     ICOMMAND(0, vanityfname, "i", (int *n), result(vanityfname(player1, *n, vanitybuild(player1), false)));
+    // the model a vanity is drawn with on a body such as male, female or janitor: on a player body with the player's own head and
+    // privilege, and on the janitor as the bots that are janitors wear it
+    static const char *vanitybodyfname(int n, const char *body)
+    {
+        if(!*body) return NULL;
+        bool janitor = !strcmp(body, actors[A_JANITOR].name);
+        int head = janitor && !actors[A_JANITOR].hashead ? -1 : vanitybuild(player1);
+        const char *priv = janitor ? server::privnamex(PRIV_NONE, A_BOT, true) : server::privnamex(player1->privilege, player1->actortype, true);
+        return vanityfile(n, head, body, priv, false);
+    }
+    ICOMMAND(0, vanitybodyfname, "is", (int *n, char *body), { const char *file = vanitybodyfname(*n, body); result(file ? file : ""); });
 
     bool vanitycheck(gameent *d)
     {
@@ -751,14 +798,22 @@ namespace game
         return true;
     }
 
+    // while emoting and blending back out the player's camera orbits them without turning them
+    bool emotecamera()
+    {
+        return focus == player1 && player1->emotebusy(lastmillis, G(emoteblendtime));
+    }
+
     bool thirdpersonview(bool viewonly, physent *d)
     {
         if(!gs_playing(gamestate)) return true;
         if(!d) d = focus;
         if(!viewonly && d->isnotalive()) return true;
+        if(d != player1 && tvmode()) return true; // SpecTV only shows players from outside
         if(player1->isediting()) return false;
         if(player1->iswatching() && d == player1) return false;
         if(d == focus && inzoom()) return false;
+        if(d == player1 && emotecamera()) return true;
         if(!(d != player1 ? followthirdperson : thirdperson)) return false;
         return true;
     }
@@ -768,7 +823,7 @@ namespace game
     int fov()
     {
         if(player1->isediting()) return editfov;
-        if(focus == player1 && player1->isspectator()) return specfov;
+        if((focus == player1 && player1->isspectator()) || tvmode()) return specfov;
         if(thirdpersonview(true)) return thirdpersonfov;
         return firstpersonfov;
     }
@@ -808,6 +863,16 @@ namespace game
         return false;
     }
     ICOMMANDV(0, inzoom, inzoom() ? 1 : 0);
+
+    bool aimteammate()
+    {
+        if(!m_team(gamemode, mutators)) return false;
+        vec pos = focus->headpos();
+        gameent *d = intersectclosest(pos, worldpos, focus);
+        return d && d->actortype < A_ENEMY && d->team == focus->team;
+    }
+    ICOMMANDV(0, aimteammate, aimteammate() ? 1 : 0);
+    ICOMMAND(0, aimdistance, "", (), floatret(focus->o.dist(worldpos) / 8.f));
 
     float zoomscale()
     {
@@ -866,6 +931,81 @@ namespace game
         swaypush.mul(pow(0.5f, curtime/25.0f));
     }
 
+    FVAR(IDF_PERSIST, playerjolthz, 1, 6, 20);
+    FVAR(IDF_PERSIST, playerjoltdamp, 0.1f, 0.5f, 1);
+    FVAR(IDF_PERSIST, playerjoltjump, 0, 0.4f, 1);
+    FVAR(IDF_PERSIST, playerjoltimpulse, 0, 0.6f, 1);
+    FVAR(IDF_PERSIST, playerjoltland, 0, 1, 1);
+    FVAR(IDF_PERSIST, playerjoltlandmin, 0, 20, FVAR_MAX); // landing speed below which there is no jolt
+    FVAR(IDF_PERSIST, playerjoltlandmax, 1, 250, FVAR_MAX); // landing speed of a full jolt
+    FVAR(IDF_PERSIST, playerjoltdamage, 0, 1, 1);
+    FVAR(IDF_PERSIST, playerjoltdamagemin, 0, 0.2f, 1);
+    VAR(IDF_PERSIST, playerjoltdamagemax, 1, 50, VAR_MAX); // damage of a full jolt
+    FVAR(IDF_PERSIST, playerjoltpush, 0, 1, 1);
+    FVAR(IDF_PERSIST, playerjoltpushmax, 1, 150, FVAR_MAX); // push speed of a full jolt, added to the jolt of any damage
+
+    #define JOLTVEL 1.8f // launch speed that peaks at a full jolt, in units of the spring's angular frequency
+    #define JOLTSTEPS 100 // longest frame simulated, in one millisecond steps
+
+    // jolts are short shoves of the viewed player's head, a damped spring in screen directions from -1 to 1 that gives the Visor jolt and Gun jolt
+    struct joltstate
+    {
+        vec2 pos, vel;
+        gameent *last;
+        int impulsetime[IM_T_MAX];
+
+        joltstate() { reset(); }
+
+        void reset(gameent *d = NULL)
+        {
+            pos = vel = vec2(0);
+            last = d;
+            loopi(IM_T_MAX) impulsetime[i] = d ? d->impulsetime[i] : 0;
+        }
+
+        // the head is pushed along dir, the visor lags against it on screen
+        void add(const vec &dir, float amount)
+        {
+            vec right(-cosf(last->yaw*RAD), -sinf(last->yaw*RAD), 0), forward(-sinf(last->yaw*RAD), cosf(last->yaw*RAD), 0);
+            vec2 push(-dir.dot(right), dir.z + fabs(dir.dot(forward)) * 0.3f);
+            float w = 2 * M_PI * playerjolthz, top = w * JOLTVEL;
+            vel.add(push.mul(amount * top));
+            vel.clamp(-top, top);
+        }
+
+        void update(gameent *d)
+        {
+            if(d != last) reset(d);
+            loopi(IM_T_MAX) if(d->impulsetime[i] != impulsetime[i])
+            {
+                impulsetime[i] = d->impulsetime[i];
+                if(impulsetime[i] && d->isalive()) add(i == IM_T_JUMP ? vec(0, 0, 1) : vec(d->vel).safenormalize(), i == IM_T_JUMP ? playerjoltjump : playerjoltimpulse);
+            }
+            if(curtime <= 0) return;
+
+            float w = 2 * M_PI * playerjolthz, z = playerjoltdamp, h = 0.001f;
+            loopi(min(curtime, JOLTSTEPS))
+            {
+                vel.sub(vec2(pos).mul(w * w).add(vec2(vel).mul(2 * z * w)).mul(h));
+                pos.add(vec2(vel).mul(h));
+            }
+            pos.clamp(-1, 1);
+        }
+    } jolts;
+
+    void jolt(gameent *d, const vec &dir, float amount)
+    {
+        if(d == focus && d == jolts.last) jolts.add(dir, amount);
+    }
+
+    void joltland(gameent *d, float speed)
+    {
+        if(speed > playerjoltlandmin && playerjoltlandmax > playerjoltlandmin)
+            jolt(d, vec(0, 0, 1), min((speed - playerjoltlandmin) / (playerjoltlandmax - playerjoltlandmin), 1.0f) * playerjoltland);
+    }
+
+    vec2 joltoffset() { return jolts.pos; }
+
     int errorchan = -1;
     void errorsnd(gameent *d)
     {
@@ -892,38 +1032,14 @@ namespace game
     {
         if(d)
         {
-            if(d->team >= T_ENEMY) return;
-            if(clear)
-            {
-                loopv(cameras)
-                {
-                    cament *c = cameras[i];
-                    if(c->player == d)
-                    {
-                        if(c->type == cament::PLAYER)
-                        {
-                            cameras.remove(i);
-                            delete c;
-                            for(int j = i+1; j < cameras.length(); j++) cameras[j]->cn--;
-                            if(i == lastcamcn)
-                            {
-                                lastcamcn = spectvcamera = -1;
-                                lastcamera = lasttvcam = lasttvchg = 0;
-                            }
-                        }
-                        else c->player = NULL;
-                    }
-                }
-                if(d == focus) resetfollow();
-            }
-            else if(!cameras.empty()) // otherwise cameras will be built by main loop
-                cameras.add(new cament(cameras.length(), cament::PLAYER, d->clientnum, d->center(), d));
+            if(d->team >= T_ENEMY || !clear) return;
+            spectv::removeplayer(d);
+            if(d == focus) resetfollow();
         }
         else
         {
-            cameras.deletecontents();
-            lastcamcn = spectvcamera = -1;
-            lastcamera = lasttvcam = lasttvchg = 0;
+            spectv::reset();
+            lastcamera = 0;
             resetfollow();
         }
     }
@@ -937,19 +1053,41 @@ namespace game
         return false;
     }
 
-    bool tvmode(bool check)
+    ICOMMANDV(0, tvmode, tvmode() ? 1 : 0);
+
+    #define SPECTV_DEATHVIEW 3000 // how long the death view shows before SpecTV takes over
+
+    bool tvmode()
     {
-        if(!check || !cameras.empty())
+        if(intermthresh() && intermmode) return true;
+        switch(player1->state)
         {
-            if(intermthresh() && intermmode) return true;
-            else switch(player1->state)
-            {
-                case CS_SPECTATOR: if(specmode) return true; break;
-                case CS_WAITING: if((waitmode && (!player1->lastdeath || lastmillis - player1->lastdeath >= 500))) return true; break;
-                default: break;
-            }
+            case CS_SPECTATOR: return specmode != 0;
+            case CS_WAITING: return waitmode && (!player1->lastdeath || lastmillis - player1->lastdeath >= 500);
+            case CS_DEAD: return waitmode && player1->lastdeath && lastmillis - player1->lastdeath >= SPECTV_DEATHVIEW; // after the death view, until they choose to respawn
+            default: break;
         }
         return false;
+    }
+
+    // whose side and rights decide what the view reveals: the player themselves in SpecTV or as a spectator, otherwise whoever they're following
+    gameent *viewer()
+    {
+        if(tvmode() || player1->isspectator()) return player1;
+        return focus;
+    }
+
+    // whether the viewer may see every player and item, as a spectator or editor may, not a player waiting to respawn
+    bool viewall()
+    {
+        gameent *v = viewer();
+        return v->isspectator() || v->isediting();
+    }
+
+    // personal audio cues (damage tones, critical health, reload) are only for a view that's the viewer's own
+    bool cuefocus(gameent *d)
+    {
+        return d == focus && d == viewer();
     }
 
     #define MODESWITCH(name) \
@@ -964,7 +1102,7 @@ namespace game
 
     void followswitch(int n, bool other)
     {
-        if(player1->isspectator() || (player1->state == CS_WAITING && (!player1->lastdeath || !deathbuttonmash || lastmillis-player1->lastdeath > deathbuttonmash)))
+        if(player1->isspectator() || (player1->state == CS_WAITING && (!player1->lastdeath || !deathbuttonmash || lastmillis-player1->lastdeath > deathbuttonmash)) || (player1->state == CS_DEAD && tvmode()))
         {
             bool istv = tvmode();
             int *f = istv ? &spectvfollow : &follow;
@@ -994,7 +1132,7 @@ namespace game
                 else
                 {
                     gameent *d = players[*f];
-                    if(!d || !allowspec(d, istv ? spectvdead : followdead)) addfollow
+                    if(!d || !allowspec(d, istv ? 0 : followdead)) addfollow
                     else
                     {
                         if(!istv)
@@ -1012,19 +1150,7 @@ namespace game
     }
     ICOMMAND(0, followdelta, "ii", (int *n, int *o), followswitch(*n != 0 ? *n : 1, *o != 0));
 
-    void spectvcamupdate()
-    {
-        while(spectvcamera < -1) spectvcamera += cameras.length() + 1;
-        while(spectvcamera >= cameras.length()) spectvcamera -= cameras.length() + 1;
-        if(spectvcamera >= 0 && !cameras.inrange(spectvcamera)) spectvcamera = -1;
-    }
-
-    void spectvswitch(int n)
-    {
-        spectvcamera += n;
-        spectvcamupdate();
-    }
-    ICOMMAND(0, spectvdelta, "i", (int *n), spectvswitch(*n != 0 ? *n : 1));
+    ICOMMAND(0, spectvdelta, "i", (int *n), followswitch(*n != 0 ? *n : 1));
 
     bool allowmove(physent *d)
     {
@@ -1051,6 +1177,58 @@ namespace game
             client::addmsg(N_TRYSPAWN, "ri", d->clientnum);
             d->respawned = lastmillis;
         }
+    }
+
+    void startemote(gameent *d, int emote)
+    {
+        int len = modelanimlength(playertypes[d->model%PLAYERTYPES][1], EMOTE_ANIM+emote, d, lastmillis);
+        d->setemote(emote, lastmillis, len > 0 ? len : EMOTE_LENGTH);
+    }
+
+    bool canemote(gameent *d)
+    {
+        if(!G(emoteallow) || d->actortype != A_PLAYER || d->state != CS_ALIVE) return false;
+        if(d->emotetime && lastmillis-d->emotetime < G(emotedelay)) return false;
+        if(d->physstate < PHYS_SLOPE || d->move || d->strafe || d->crouching()) return false;
+        if(isweap(d->weapselect) && lastmillis-d->weaptime[d->weapselect] < d->weapwait[d->weapselect]) return false;
+        loopi(AC_MAX) if(d->action[i]) return false;
+        return true;
+    }
+
+    void doemote(const char *name)
+    {
+        defformatstring(anim, "emote %s", name);
+        int emote = -1;
+        loopi(EMOTE_MAX) if(!strcmp(animnames[EMOTE_ANIM+i], anim))
+        {
+            emote = i;
+            break;
+        }
+        if(emote < 0)
+        {
+            conoutf(colourred, "Unknown emote: %s", name);
+            return;
+        }
+        if(!canemote(player1)) return;
+        startemote(player1, emote);
+        client::addmsg(N_EMOTE, "ri2", player1->clientnum, emote);
+    }
+    ICOMMAND(0, emote, "s", (char *s), doemote(s));
+    ICOMMAND(0, isemoting, "", (), intret(player1->emoting(lastmillis) ? 1 : 0));
+
+    // anything the player does ends their emote, which the others are told about
+    void checkemote(gameent *d)
+    {
+        if(!d->emoting(lastmillis)) return;
+        bool cancel = d->move || d->strafe || d->physstate < PHYS_SLOPE || d->lastpain > d->emotetime || (isweap(d->weapselect) && d->weaptime[d->weapselect] > d->emotetime);
+        if(!cancel) loopi(AC_MAX) if(d->action[i])
+        {
+            cancel = true;
+            break;
+        }
+        if(!cancel) return;
+        d->stopemote(lastmillis);
+        client::addmsg(N_EMOTE, "ri2", d->clientnum, -1);
     }
 
     void spawneffect(int type, const vec &pos, float radius, int colour, float size)
@@ -1134,8 +1312,8 @@ namespace game
         {
             vec center = d->center();
             emitsound(S_RESPAWN, getplayersoundpos(d), d);
-            spawneffect(PART_SPARK, center, d->height*0.5f, getcolour(d, playertoneprimary, playertoneprimarylevel, playertoneprimarymix), 0.5f);
-            spawneffect(PART_SPARK, center, d->height*0.5f, getcolour(d, playertonesecondary, playertonesecondarylevel, playertonesecondarymix), 0.5f);
+            spawneffect(PART_SPARK, center, d->height*0.5f, getcolour(d, playertonebody, playertonebodylevel, playertonebodymix), 0.5f);
+            spawneffect(PART_SPARK, center, d->height*0.5f, getcolour(d, playertoneaccent, playertoneaccentlevel, playertoneaccentmix), 0.5f);
             spawneffect(PART_SPARK, center, d->height*0.5f, getcolour(d, playertoneteam, playertoneteamlevel, playertoneteammix), 1);
             if(dynlighteffects) adddynlight(center, d->height*2, vec::fromcolor(getcolour(d, playertoneteam, playertoneteamlevel, playertoneteammix)).mul(2.f), 250, 250, L_NOSHADOW|L_NODYNSHADOW);
             if(entities::ents.inrange(ent) && entities::ents[ent]->type == PLAYERSTART) entities::execlink(d, ent, false);
@@ -1185,8 +1363,8 @@ namespace game
             }
             case 3: // worldcols
             {
-                if(index < 0 || index >= WORLDCOL_F_MAX) break;
-                return worldcols[index].tohexcolor();
+                if(index < 0 || index >= WORLDCOL_S_MAX) break;
+                return getworldcol(index).tohexcolor();
             }
             default: break;
         }
@@ -1203,10 +1381,20 @@ namespace game
         if(gver <= 244 && palette == 1 && index%(T_COUNT+2) > T_LAST)
             index = T_NEUTRAL; // remove kappa and sigma
 
-        if(gver <= 273 && palette == 2)
-        {
-            int weap = index % 13; // old W_MAX
-            if(weap >= 9) index++;
+        if(palette == 2)
+        { // weapon colours are the weapon, or the weapon plus W_MAX to always apply, so move both when weapons were inserted
+            static const struct { int gver, oldmax, from, count; } inserts[] = {
+                { 273, 13, 9, 1 },  // corroder after rifle
+                { 279, 14, 13, 3 }, // minigun, jetsaw and eclipse after rocket
+                { 282, 17, 10, 1 }  // trident after corroder
+            };
+            for(size_t i = 0; i < sizeof(inserts)/sizeof(inserts[0]); i++)
+            {
+                if(gver > inserts[i].gver || index < 0 || index >= inserts[i].oldmax*2) continue;
+                int weap = index%inserts[i].oldmax;
+                if(weap >= inserts[i].from) weap += inserts[i].count;
+                index = index >= inserts[i].oldmax ? weap+inserts[i].oldmax+inserts[i].count : weap;
+            }
         }
     }
 
@@ -1219,7 +1407,7 @@ namespace game
                 case DARK_GLOW: return darknessglow;
                 case DARK_SUN: return darknesssun;
                 case DARK_PART: return darknesspart;
-                case DARK_HALO: return darknesshalo;
+                case DARK_AURA: return darknessaura;
                 case DARK_UI: return darknessui;
                 default: break;
             }
@@ -1310,7 +1498,7 @@ namespace game
                 adddynlight(d->center(), d->height*intensity*pc, pulsecolour(d, PULSE_SHOCK, -1).mul(pc), 0, 0, L_NOSHADOW|L_NODYNSHADOW);
             }
 
-            if((d != focus ? prizeeffects : prizeeffectsself)&2 && d->isprize(focus) > 0)
+            if((d != focus ? prizeeffects : prizeeffectsself)&2 && d->isprize(viewer()) > 0)
                 adddynlight(d->center(), d->height * 2, pulsecolour(d, PULSE_PRIZE), 0, 0, L_NOSHADOW|L_NODYNSHADOW);
             else if(d->lasthacker >= 0) adddynlight(d->center(), d->height * 2, pulsecolour(d, PULSE_PRIZE), 0, 0, L_NOSHADOW|L_NODYNSHADOW);
         }
@@ -1355,7 +1543,11 @@ namespace game
             loopi(count) flashlighteffect(list[i]->owner);
             list.deletecontents();
         }
-        else hasspotlights = false;
+        else if(hasspotlights)
+        {
+            cleardeferredlightshaders(); // drops the spotlight rows the flashlights needed, as turning them on adds them
+            hasspotlights = false;
+        }
     }
 
     bool spotlights()
@@ -1435,6 +1627,75 @@ namespace game
         fx::createfx(underwater, &d->envfx).setentity(d).setparam(0, d->submerged).setcolor(bvec(getwatercolour(d->inmaterial&MATF_INDEX)));
     }
 
+    void moveeffect(gameent *d)
+    { // the loop an actor makes as it moves, a roller's rolling or a drone's hover, param 0 is its speed against its top speed
+        static fx::FxHandle rollfx = fx::getfxhandle("FX_ROLLER");
+        static fx::FxHandle hoverfx = fx::getfxhandle("FX_DRONE_HOVER");
+
+        fx::FxHandle *curfx = NULL;
+        switch(d->actortype)
+        {
+            case A_ROLLER: curfx = &rollfx; break;
+            case A_DRONE: curfx = &hoverfx; break;
+            default: return;
+        }
+
+        fx::createfx(*curfx, &d->movefx).setentity(d).setparam(0, clamp(d->vel.magnitude() / max(d->speed, 1.f), 0.f, 1.f));
+    }
+
+    float armprogress(gameent *d)
+    { // how far an armed kamikaze's fuse has run, or -1 when it isn't armed
+        int fuse = A(d->actortype, fuse);
+        if(d->lastarm <= 0 || fuse <= 0 || !d->isalive()) return -1;
+        return clamp(float(lastmillis - d->lastarm) / fuse, 0.f, 1.f);
+    }
+
+    float armflash(gameent *d)
+    { // how far the current flash of an armed kamikaze has run, 0 between flashes
+        if(armprogress(d) < 0 || !d->lastarmflash) return 0;
+        int len = A(d->actortype, fuseflashtime), elapsed = lastmillis - d->lastarmflash;
+        return elapsed < len ? elapsed / float(len) : 0.f;
+    }
+
+    void lockeffect(gameent *d)
+    { // the beam and rising tone of an actor warning its target, param 0 is how far the warning has run
+        if(!d->lockmillis) return;
+        int delay = A(d->actortype, lockdelay), elapsed = lastmillis - d->lockmillis;
+        if(delay <= 0 || elapsed >= delay) return;
+        gameent *t = getclient(d->locktarget);
+        if(!t || !t->isalive()) return;
+
+        static fx::FxHandle lockfx = fx::getfxhandle("FX_DRONE_LOCK");
+        fx::createfx(lockfx, &d->lockfx)
+            .setfrom(d->muzzletag(d->weapselect))
+            .setto(t->center())
+            .setcolor(bvec(getcolour(d)))
+            .setentity(d)
+            .setparam(0, elapsed / float(delay));
+    }
+
+    void armeffect(gameent *d)
+    { // flash and beep faster as the fuse runs out, the glow in getplayermaterials follows the same flash
+        float progress = armprogress(d);
+        if(progress < 0)
+        {
+            d->lastarmflash = 0;
+            if(d->armfx) fx::stopfx(d->armfx);
+            return;
+        }
+
+        int slow = A(d->actortype, fusepulseslow), fast = A(d->actortype, fusepulsefast), interval = int(slow + (fast - slow) * progress);
+        if(!d->lastarmflash || lastmillis - d->lastarmflash >= interval)
+        {
+            d->lastarmflash = max(lastmillis, 1);
+            static fx::FxHandle beepfx = fx::getfxhandle("FX_ROLLER_ARMED_BEEP");
+            fx::createfx(beepfx).setentity(d);
+        }
+
+        static fx::FxHandle armfx = fx::getfxhandle("FX_ROLLER_ARMED");
+        fx::createfx(armfx, &d->armfx).setentity(d).setparam(0, progress).setparam(1, armflash(d));
+    }
+
     void setmode(int nmode, int nmuts) { modecheck(nextmode = nmode, nextmuts = nmuts); }
     ICOMMAND(0, mode, "ii", (int *val, int *mut), setmode(*val, *mut));
 
@@ -1454,7 +1715,7 @@ namespace game
                 if(liquid && (!onfloor || rnd(4))) sound = S_SWIMSTEP;
                 else sound = curfoot ? S_FOOTSTEP_L : S_FOOTSTEP_R;
 
-                float amt = clamp(mag/n, 0.f, 1.f)*(d != focus ? footstepsoundlevel : footstepsoundfocus);
+                float amt = clamp(mag/n, 0.f, 1.f)*(cuefocus(d) ? footstepsoundfocus : footstepsoundlevel);
                 if(onfloor && !d->sprinting()) amt *= d->running() ? footstepsoundmedium : footstepsoundlight;
                 float gain = clamp(amt*footstepsoundmaxgain, footstepsoundmingain, footstepsoundmaxgain);
                 emitsound(sound, d->gettag(TAG_TOE+curfoot), d, &d->sschan[curfoot], d != focus ? 0 : SND_PRIORITY, gain, 1, footstepsoundrolloff > 0 ? footstepsoundrolloff : -1.f, footstepsoundrefdist > 0 ? footstepsoundrefdist : -1.f);;
@@ -1550,6 +1811,9 @@ namespace game
             if(physics::movepitch(d, true) || d->hasparkour() || d->impulseeffect() || d->sprinting()) impulseeffect(d, 1.f, 1);
 
             enveffect(d);
+            moveeffect(d);
+            armeffect(d);
+            lockeffect(d);
         }
         else
         {
@@ -1619,7 +1883,7 @@ namespace game
                 emitsound(WSNDFE(d->weapselect, secondary), weapons::getweapsoundpos(d, d->getmuzzle()), d, &d->wschan[WS_END_CHAN]);
             }
 
-            if(d->weapselect < W_ALL && d->weapstate[d->weapselect] != W_S_RELOAD && prevstate == W_S_RELOAD && playreloadnotify&(d == focus ? 1 : 2) && (d->weapammo[d->weapselect][W_A_CLIP] >= W(d->weapselect, ammoclip) || playreloadnotify&(d == focus ? 4 : 8)) && reloadnotifygain > 0)
+            if(d->weapselect < W_ALL && d->weapstate[d->weapselect] != W_S_RELOAD && prevstate == W_S_RELOAD && playreloadnotify&(cuefocus(d) ? 1 : 2) && (d->weapammo[d->weapselect][W_A_CLIP] >= W(d->weapselect, ammoclip) || playreloadnotify&(cuefocus(d) ? 4 : 8)) && reloadnotifygain > 0)
                     emitsound(WSND(d->weapselect, S_W_NOTIFY), weapons::getweapsoundpos(d, TAG_ORIGIN), d, &d->wschan[WS_MAIN_CHAN], 0, reloadnotifygain);
 
             if(d->weapstate[d->weapselect] == W_S_POWER || d->weapstate[d->weapselect] == W_S_ZOOM)
@@ -1671,7 +1935,7 @@ namespace game
         if(gs_playing(gamestate) && d->isalive() && actors[d->actortype].steps)
         {
             int curfoot = d->curfoot();
-            bool hassound = footstepsounds&(d != focus ? 2 : 1);
+            bool hassound = footstepsounds&(cuefocus(d) ? 1 : 2);
             if(!hassound) loopi(2) if(d->sschan[i] >= 0)
             {
                 if(issound(d->sschan[i])) soundsources[d->sschan[i]].clear();
@@ -1722,9 +1986,9 @@ namespace game
             }
         }
 
-        if((d != focus ? prizeeffects : prizeeffectsself)&1 && d->isprize(focus))
+        if((cuefocus(d) ? prizeeffectsself : prizeeffects)&1 && d->isprize(viewer()))
         {
-            float gain = d != focus ? (d->actortype == A_JANITOR ? prizeloopjanitor : prizeloopplayer) : prizeloopself;
+            float gain = cuefocus(d) ? prizeloopself : (d->actortype == A_JANITOR ? prizeloopjanitor : prizeloopplayer);
             if(!issound(d->plchan[PLCHAN_ALERT]))
                 emitsound(S_PRIZELOOP, getplayersoundpos(d), d, &d->plchan[PLCHAN_ALERT], SND_LOOP|SND_PRIORITY, gain);
             else soundsources[d->plchan[PLCHAN_ALERT]].gain = gain;
@@ -1814,7 +2078,7 @@ namespace game
         return false;
     }
 
-    VAR(IDF_READONLY, lastdamagetick, 0, 0, INT_MAX);
+    VAR(IDF_READONLY, lasthitmarker, 0, 0, INT_MAX);
     static int damagemergeseqid = 0;
 
     struct damagemerge
@@ -1851,12 +2115,12 @@ namespace game
 
         void effect()
         {
-            if(playdamagetones && from == focus && (damagetoneself || to != focus))
+            if(playdamagetones && cuefocus(from) && (damagetoneself || to != focus))
             {
                 int snd = -1;
                 float gain = damagetonegain;
 
-                if(m_team(gamemode, mutators) && from == focus && to->team == from->team && from != to)
+                if(m_team(gamemode, mutators) && to->team == from->team && from != to)
                 {
                     snd = S_ALARM;
                     gain = damagetonealarm;
@@ -1882,8 +2146,8 @@ namespace game
 
             if(from == player1 && from != to && type == HURT)
             {
-                lastdamagetick = lastmillis;
-                if(playdamageticks) emitsound(S_DAMAGE_TICK, getplayersoundpos(from), from);
+                lasthitmarker = lastmillis;
+                if(playhitmarkers) emitsound(S_DAMAGE_TICK, getplayersoundpos(from), from);
             }
 
             ready = totalmillis;
@@ -2005,40 +2269,6 @@ namespace game
         return count;
     }
 
-    float damagescale(dynent *d, int delay)
-    {
-        if(!delay || !gameent::is(d) || d->isobserver()) return 0.0f;
-
-        checkdamagemerges();
-
-        float amt = 0.0f;
-        gameent *e = (gameent *)d;
-        int spawnhealth = e->gethealth(gamemode, mutators);
-        loopv(damagemerges)
-        {
-            damagemerge &m = damagemerges[i];
-            if(d != m.to || m.amt <= 0) continue;
-
-            int offset = totalmillis - m.millis;
-            if(offset >= delay) continue;
-            amt += m.amt / float(spawnhealth) * (1.0f - clamp(offset / float(delay), 0.0f, 1.0f));
-        }
-
-        return clamp(amt, 0.0f, 1.0f);
-    }
-
-    float criticalscale(dynent *d)
-    {
-        if(!gameent::is(d) || d->isobserver()) return 0.0f;
-
-        if(d->isnotalive()) return 1.0f;
-
-        gameent *e = (gameent *)d;
-        int spawnhealth = e->gethealth(gamemode, mutators);
-        float crithealth = spawnhealth * damagecritical;
-        return crithealth < spawnhealth && e->health <= crithealth ? 1.0f - e->health / crithealth : 0.0f;
-    }
-
     ICOMMAND(0, getdamages, "", (), checkdamagemerges(); intret(damagemerges.length()));
     ICOMMAND(0, getdamagefrom, "b", (int *n), checkdamagemerges(); intret(damagemerges.inrange(*n) ? damagemerges[*n].from->clientnum : -1));
     ICOMMAND(0, getdamageclient, "b", (int *n), checkdamagemerges(); intret(damagemerges.inrange(*n) ? damagemerges[*n].to->clientnum : -1));
@@ -2097,6 +2327,98 @@ namespace game
     LOOPDAMAGE(,loopcsv);
     LOOPDAMAGE(rev,loopcsvrev);
 
+    // Damage indicators: where another player's hits on each player came from, kept apart from damagemerge's tone and marker timings
+    VARR(damagedirmax, 16); // per player, the newest are kept
+    VAR(IDF_PERSIST, huddamagehold, 0, 800, VAR_MAX); // time a Damage indicator stays at full strength before fading
+    VAR(IDF_PERSIST, huddamagetime, 1, 2000, VAR_MAX); // time until a Damage indicator has faded out
+
+    struct damagedirstate
+    {
+        struct damagedir
+        {
+            gameent *to, *from;
+            vec origin;
+            int millis;
+            float amt;
+        };
+
+        vector<damagedir> dirs; // oldest first
+
+        void flush()
+        {
+            loopv(dirs) if(totalmillis - dirs[i].millis >= max(huddamagetime, huddamagehold)) dirs.remove(i--);
+        }
+
+        void add(gameent *d, gameent *v, int damage)
+        {
+            flush();
+            float amt = damage / float(max(d->gethealth(gamemode, mutators), 1));
+            int count = 0;
+            loopvrev(dirs)
+            {
+                damagedir &m = dirs[i];
+                if(m.to != d) continue;
+                if(m.from == v)
+                {
+                    amt += m.amt;
+                    dirs.remove(i);
+                    continue;
+                }
+                if(++count >= damagedirmax) dirs.remove(i);
+            }
+            damagedir &m = dirs.add();
+            m.to = d;
+            m.from = v;
+            m.origin = v->center();
+            m.millis = totalmillis ? totalmillis : 1;
+            m.amt = min(amt, 1.0f);
+        }
+
+        void remove(gameent *d)
+        {
+            loopvrev(dirs) if(dirs[i].to == d || dirs[i].from == d) dirs.remove(i);
+        }
+
+        void clear() { dirs.setsize(0); }
+
+        damagedir *get(int n) // the nth newest on the focused player
+        {
+            flush();
+            loopvrev(dirs)
+            {
+                if(dirs[i].to != focus) continue;
+                if(!n--) return &dirs[i];
+            }
+            return NULL;
+        }
+
+        int count()
+        {
+            flush();
+            int num = 0;
+            loopv(dirs) if(dirs[i].to == focus) num++;
+            return min(num, damagedirmax);
+        }
+    } damagedirs;
+
+    ICOMMAND(0, getdamagedirs, "", (), intret(damagedirs.count()));
+
+    // the nth newest Damage indicator on the focused player: turns anticlockwise from straight ahead, pitch in degrees, strength, fade and attacker
+    void getdamagedir(int n)
+    {
+        damagedirstate::damagedir *m = damagedirs.get(n);
+        if(!m) return;
+        vec dir = vec(m->origin).sub(camera1->o);
+        float yaw = 0, pitch = 0;
+        vectoyawpitch(dir, yaw, pitch);
+        float turn = (camera1->yaw - yaw) / 360.0f, offset = totalmillis - m->millis,
+              fade = 1.0f - clamp((offset - huddamagehold) / float(max(huddamagetime - huddamagehold, 1)), 0.0f, 1.0f);
+        turn -= floorf(turn);
+        defformatstring(output, "%s %s %s %s %d", floatstr(turn), floatstr(pitch - camera1->pitch), floatstr(m->amt), floatstr(fade), m->from->clientnum);
+        result(output);
+    }
+    ICOMMAND(0, getdamagedir, "i", (int *n), getdamagedir(*n));
+
     void hiteffect(int weap, int flags, int fromweap, int fromflags, int damage, gameent *d, gameent *v, vec &dir, vec &vel, float dist, bool local)
     {
         bool burnfunc = burn(d, weap, flags), bleedfunc = bleed(d, weap, flags), shockfunc = shock(d, weap, flags), corrodefunc = corrode(d, weap, flags), material = flags&HIT_MATERIAL;
@@ -2121,6 +2443,7 @@ namespace game
                 else if(shockfunc) damagetype = damagemerge::SHOCK;
                 else if(corrodefunc) damagetype = damagemerge::CORRODE;
                 pushdamagemerge(d, v, damagetype, weap, flags, fromweap, fromflags, damage, damagemergedelay, damagemergetime, damagemergecombine);
+                if(!material && damagetype == damagemerge::HURT && d != v) damagedirs.add(d, v, damage);
 
                 if(!material && damagetype == damagemerge::HURT)
                 {
@@ -2179,6 +2502,7 @@ namespace game
                     if(WF(WK(flags), weap, hitpush, WS(flags)) != 0 || WF(WK(flags), weap, hitvel, WS(flags)) != 0)
                     {
                         float amt = scale;
+                        vec pushed(0, 0, 0);
                         bool doquake = hitdealt(flags) && damage > 0;
                         if(d == v)
                         {
@@ -2204,6 +2528,7 @@ namespace game
                                 float extra = flags&HIT_WAVE || !hitdealt(flags) ? gladiatorextrawavepushscale : (d->health <= 0 ? gladiatorextradeadpushscale : gladiatorextrahitpushscale);
                                 modify *= d->gethealth(gamemode, mutators)/max(d->health, 1)*extra;
                             }
+                            pushed.add(vec(dir).mul(hit*modify));
                             d->vel.add(vec(dir).mul(hit*modify));
                             if(doquake) d->quake = min(d->quake+max(int(hit), 1), quakelimit);
                         }
@@ -2218,9 +2543,13 @@ namespace game
                                 float extra = flags&HIT_WAVE || !hitdealt(flags) ? gladiatorextrawavevelscale : (d->health <= 0 ? gladiatorextradeadvelscale : gladiatorextrahitvelscale);
                                 modify *= d->gethealth(gamemode, mutators)/max(d->health, 1)*extra;
                             }
+                            pushed.add(vec(vel).mul(hit*modify));
                             d->vel.add(vec(vel).mul(hit*modify));
                             if(doquake) d->quake = min(d->quake+max(int(hit), 1), quakelimit);
                         }
+
+                        float pushspeed = pushed.magnitude();
+                        if(pushspeed > 0) jolt(d, pushed.div(pushspeed), min(pushspeed / playerjoltpushmax, 1.0f) * playerjoltpush);
                     }
                 }
             }
@@ -2234,7 +2563,7 @@ namespace game
         if(!gs_playing(gamestate) || !d->isalive()) return;
         if(hitdealt(flags))
         {
-            if(!m_insta(gamemode, mutators) && damagecritical > 0 && damagecriticalsound&(d == focus ? 1 : 2))
+            if(!m_insta(gamemode, mutators) && damagecritical > 0 && damagecriticalsound&(cuefocus(d) ? 1 : 2))
             {
                 int hp = d->gethealth(gamemode, mutators), crit = int(hp*damagecritical);
                 if(d->health > crit && health <= crit) emitsound(S_CRITICAL, getplayersoundpos(d), d);
@@ -2245,6 +2574,8 @@ namespace game
                 d->lastregen = d->lastregenamt = 0;
                 d->lastpain = lastmillis;
                 v->totaldamage += damage;
+                spectv::damaged(d, v, damage);
+                jolt(d, dir, clamp(damage / float(playerjoltdamagemax), playerjoltdamagemin, 1.0f) * playerjoltdamage);
             }
         }
         hiteffect(weap, flags, fromweap, fromflags, damage, d, v, dir, vel, dist, v == player1 || v->ai);
@@ -2269,15 +2600,16 @@ namespace game
         return vec(*tag).add(vec(d->yaw * RAD, 0.f).mul(vec(p.x, p.y, 0.f).mul(d->radius))).addz(p.z * d->zradius);
     }
 
-    void spawngibs(int weap, int flags, int damage, gameent *d, gameent *v, vector<gameent *> &assist, int style, int material)
+    // what: 1 vanities, 2 body pieces, gibs and debris, 4 carried items; force drops every matching vanity, past the chance, distance and limit
+    void spawngibs(int weap, int flags, int damage, gameent *d, gameent *v, vector<gameent *> &assist, int style, int material, int what = 7, bool force = false)
     {
-        if(giblimit)
+        if(giblimit || force)
         {
             int gibcount = 0, missed = 0;
-            if(gibchancevanity && (d->headless || d->obliterated))
+            if(what&1 && (gibchancevanity || force) && (d->headless || d->obliterated))
             {
                 int head = vanitybuild(d), found[VANITYMAX] = {0};
-                bool check = vanitycheck(d);
+                bool check = force ? vanitymodels != 0 : vanitycheck(d);
                 loopvk(d->vitems)
                 {
                     int n = d->vitems[k];
@@ -2287,7 +2619,7 @@ namespace game
                     found[vanities[n].type]++;
 
                     if(!(vanities[n].cond&(d->obliterated ? 4 : 2))) continue;
-                    if(vanities[n].type ? !check || rnd(101) > gibchancevanity : !actors[d->actortype].hashead)
+                    if(vanities[n].type ? !check || (!force && rnd(101) > gibchancevanity) : !actors[d->actortype].hashead)
                     {
                         missed++;
                         continue;
@@ -2319,11 +2651,11 @@ namespace game
 
                     projs::create(pos, vec(pos).addz(rnd(d->obliterated ? 64 : 8)), true, d, PROJ_VANITY, weap, flags, rnd(gibfade) + gibfade, 0, 0, rnd(50) + 10, -1, n, head);
 
-                    if(++gibcount >= giblimit) return;
+                    if(!force && ++gibcount >= giblimit) return;
                 }
             }
 
-            if(gibchancepieces)
+            if(what&2 && giblimit && gibchancepieces)
             {
                 if(d->obliterated && actors[d->actortype].parts)
                 {
@@ -2358,7 +2690,7 @@ namespace game
             }
         }
 
-        if(gibchancecollects)
+        if(what&4 && gibchancecollects)
         {
             int count = 0, limit = max(giblimit, 5);
 
@@ -2384,6 +2716,40 @@ namespace game
         }
     }
 
+    // throws a death's gibs from a player locally without killing them, to test how vanities come off
+    void gibtest(int style, int what, int cn)
+    {
+        if(style < 1 || style > 3)
+        {
+            conoutf(colourred, "Error: gibtest style must be 1 (decapitation), 2 (obliteration) or 3 (both)");
+            return;
+        }
+        gameent *d = cn == INT_MIN ? focus : getclient(cn);
+        if(!d || d->isspectator())
+        {
+            conoutf(colourred, "Error: gibtest needs a player who isn't spectating");
+            return;
+        }
+
+        bool obliterated = d->obliterated, headless = d->headless;
+        static vector<gameent::collectlist> collects;
+        collects.setsize(0);
+        collects.put(d->collects.getbuf(), d->collects.length());
+
+        d->obliterated = (style&2) != 0;
+        d->headless = (style&1) != 0;
+        static vector<gameent *> assist;
+        assist.setsize(0);
+        // HIT_JANITOR keeps the pieces from being junk a janitor collects toward a prize
+        spawngibs(-1, HIT_JANITOR, d->gethealth(gamemode, mutators), d, d, assist, d->obliterated ? FRAG_OBLITERATE : FRAG_HEADSHOT, 0, what == INT_MIN ? 1 : what, true);
+
+        d->obliterated = obliterated;
+        d->headless = headless;
+        d->collects.setsize(0);
+        d->collects.put(collects.getbuf(), collects.length());
+    }
+    ICOMMAND(0, gibtest, "ibb", (int *style, int *what, int *cn), gibtest(*style, *what, *cn));
+
     void killed(int weap, int flags, int fromweap, int fromflags, int damage, gameent *d, gameent *v, vector<gameent *> &assist, int style, int material)
     {
         d->lastregen = d->lastregenamt = 0;
@@ -2391,6 +2757,7 @@ namespace game
         d->state = CS_DEAD;
         d->obliterated = (style&FRAG_OBLITERATE) != 0 || (flags&HIT_PRIZE) != 0;
         d->headless = (style&FRAG_HEADSHOT) != 0;
+        spectv::killed(d, v);
 
         bool burnfunc = burn(d, weap, flags), bleedfunc = bleed(d, weap, flags), shockfunc = shock(d, weap, flags), corrodefunc = corrode(d, weap, flags);
         int curmat = material&MATF_VOLUME;
@@ -2631,12 +2998,18 @@ namespace game
         {
             stringz(formattedreason);
             stringz(ipaddr);
-            if(reason >= 0) formatstring(formattedreason, " (%s)", disc_reasons[reason]);
+            if(reason > DISC_NONE && reason < DISC_NUM) formatstring(formattedreason, " (%s)", disc_reasons[reason]); // a plain quit has none, as on the Event feed
             if(client::showpresencehostinfo && client::haspriv(player1, G(iphostlock))) formatstring(ipaddr, " (%s)", d->hostip);
             if(d->actortype == A_PLAYER)
             {
                 int amt = client::otherclients(); // not including self to disclude this player
-                client::echomsg(colourorange, "%s%s left the game%s (%d %s)", colourname(d), ipaddr, formattedreason, amt, amt != 1 ? "players" : "player");
+                stringz(standing); // as their join had it
+                if((d->privilege&PRIV_TYPE) > PRIV_NONE)
+                {
+                    if(d->handle[0]) formatstring(standing, " (\fs\fy%s\fS: \fs\fc%s\fS)", server::privname(d->privilege), d->handle);
+                    else formatstring(standing, " (\fs\fy%s\fS)", server::privname(d->privilege));
+                }
+                client::echomsg(colourorange, "%s%s left the game%s%s (%d %s)", colourname(d), ipaddr, standing, formattedreason, amt, amt != 1 ? "players" : "player");
             }
             else if(d->actortype == A_BOT && ai::showaiinfo)
                 client::echomsg(colourorange, "%s was removed from the game%s", colourname(d), formattedreason);
@@ -2648,12 +3021,9 @@ namespace game
             e->dominator.removeobj(d);
             if(e->lastattacker == cn) e->lastattacker = -1;
             if(e->lasthacker == cn) e->lasthacker = -1;
-            if(e->ai) loopvj(e->ai->state)
-            {
-                if(e->ai->state[j].owner == cn) e->ai->state[j].owner = -1;
-                if(e->ai->state[j].targtype == ai::AI_T_ACTOR && e->ai->state[j].target == cn) e->ai->state.remove(j--);
-            }
+            if(e->ai) loopvj(e->ai->state) if(e->ai->state[j].owner == cn) e->ai->state[j].owner = -1;
         }
+        ai::leftplay(d);
         specreset(d, true);
         waiting.removeobj(d);
         gamelog::removeclient(d);
@@ -2661,6 +3031,7 @@ namespace game
         hud::removeplayer(d);
         projs::removeplayer(d);
         removedamagemerges(d);
+        damagedirs.remove(d);
         if(m_capture(gamemode)) capture::removeplayer(d);
         else if(m_defend(gamemode)) defend::removeplayer(d);
         else if(m_bomber(gamemode)) bomber::removeplayer(d);
@@ -2677,6 +3048,7 @@ namespace game
         weapons::preload();
         projs::preload();
         loopv(mixers) loopj(2) mixers[i].loadtex(j!=0);
+        vanitypreload();
         if(m_edit(gamemode) || m_capture(gamemode)) capture::preload();
         if(m_edit(gamemode) || m_defend(gamemode)) defend::preload();
         if(m_edit(gamemode) || m_bomber(gamemode)) bomber::preload();
@@ -2712,6 +3084,12 @@ namespace game
             int r = rnd(mixers.length());
             if(mixers.inrange(r)) setsvar("playermixer", mixers[r].id, true);
         }
+        else if(*player1->mixer)
+        {   // one that was removed goes back to the default
+            int n = mixerresolve(player1->mixer);
+            if(n < 0) setsvar("playermixer", "default", true);
+            else if(strcmp(mixers[n].id, player1->mixer)) setsvar("playermixer", mixers[n].id, true);
+        }
 
         checklights(true);
         ai::startmap(empty);
@@ -2722,6 +3100,7 @@ namespace game
         }
         specreset();
         removedamagemergeall();
+        damagedirs.clear();
         projs::reset();
         physics::reset();
         resetworld();
@@ -2790,10 +3169,33 @@ namespace game
         return NULL;
     }
 
+    // what a dynent counts as when it touches a texture with a touch texture, or 0 for nothing, and which way the surface it
+    // rests on lies, below it unless it is stuck to a wall
+    int touchtexkind(dynent *d, vec &rest)
+    {
+        rest = vec(0, 0, -1);
+        if(gameent::is(d)) return d->state == CS_ALIVE ? TOUCHTEX_ALIVE : (d->state == CS_DEAD ? TOUCHTEX_DEAD : 0);
+        if(!projent::is(d)) return 0;
+        projent &proj = *(projent *)d;
+        if(proj.stuck && !proj.stick && !proj.sticknrm.iszero()) rest = vec(proj.sticknrm).neg();
+        switch(proj.projtype)
+        {
+            case PROJ_SHOT: case PROJ_DEBRIS: case PROJ_EJECT: return TOUCHTEX_SHOT;
+            case PROJ_ENTITY: case PROJ_AFFINITY: return TOUCHTEX_ITEM;
+            case PROJ_GIB: case PROJ_VANITY: case PROJ_PIECE: return TOUCHTEX_DEAD;
+        }
+        return 0;
+    }
+
     dynent *focusedent(bool force)
     {
         if(force) return player1;
         return focus;
+    }
+
+    vec listenervel()
+    {
+        return tvmode() ? spectv::camvel() : focus->vel; // a SpecTV shot moves apart from the Subject
     }
 
     bool duplicatename(const char *name, int clientnum)
@@ -2839,33 +3241,13 @@ namespace game
 
     int findcolour(gameent *d, int comb, bool tone, float level, float mix)
     {
-        if(prizeeffects&4 && (d != focus || prizeeffects&8) && d != previewent && d->isprize(focus) && (tone || d->actortype == A_JANITOR))
+        if(prizeeffects&4 && (d != focus || prizeeffects&8) && d != previewent && d->isprize(viewer()) && (tone || d->actortype == A_JANITOR))
             return pulsehexcol(tone ? PULSE_READY : PULSE_PRIZE);
 
         if(d->lasthacker >= 0) return pulsehexcol(PULSE_ALERT);
         
         int col = d->colours[comb ? 1 : 0];
-        switch(comb)
-        {
-            case 2:
-            {
-                if(playertonecombine > 0)
-                {
-                    int r1 = (col>>16), g1 = ((col>>8) & 0xFF), b1 = (col & 0xFF),
-                        r2 = (d->colours[0]>>16), g2 = ((d->colours[0]>>8) & 0xFF), b2 = (d->colours[0] & 0xFF),
-                        r3 = clamp(int((r1 * (1 - playertonecombine)) + (r2 * playertonecombine)), 0, 255),
-                        g3 = clamp(int((g1 * (1 - playertonecombine)) + (g2 * playertonecombine)), 0, 255),
-                        b3 = clamp(int((b1 * (1 - playertonecombine)) + (b2 * playertonecombine)), 0, 255);
-                    col = (r3<<16) | (g3<<8) | b3;
-                    break;
-                }
-
-                col = d->colours[0];
-                break;
-            }
-            case 1: col = d->colours[1]; break;
-            case 0: default: break;
-        }
+        if(comb == 2) col = ((col>>1)&0x7F7F7F) + ((d->colours[0]>>1)&0x7F7F7F); // half body, half accent
 
         return findcolour(d->team, col, d->weapselect, tone, level, mix);
     }
@@ -2875,19 +3257,19 @@ namespace game
         switch(type)
         {
             case CTONE_TEAM: return findcolour(d, 0, false, level, 0); break;
-            case CTONE_PRIMARY: return findcolour(d, 0, true, level, 0); break;
-            case CTONE_SECONDARY: return findcolour(d, 1, true, level, 0); break;
+            case CTONE_BODY: return findcolour(d, 0, true, level, 0); break;
+            case CTONE_ACCENT: return findcolour(d, 1, true, level, 0); break;
             case CTONE_COMBINED: return findcolour(d, 2, true, level, 0); break;
-            case CTONE_PRIMARY_TEAM: return findcolour(d, 0, d->team == T_NEUTRAL, level, 0); break;
-            case CTONE_PRIMARY_ALONE: return findcolour(d, 0, d->team != T_NEUTRAL, level, 0); break;
-            case CTONE_PRIMARY_MIX: return findcolour(d, 0, true, level, mix); break;
-            case CTONE_PRIMARY_TEAM_MIX: return findcolour(d, 0, true, level, d->team != T_NEUTRAL ? mix : 0.f); break;
-            case CTONE_PRIMARY_ALONE_MIX: return findcolour(d, 0, true, level, d->team == T_NEUTRAL ? mix : 0.f); break;
-            case CTONE_SECONDARY_TEAM: return findcolour(d, 1, d->team == T_NEUTRAL, level, 0); break;
-            case CTONE_SECONDARY_ALONE: return findcolour(d, 1, d->team != T_NEUTRAL, level, 0); break;
-            case CTONE_SECONDARY_MIX: return findcolour(d, 1, true, level, mix); break;
-            case CTONE_SECONDARY_TEAM_MIX: return findcolour(d, 1, true, level, d->team != T_NEUTRAL ? mix : 0.f); break;
-            case CTONE_SECONDARY_ALONE_MIX: return findcolour(d, 1, true, level, d->team == T_NEUTRAL ? mix : 0.f); break;
+            case CTONE_BODY_TEAM: return findcolour(d, 0, d->team == T_NEUTRAL, level, 0); break;
+            case CTONE_BODY_ALONE: return findcolour(d, 0, d->team != T_NEUTRAL, level, 0); break;
+            case CTONE_BODY_MIX: return findcolour(d, 0, true, level, mix); break;
+            case CTONE_BODY_TEAM_MIX: return findcolour(d, 0, true, level, d->team != T_NEUTRAL ? mix : 0.f); break;
+            case CTONE_BODY_ALONE_MIX: return findcolour(d, 0, true, level, d->team == T_NEUTRAL ? mix : 0.f); break;
+            case CTONE_ACCENT_TEAM: return findcolour(d, 1, d->team == T_NEUTRAL, level, 0); break;
+            case CTONE_ACCENT_ALONE: return findcolour(d, 1, d->team != T_NEUTRAL, level, 0); break;
+            case CTONE_ACCENT_MIX: return findcolour(d, 1, true, level, mix); break;
+            case CTONE_ACCENT_TEAM_MIX: return findcolour(d, 1, true, level, d->team != T_NEUTRAL ? mix : 0.f); break;
+            case CTONE_ACCENT_ALONE_MIX: return findcolour(d, 1, true, level, d->team == T_NEUTRAL ? mix : 0.f); break;
             case CTONE_COMBINED_TEAM: return findcolour(d, 2, d->team == T_NEUTRAL, level, 0); break;
             case CTONE_COMBINED_ALONE: return findcolour(d, 2, d->team != T_NEUTRAL, level, 0); break;
             case CTONE_COMBINED_MIX: return findcolour(d, 2, true, level, mix); break;
@@ -2919,7 +3301,7 @@ namespace game
         }
         if(colour&2)
         {
-            formatstring(colortmp, "\f[%d]", TEAM(team, colour));
+            formatstring(colortmp, "\f[%d]", textcolour(TEAM(team, colour)));
             concatstring(colored, colortmp);
         }
         concatstring(colored, name);
@@ -2949,11 +3331,11 @@ namespace game
 
     const char *colourteam(int team, const char *icon)
     {
-        if(team < 0 || team > T_MAX) team = T_NEUTRAL;
+        if(team < 0 || team >= T_MAX) team = T_NEUTRAL;
         static string teamed;
         teamed[0] = '\0';
         concatstring(teamed, "\fs");
-        concformatstring(teamed, "\f[%d]", TEAM(team, colour));
+        concformatstring(teamed, "\f[%d]", textcolour(TEAM(team, colour)));
         if(icon != NULL) concformatstring(teamed, "\f($%s)", icon && *icon ? icon : teamtexnamex(team));
         concatstring(teamed, TEAM(team, name));
         concatstring(teamed, "\fS");
@@ -2962,6 +3344,7 @@ namespace game
 
     ICOMMAND(0, getteamname, "ibs", (int *team, int *fmt, char *icon), result(*team >= 0 && *team < T_MAX ? (*fmt ? colourteam(*team, icon && *icon ? icon : NULL) : TEAM(*team, name)) : ""));
     ICOMMAND(0, getteamcolour, "i", (int *team), intret(*team >= 0 && *team < T_MAX ? TEAM(*team, colour) : 0));
+    ICOMMAND(0, getteamtextcolour, "i", (int *team), intret(*team >= 0 && *team < T_MAX ? textcolour(TEAM(*team, colour)) : 0));
 
     void suicide(gameent *d, int flags)
     {
@@ -2974,6 +3357,78 @@ namespace game
         d->suicided = lastmillis;
     }
     ICOMMAND(0, suicide, "",  (), { suicide(player1); });
+
+    void evadeeffect(gameent *d)
+    {
+        static fx::FxHandle evadefx = fx::getfxhandle("FX_DRONE_EVADE");
+        fx::createfx(evadefx).setentity(d).setcolor(bvec(getcolour(d)));
+    }
+
+    void evade(gameent *d, gameent *e)
+    { // a hit actor bursts sideways out of the line of fire, towards the side with more room, more often the more skilled it is
+        int delay = A(d->actortype, evadedelay);
+        float speed = A(d->actortype, evadespeed);
+        if(!d->ai || !d->isalive() || delay <= 0 || speed <= 0 || (d->lastevade && lastmillis - d->lastevade < delay) || rnd(100) >= d->skill) return;
+
+        vec line = vec(d->o).sub(e->o);
+        line.z = 0;
+        if(line.iszero()) line = vec(d->yaw * RAD, 0.f);
+        line.normalize();
+
+        vec side(-line.y, line.x, 0);
+        float room[2], need = d->radius + speed * 0.5f;
+        loopi(2) room[i] = raycube(d->center(), i ? vec(side).neg() : side, need, RAY_CLIPMAT|RAY_POLY);
+        if(room[1] > room[0] || (room[1] >= need && room[0] >= need && rnd(2))) side.neg();
+
+        d->vel.add(side.mul(speed));
+        d->lastevade = lastmillis;
+        client::addmsg(N_SPHY, "ri2", d->clientnum, SPHY_EVADE);
+        evadeeffect(d);
+    }
+
+    bool lockready(gameent *d, gameent *e)
+    { // an actor warns its target before it opens fire, and again once it has held fire for lockreset
+        int delay = A(d->actortype, lockdelay);
+        if(delay <= 0) return true;
+        if(d->lockmillis && d->locktarget == e->clientnum)
+        {
+            if(lastmillis - d->lockmillis < delay) return false; // still warning
+            if(lastmillis - max(d->lockmillis + delay, d->lastlockfire) <= A(d->actortype, lockreset)) return true;
+        }
+        d->lockmillis = max(lastmillis, 1);
+        d->locktarget = e->clientnum;
+        client::addmsg(N_SPHY, "ri3", d->clientnum, SPHY_LOCK, e->clientnum);
+        return false;
+    }
+
+    void spoteffect(gameent *d)
+    {
+        static fx::FxHandle spotfx = fx::getfxhandle("FX_DRONE_SPOT");
+        fx::createfx(spotfx).setentity(d).setcolor(bvec(getcolour(d)));
+    }
+
+    void spot(gameent *d, gameent *e)
+    { // an actor that sees a player reports them to the enemies nearby, at most once every spotdelay for each player
+        if(!d->ai || !d->isalive() || e->actortype >= A_ENEMY || A(d->actortype, spotradius) <= 0) return;
+        int delay = A(d->actortype, spotdelay);
+        loopv(d->ai->spots) if(d->ai->spots[i].x == e->clientnum)
+        {
+            if(lastmillis - d->ai->spots[i].y < delay) return;
+            d->ai->spots.remove(i);
+            break;
+        }
+        d->ai->spots.add(ivec2(e->clientnum, lastmillis));
+        client::addmsg(N_SPHY, "ri3", d->clientnum, SPHY_SPOT, e->clientnum);
+        spoteffect(d);
+        ai::spotted(d, e);
+    }
+
+    void arm(gameent *d)
+    { // the server starts the fuse and tells everyone, so the request is only sent once
+        if(!d->ai || !d->isalive() || d->suicided >= 0 || d->lastarm || !(A(d->actortype, abilities)&(1<<A_A_KAMIKAZE))) return;
+        client::addmsg(N_SPHY, "ri2", d->clientnum, SPHY_ARM);
+        d->lastarm = -1;
+    }
 
     void particletrack(particle *p, uint type, int &ts, bool step)
     {
@@ -3038,7 +3493,7 @@ namespace game
         hud = owner == focus ? vec(posent->o).add(vec(0, 0, 2)) : posent->o;
     }
 
-    void newmap(int size, const char *mname) { client::addmsg(N_NEWMAP, "ris", size, mname); }
+    void newmap(int size, const char *mname) { if(client::addmsg(N_NEWMAP, "ris", size, mname)) client::addeditcost(editmapcost()); }
 
     float mapreveal()
     {
@@ -3056,6 +3511,7 @@ namespace game
     
     void fixview()
     {
+        restfov = fov();
         if(inzoom())
         {
             checkzoom();
@@ -3099,7 +3555,7 @@ namespace game
 
         if(!gs_waiting(gamestate) && (mouseoverride&1 || (!mouseoverride && !tvmode())))
         {
-            physent *d = (!gs_playing(gamestate) || player1->state >= CS_SPECTATOR) && (focus == player1 || followaim()) ? camera1 : (allowmove(player1) ? player1 : NULL);
+            physent *d = (focus == player1 && player1->emoting(lastmillis)) || ((!gs_playing(gamestate) || player1->state >= CS_SPECTATOR) && (focus == player1 || followaim())) ? camera1 : (allowmove(player1) ? player1 : NULL);
             if(d)
             {
                 float scale = (focus == player1 && inzoom() && zoomsensitivity > 0 ? (1.f-((zoomlevel+1)/float(zoomlevels+2)))*zoomsensitivity : 1.f)*sensitivity*mouseaccelscale();
@@ -3245,7 +3701,20 @@ namespace game
                 pitch = d->pitch;
             }
             if(thirdpersonview(true, hasfoc ? d : focus))
-                pos = thirdpos(pos, yaw, pitch, d != player1 ? followdist : thirdpersondist, d != player1 ? followside : thirdpersonside);
+            {
+                float dist = d != player1 ? followdist : thirdpersondist, side = d != player1 ? followside : thirdpersonside;
+                if(d == player1 && emotecamera())
+                { // centre on the player, pulling out from and back into first person as the emote blends
+                    float amt = player1->emoteblend(lastmillis, G(emoteblendtime));
+                    if(thirdperson) side *= 1-amt;
+                    else
+                    {
+                        dist *= amt;
+                        side = 0;
+                    }
+                }
+                pos = thirdpos(pos, yaw, pitch, dist, side);
+            }
             else pos = firstpos(d, pos, yaw, pitch);
         }
         return pos;
@@ -3270,282 +3739,6 @@ namespace game
             yaw = y;
             pitch = p;
         }
-    }
-
-    bool camrefresh(cament *cam, bool renew = false)
-    {
-        bool rejigger = false;
-        if(cam->player && cam->type != cament::PLAYER)
-        {
-            loopv(cameras)
-            {
-                cament *c = cameras[i];
-                if(c->type == cament::PLAYER && c->player == cam->player)
-                {
-                    cam = c;
-                    rejigger = true;
-                    break;
-                }
-            }
-            if(!rejigger) cam->player = NULL;
-        }
-        if(renew || rejigger || (cam->player && focus != cam->player) || (!cam->player && focus != player1))
-        {
-            if(cam->player) focus = cam->player;
-            else focus = player1;
-            return true;
-        }
-        return false;
-    }
-
-    bool spectvaiming(gameent *d)
-    {
-        bool third = d != player1 ? followthirdperson : thirdperson;
-        int level = third ? spectvthirdperson : spectvfirstperson;
-        if(level&(d->isnotalive() ? 1 : 2)) return true;
-        return false;
-    }
-
-    vec camvec(cament *c, float yaw = 0, float pitch = 0)
-    {
-        if(c->type == cament::ENTITY && entities::ents.inrange(c->id))
-        {
-            gameentity &e = *(gameentity *)entities::ents[c->id];
-            return vec(e.pos()).addz(enttype[e.type].radius);
-        }
-
-        if(c->player) return camerapos(c->player, true, true, yaw, pitch);
-
-        return thirdpos(c->o, yaw, pitch, followdist);;
-    }
-
-    void getcamyawpitch(cament *c, float &yaw, float &pitch, bool renew = false)
-    {
-        if(!c) return;
-
-        c->chase = true;
-
-        if(c->type == cament::ENTITY && entities::ents.inrange(c->id))
-        {
-            gameentity &e = *(gameentity *)entities::ents[c->id];
-            bool dynamic = true;
-            switch(e.type)
-            {
-                case PLAYERSTART:
-                    yaw = e.attrs[1];
-                    pitch = e.attrs[2];
-                    break;
-                case CAMERA:
-                    if(e.attrs[1]&(1<<CAMERA_F_STATIC)) c->chase = false;
-                    else if(!renew)
-                    {
-                        yaw = camera1->yaw;
-                        pitch = camera1->pitch;
-                        dynamic = false;
-                        break;
-                    }
-                    yaw = e.attrs[2];
-                    pitch = e.attrs[3];
-                    break;
-                default:
-                    yaw = 0;
-                    pitch = 0;
-                    break;
-            }
-            if(dynamic && e.dynamic())
-            {
-                yaw += e.yaw;
-                pitch += e.pitch;
-            }
-        }
-        else if(c->player)
-        {
-            if(!c->player->isalive()) deathcamyawpitch(c->player, yaw, pitch);
-            else
-            {
-                yaw = c->player->yaw;
-                pitch = c->player->pitch;
-            }
-            if(!spectvaiming(c->player)) c->chase = false;
-        }
-        else
-        {
-            yaw = camera1->yaw;
-            pitch = camera1->pitch;
-        }
-        fixrange(yaw, pitch);
-    }
-
-    void getcamdist(cament *c, float &maxdist, float &mindist)
-    {
-        maxdist = c && c->player ? spectvfollowmaxdist : spectvmaxdist;
-        mindist = c && c->player ? spectvfollowmindist : spectvmindist;
-        if(c && c->type == cament::ENTITY && entities::ents.inrange(c->id))
-        {
-            gameentity &e = *(gameentity *)entities::ents[c->id];
-            switch(e.type)
-            {
-                case CAMERA:
-                    if(e.attrs[4] > 0) maxdist = e.attrs[4];
-                    if(e.attrs[5] > 0) mindist = e.attrs[5];
-                    break;
-                default: break;
-            }
-        }
-        maxdist = min(maxdist, float(getfog()*2/3));
-        mindist = min(mindist, maxdist);
-    }
-
-    bool camhalo(cament *c, cament *v)
-    {
-        if(c && v) switch(v->type)
-        {
-            case cament::AFFINITY:
-            {
-                if(m_capture(gamemode) && capture::haloallow(c->o, v->id, 0, true)) return true;
-                if(m_defend(gamemode) && defend::haloallow(c->o, v->id, 0, true)) return true;
-                if(m_bomber(gamemode) && bomber::haloallow(c->o, v->id, 0, true)) return true;
-                // fall-through as affinities can be carried by players
-            }
-            case cament::PLAYER:
-            {
-                if(v->player && haloallow(c->o, v->player, false)) return true; // override and switch to x-ray
-                break;
-            }
-            default: break;
-        }
-
-        return false;
-    }
-
-    bool camcansee(cament *c, cament *v, vec &from, float &yaw, float &pitch, float maxdist, float mindist, int iter = 0)
-    {
-        if(!c || !v || v->flagged || (iter != 5 && v->type == cament::ENTITY)) return false;
-
-        if(!v->checked)
-        {
-            if(!v->player || v->player == c->player || !allowspec(v->player, spectvdead, spectvfollow))
-            {
-                v->flagged = true;
-                return false;
-            }
-
-            float dist = from.dist(v->o);
-            if(dist < mindist || dist > maxdist)
-            {
-                v->flagged = true;
-                return false;
-            }
-
-            v->checked = true;
-        }
-
-        if(v->visible) return true; // an earlier round already passed
-
-        vec trg;
-        switch(v->type != cament::ENTITY ? iter : 1)
-        {
-            case 0:
-                if(!getsight(from, yaw, pitch, v->o, trg, maxdist, curfov, fovy)) return false; // check if the current view can see this
-               break;
-            case 1:
-                if(!getsight(from, yaw, pitch, v->o, trg, maxdist, curfov + 45.f, fovy + 45.f)) return false; // gives a bit more fov wiggle room in case someone went out of shot
-                break;
-            case 2:
-                if(!camhalo(c, v) || !getvisible(from, yaw, pitch, v->o, curfov, fovy)) return false;
-                break;
-            case 3:
-                if(!camhalo(c, v) || !getvisible(from, yaw, pitch, v->o, curfov + 45.f, fovy + 45.f)) return false;
-                break;
-            case 4:
-                if(!camhalo(c, v)) return false;
-                break;
-            case 5:
-                if(v->type == cament::ENTITY)
-                {
-                    if(!getvisible(from, yaw, pitch, v->o, curfov, fovy) || !camhalo(c, v)) return false;
-                    return true;
-                }
-            default:
-                return false;
-                break;
-        }
-
-        v->visible = true;
-
-        return true;
-    }
-
-    bool camsetup(cament *c, bool full = false)
-    {
-        if(!c) return false;
-
-        c->reset();
-
-        loopv(cameras)
-        {
-            cament *v = cameras[i];
-            if(!v) continue;
-
-            if(full) v->checked = v->flagged = (c == v);
-            v->visible = false;
-        }
-
-        return true;
-    }
-
-    bool cameraaim(cament *c)
-    {
-        return spectvcameraaim && c->chase && (!c->player || thirdpersonview(true, c->player));
-    }
-
-    bool camupdate(cament *c, int iters, bool renew = false)
-    {
-        if(!c || (c->player && !allowspec(c->player, spectvdead, spectvfollow))) return false;
-
-        float yaw = 0, pitch = 0, mindist = 0, maxdist = 0;
-        getcamyawpitch(c, yaw, pitch, renew);
-        getcamdist(c, maxdist, mindist);
-        vec from = camvec(c, yaw, pitch);
-
-        loopj(iters)
-        {
-            if(!cameraaim(c) && j%4 != 0) continue;
-
-            int count = 0;
-            vec dir(0, 0, 0);
-
-            if(!camsetup(c, j == 0)) break;
-
-            loopv(cameras)
-            {
-                cament *v = cameras[i];
-                if(!camcansee(c, v, from, yaw, pitch, maxdist, mindist, j)) continue;
-                c->inview[v->type]++;
-                dir.add(v->o);
-                count++;
-            }
-
-            if(!count) continue; // can't fix it without a free camera or something visible
-
-            dir.div(count);
-            c->dist = from.dist(dir);
-
-            if(!cameraaim(c))
-            {
-                getcamyawpitch(c, yaw, pitch, true);
-                c->dir = vec(yaw*RAD, pitch*RAD);
-            }
-            else if(!dir.iszero()) c->dir = vec(dir).sub(from).safenormalize();
-            else continue;
-
-            return true;
-        }
-
-        getcamyawpitch(c, yaw, pitch, true);
-        c->dir = vec(yaw*RAD, pitch*RAD);
-
-        return false;
     }
 
     bool camcheck(vec &pos, int csize)
@@ -3578,231 +3771,6 @@ namespace game
         return false;
     }
 
-    bool buildcams()
-    {
-        loopk(2)
-        {
-            int found = 0;
-            loopv(entities::ents)
-            {
-                gameentity &e = *(gameentity *)entities::ents[i];
-                if(k ? (e.type != LIGHT && e.type != ENVMAP && e.type != PLAYERSTART && e.type != WEAPON && e.type != CAMERA) : (e.type != CAMERA || e.attrs[0] != CAMERA_NORMAL || !entities::isallowed(e))) continue;
-                vec pos = e.pos();
-                float radius = e.type == PLAYERSTART || !enttype[e.type].radius ? actors[A_PLAYER].height : enttype[e.type].radius;
-                loopj(16) if(camcheck(pos, radius + j)) break;
-                cameras.add(new cament(cameras.length(), cament::ENTITY, i, pos));
-                found++;
-            }
-            if(found) break;
-        }
-
-        vec pos = player1->center();
-        cameras.add(new cament(cameras.length(), cament::PLAYER, player1->clientnum, pos, player1));
-
-        loopv(players) if(players[i])
-        {
-            gameent *d = players[i];
-            if(d->team >= T_ENEMY) continue;
-            vec pos = d->center();
-            cameras.add(new cament(cameras.length(), cament::PLAYER, d->clientnum, pos, d));
-        }
-
-        if(m_capture(gamemode)) capture::checkcams(cameras);
-        else if(m_defend(gamemode)) defend::checkcams(cameras);
-        else if(m_bomber(gamemode)) bomber::checkcams(cameras);
-
-        return !cameras.empty();
-    }
-
-    int findcams(cament *cam)
-    {
-        int count = 0;
-        bool found = false;
-        loopv(cameras)
-        {
-            cament *c = cameras[i];
-
-            c->dist = 0.0f;
-
-            if(c->type == cament::ENTITY && entities::ents.inrange(c->id))
-            {
-                gameentity &e = *(gameentity *)entities::ents[c->id];
-                c->o = e.pos();
-            }
-
-            if(c->type == cament::PLAYER && (c->player || ((c->player = getclient(c->id)) != NULL)))
-            {
-                if(!c->player->isspectator())
-                {
-                    if(!found && c->id == spectvfollow) found = true;
-                    if(allowspec(c->player, spectvdead, spectvfollow)) count++;
-                }
-                c->o = c->player->o;
-            }
-            else if(c->type != cament::PLAYER && c->player) c->player = NULL;
-
-            if(m_capture(gamemode)) capture::updatecam(c);
-            else if(m_defend(gamemode)) defend::updatecam(c);
-            else if(m_bomber(gamemode)) bomber::updatecam(c);
-        }
-        if(!found) spectvfollow = -1;
-        return count;
-    }
-
-    int getcurrentcam()
-    {
-        if(tvmode() && cameras.inrange(lastcamcn)) return lastcamcn;
-        return -1;
-    }
-    ICOMMAND(0, currentcam, "iN$", (int *n, int *numargs, ident *id),
-    {
-        if(*numargs > 0)
-        {
-            spectvcamera = *n;
-            spectvcamupdate();
-        }
-        else if(*numargs < 0) intret(getcurrentcam());
-        else printvar(id, getcurrentcam());
-    });
-
-    float cameradist()
-    {
-        if(tvmode() && cameras.inrange(lastcamcn))
-            return cameras[lastcamcn]->dist;
-        return 0.0f;
-    }
-
-    bool cameratv()
-    {
-        if(gs_waiting(gamestate)) return true; // override
-        if(!tvmode(false) || (cameras.empty() && !buildcams())) return false;
-        if(!gs_playing(gamestate)) spectvfollow = -1;
-        else if(!player1->isspectator() && spectvfollowself >= (m_duke(gamemode, mutators) ? 2 : 1)) spectvfollow = player1->clientnum;
-
-        bool restart = !lastcamera;
-        if(!cameras.inrange(lastcamcn))
-        {
-            lastcamcn = rnd(cameras.length());
-            restart = true;
-        }
-        cament *cam = cameras[lastcamcn];
-        bool reset = false;
-        int count = findcams(cam), lastcn = cam->cn;
-
-        #define stvf(z) (intermthresh() ? spectvinterm##z : (spectvfollow >= 0 ? spectvfollow##z : spectv##z))
-
-        if(spectvcamera >= 0)
-        {
-            while(spectvcamera >= cameras.length()) spectvcamera--;
-            if(spectvcamera != lastcamcn) reset = true;
-            cam = cameras[spectvcamera];
-            lastcamcn = cam->cn;
-            camupdate(cam, stvf(iters), restart || !count || !cameraaim(cam));
-        }
-        else
-        {
-            camrefresh(cam);
-
-            int millis = lasttvchg ? totalmillis - lasttvchg : 0;
-            bool updated = camupdate(cam, stvf(iters), restart || !count || !cameraaim(cam)), override = !lasttvchg || millis >= stvf(mintime),
-                timeup = !lasttvcam || totalmillis-lasttvcam >= stvf(time), overtime = stvf(maxtime) && millis >= stvf(maxtime);
-
-            if(restart || overtime || timeup || (!updated && override))
-            {
-                loopv(cameras) if(cameras[i]->ignore) cameras[i]->ignore = false;
-                if(overtime) cam->ignore = true; // so we don't use the last one we just used
-                int goodcams = 0;
-                loopv(cameras)
-                {
-                    cament *c = cameras[i];
-                    if(!camupdate(c, 1, true)) continue;
-                    loopj(cament::MAX) c->lastinview[j] = c->inview[j];
-                    if(!c->ignore) goodcams++;
-                }
-                if(!goodcams) cam->ignore = false; // in case there's only one good camera
-                else reset = true;
-            }
-
-            if(restart || reset || overtime)
-            {
-                vector<cament *> scams;
-                scams.reserve(cameras.length());
-                scams.put(cameras.getbuf(), cameras.length());
-                scams.sort(cament::compare);
-                lastcamcn = scams[0]->cn;
-                if(restart || !lasttvcam || cam != cameras[lastcamcn])
-                {
-                    cam = cameras[lastcamcn];
-                    lasttvcam = totalmillis;
-                    reset = true;
-                }
-                else reset = false;
-            }
-        }
-
-        camrefresh(cam, reset);
-        if(!lasttvchg || cam->cn != lastcn)
-        {
-            cam->resetlast();
-            lasttvchg = totalmillis;
-            reset = true;
-        }
-
-        float yaw = camera1->yaw, pitch = camera1->pitch;
-        if(!cam->dir.iszero()) vectoyawpitch(cam->dir, yaw, pitch);
-
-        if(!cam->player || cam->chase)
-        {
-            if(!reset && cameraaim(cam))
-            {
-                float speed = curtime / float(cam->player ? followtvspeed : stvf(speed));
-                #define SCALEAXIS(x) \
-                    float x##scale = 1, adj##x = camera1->x, off##x = x; \
-                    if(adj##x < x - 180.0f) adj##x += 360.0f; \
-                    if(adj##x > x + 180.0f) adj##x -= 360.0f; \
-                    off##x -= adj##x; \
-                    if(cam->last##x == 0 || (off##x > 0 && cam->last##x < 0) || (off##x < 0 && cam->last##x > 0)) \
-                    { \
-                        cam->last##x##time = totalmillis; \
-                        x##scale = 0; \
-                    } \
-                    else if(cam->last##x##time) \
-                    { \
-                        int offtime = totalmillis - cam->last##x##time, x##speed = cam->player ? followtv##x##speed : stvf(x##speed); \
-                        if(offtime <= x##speed) x##scale = smoothinterp(offtime / float(x##speed)); \
-                    } \
-                    cam->last##x = off##x; \
-                    float x##speed = speed * (cam->player ? followtv##x##scale : stvf(x##scale)) * x##scale;
-                SCALEAXIS(yaw);
-                SCALEAXIS(pitch);
-                scaleyawpitch(camera1->yaw, camera1->pitch, yaw, pitch, yawspeed, pitchspeed, cam->player ? followtvrotate : stvf(rotate));
-            }
-            else
-            {
-                camera1->yaw = yaw;
-                camera1->pitch = pitch;
-            }
-        }
-        else
-        {
-            if(focus->isnotalive() && focus->lastdeath)
-                deathcamyawpitch(focus, camera1->yaw, camera1->pitch);
-            else
-            {
-                camera1->yaw = focus->yaw;
-                camera1->pitch = focus->pitch;
-                camera1->roll = focus->roll;
-            }
-        }
-        fixrange(camera1->yaw, camera1->pitch);
-        if(reset || !cam->player || (cam->player->isalive() || cam->player->isediting()))
-        {
-            camera1->o = camvec(cam, camera1->yaw, camera1->pitch);
-            camera1->resetinterp(); // because this just sets position directly
-        }
-        return true;
-    }
-
     void checkcamera()
     {
         camera1 = &camera;
@@ -3813,7 +3781,7 @@ namespace game
             camera1->state = CS_ALIVE;
             camera1->height = camera1->zradius = camera1->radius = camera1->xradius = camera1->yradius = 2;
         }
-        if(player1->state < CS_SPECTATOR && focus != player1 && gs_playing(gamestate)) specreset();
+        if(player1->state < CS_SPECTATOR && focus != player1 && gs_playing(gamestate) && !tvmode()) specreset(); // SpecTV can watch others while the player is dead
         if(tvmode() || player1->state < CS_SPECTATOR)
         {
             camera1->vel = vec(0, 0, 0);
@@ -3864,8 +3832,11 @@ namespace game
         if(input && !hud::hasinput(true)) resetcursor();
         checkcamera();
 
-        if(gs_waiting(gamestate) && cameratv() && entities::getcamera(camera1->o, camera1->yaw, camera1->pitch, curfov))
+        if(gs_waiting(gamestate) && spectv::update() && entities::getcamera(camera1->o, camera1->yaw, camera1->pitch, curfov))
+        {
+            restfov = curfov;
             return;
+        }
 
         if(cam || !focus)
         {
@@ -3895,7 +3866,7 @@ namespace game
 
     void updatemusic(int type, bool force)
     {
-        if(!engineready || !canplaymusic()) return;
+        if(!engineready) return;
 
         static int lasttype = 9, nexttype = -1;
         bool playing = playingmusic();
@@ -3921,6 +3892,16 @@ namespace game
             else type = 9; // force theme
         }
         else nexttype = -1;
+
+        // each of these has its own volume, so check there's anything to hear once it's known
+        switch(type)
+        {
+            case 9: musiccontext = MUSIC_MENU; break;
+            case 10: musiccontext = MUSIC_PROGRESS; break;
+            case 11: musiccontext = MUSIC_INTERMISSION; break;
+            default: musiccontext = connected() && m_edit(gamemode) ? MUSIC_EDIT : MUSIC_GAME; break;
+        }
+        if(!canplaymusic()) return;
 
         if(type ? (playing && type == lasttype) : !playing) return;
 
@@ -4021,6 +4002,7 @@ namespace game
             checkoften(player1, true);
             loopv(players) if(players[i]) checkoften(players[i], players[i]->ai != NULL);
             if(!allowmove(player1)) player1->stopmoving(player1->state < CS_SPECTATOR);
+            checkemote(player1);
 
             if(focus->isalive() && gs_playing(gamestate) && isweap(focus->weapselect))
             {
@@ -4071,6 +4053,7 @@ namespace game
             if(gs_playing(gamestate))
             {
                 addsway(focus);
+                jolts.update(focus);
                 entities::checkitems(player1);
 
                 if(!tvmode() && player1->state >= CS_SPECTATOR)
@@ -4114,16 +4097,27 @@ namespace game
 
         checkcamera();
 
-        if(!cameratv())
+        if(!spectv::update())
         {
-            lasttvchg = lasttvcam = 0;
             if((focus->state == CS_DEAD || (focus != player1 && focus->state == CS_WAITING)) && focus->lastdeath)
                 deathcamyawpitch(focus, camera1->yaw, camera1->pitch);
             else
             {
-                physent *d = player1->state >= CS_SPECTATOR || (!gs_playing(gamestate) && focus == player1) ? camera1 : focus;
+                bool emoting = emotecamera();
+                physent *d = player1->state >= CS_SPECTATOR || (!gs_playing(gamestate) && focus == player1) || emoting ? camera1 : focus;
 
-                if(d != camera1 || focus != player1 || !gs_playing(gamestate))
+                if(emoting && !player1->emoting(lastmillis))
+                { // swing back round to where the player is facing by the time the emote has blended out
+                    int left = player1->emoteend+G(emoteblendtime)-lastmillis;
+                    float amt = left > curtime ? curtime/float(left) : 1.f, yaw = player1->yaw-camera1->yaw;
+                    while(yaw < -180) yaw += 360;
+                    while(yaw > 180) yaw -= 360;
+                    camera1->yaw += yaw*amt;
+                    camera1->pitch += (player1->pitch-camera1->pitch)*amt;
+                    fixrange(camera1->yaw, camera1->pitch);
+                }
+
+                if(d != camera1 || focus != player1 || !gs_playing(gamestate) || emoting)
                     camera1->o = camerapos(focus, true, true, d->yaw, d->pitch);
 
                 if(d != camera1 || (!gs_playing(gamestate) && focus == player1) || (focus != player1 && !followaim()))
@@ -4143,7 +4137,7 @@ namespace game
         if(input != inputmouse || view != inputview || mode != inputmode || focus != lastfocus)
         {
             if(input != inputmouse) resetcursor();
-            else resetcamera();
+            else if(!mode) resetcamera(); // SpecTV places the camera itself
 
             inputmouse = input;
             inputview = view;
@@ -4201,7 +4195,12 @@ namespace game
     VAR(0, animtargets, 0, 1, 1);
     VAR(0, testanims, 0, 0, 1);
 
+    // set by the player preview actions for one draw only, see renderplayerpreview
+    int previewanim = -1, previewanimtime = -1, previewanimoffset = 0, previewanimblend = 0;
+    float previewanimspeed = 1, previewfade = 1;
+
     int numanims() { return ANIM_MAX; }
+    const char *animname(int i) { return i >= 0 && i < int(sizeof(animnames)/sizeof(animnames[0])) ? animnames[i] : NULL; }
 
     void findanims(const char *pattern, vector<int> &anims)
     {
@@ -4215,10 +4214,17 @@ namespace game
         #define TONEFX(name, var) \
             mdl.material[var] = bvec::fromcolor(getcolour(d, playertone##name, playertone##name##level, playertone##name##mix)); \
             mdl.matbright[var] = playertone##name##bright;
-        TONEFX(primary, 0);
-        TONEFX(secondary, 1);
+        TONEFX(body, 0);
+        TONEFX(accent, 1);
         TONEFX(team, 2);
         #undef TONEFX
+
+        float flash = armflash(d);
+        if(flash > 0)
+        { // an armed kamikaze's glow, which takes the body colour, flashes from yellow to red with each beep
+            mdl.material[0] = bvec::fromcolor(mdl.material[0].tocolor().lerp(vec(1, 1 - armprogress(d), 0), flash));
+            mdl.matbright[0] += flash * A(d->actortype, fuseflashbright);
+        }
 
         if(isweap(d->weapselect))
         {
@@ -4307,12 +4313,30 @@ namespace game
         rotyaw += d->rotvel.x * -0.3f;
         rotpitch += d->rotvel.y * -0.3f;
 
+        if(d == focus)
+        {   // Gun jolts move the weapon with the same jolt as the Visor, x is screen right and y screen down
+            vec2 jolt = joltoffset();
+            trans.add(vec((mdl.yaw+90)*RAD, 0.0f).mul(jolt.x * firstpersonjolt)); // dirside was scaled in place above
+            trans.z -= jolt.y * firstpersonjolt;
+            rotpitch -= jolt.y * firstpersonjoltpitch;
+        }
+
         mdl.o.add(trans);
         mdl.yaw += rotyaw;
         mdl.pitch += rotpitch;
     }
 
-    VAR(IDF_PERSIST, weapswitchanimtime, 1, 300, INT_MAX);
+    VAR(IDF_PERSIST, weapanimfit, 0, 1, 1); // fit weapon animations to the length of their state, 0 plays them at their own speed
+    VAR(IDF_PERSIST, weapswitchblend, 0, 300, VAR_MAX); // blend time from a weapon switch or use into idle, 0 for animationinterpolationtime
+
+    // longest length of a weapon animation across the player and weapon models, 0 if unknown
+    static int weapanimlength(gameent *d, int third, const char *mdlname, int weap, int anim, int basetime)
+    {
+        int len = modelanimlength(mdlname, anim, d, basetime);
+        const char *weapmdl = third ? weaptype[weap].vwep : weaptype[weap].hwep;
+        if(weapmdl && *weapmdl) len = max(len, modelanimlength(weapmdl, anim, d, basetime));
+        return len;
+    }
 
     const char *getplayerstate(gameent *d, modelstate &mdl, int third, float size, int flags, modelattach *mdlattach, bool vanitypoints)
     {
@@ -4378,12 +4402,13 @@ namespace game
             if(showweap)
             {
                 mdl.basetime = d->weaptime[weap];
-                switch(d->weapstate[weap])
+                int state = d->weapstate[weap], wait = d->weapwait[weap], millis = lastmillis-d->weaptime[weap];
+                bool fitanim = false, streaming = false;
+                switch(state)
                 {
                     case W_S_SWITCH: case W_S_USE:
                     {
-                        int millis = lastmillis-d->weaptime[weap], off = min(d->weapwait[weap] / 4, 250),
-                            lastweap = d->getlastweap(m_weapon(d->actortype, gamemode, mutators));
+                        int off = min(wait / 4, 250), lastweap = d->getlastweap(m_weapon(d->actortype, gamemode, mutators));
                         if(!isweap(lastweap) || lastweap != weap)
                         {
                             if(isweap(lastweap) && millis <= off)
@@ -4394,11 +4419,8 @@ namespace game
                             else if(!d->hasweap(weap, m_weapon(d->actortype, gamemode, mutators))) showweap = false;
                             else if(millis <= off * 2) weapscale *= (millis-off)/float(off);
                         }
-
-                        // Switch to idle animation after switch/use animation is done
-                        if(millis <= weapswitchanimtime)
-                            mdl.anim = d->weapstate[weap] == W_S_SWITCH ? ANIM_SWITCH : ANIM_USE;
-                        else mdl.anim = weaptype[weap].anim|ANIM_LOOP;
+                        mdl.anim = state == W_S_SWITCH ? ANIM_SWITCH : ANIM_USE;
+                        fitanim = true;
                         break;
                     }
                     case W_S_POWER: case W_S_ZOOM:
@@ -4408,20 +4430,31 @@ namespace game
                     }
                     case W_S_PRIMARY: case W_S_SECONDARY:
                     {
-                        if(weaptype[weap].thrown)
-                        {
-                            int millis = lastmillis-d->weaptime[weap], off = d->weapwait[weap] / 2;
-                            if(millis <= off || !d->hasweap(weap, m_weapon(d->actortype, gamemode, mutators)))
-                                showweap = false;
-                            else if(millis <= off * 2) weapscale *= (millis - off) / float(off);
+                        if(weaptype[weap].thrown[state == W_S_SECONDARY ? 1 : 0])
+                        { // held until it leaves the hand, then the next one comes back in
+                            int off = wait / 2, release = W2(weap, timedelay, state == W_S_SECONDARY);
+                            if(millis >= release)
+                            {
+                                if(millis <= off || !d->hasweap(weap, m_weapon(d->actortype, gamemode, mutators)))
+                                    showweap = false;
+                                else if(millis <= off * 2) weapscale *= (millis - off) / float(off);
+                            }
                         }
-                        mdl.anim = (weaptype[weap].anim + d->weapstate[weap])|ANIM_CLAMP;
+                        streaming = weaptype[weap].stream[state == W_S_SECONDARY ? 1 : 0];
+                        if(streaming)
+                        {   // refires every shot, so loop with a fixed base time to keep it running across the stream
+                            mdl.anim = (weaptype[weap].anim + state)|ANIM_LOOP;
+                            mdl.basetime = 0;
+                        }
+                        else mdl.anim = (weaptype[weap].anim + state)|ANIM_CLAMP;
+                        fitanim = true;
                         break;
                     }
                     case W_S_RELOAD:
                     {
                         if(!d->hasweap(weap, m_weapon(d->actortype, gamemode, mutators))) showweap = false;
-                        mdl.anim = weaptype[weap].anim+d->weapstate[weap];
+                        mdl.anim = weaptype[weap].anim + state;
+                        fitanim = true;
                         break;
                     }
                     case W_S_IDLE: case W_S_WAIT: default:
@@ -4433,8 +4466,33 @@ namespace game
                             mdl.basetime = vaulttime;
                             mdl.anim = ANIM_VAULT;
                         }
-                        else mdl.anim = weaptype[weap].anim|ANIM_LOOP;
+                        else
+                        {
+                            mdl.anim = weaptype[weap].anim|ANIM_LOOP;
+                            mdl.basetime = 0; // idle loops keep their phase across state changes
+                        }
                         break;
+                    }
+                }
+                if(weap == W_TRIDENT && d->getammo(weap) <= 0 && (state != W_S_SECONDARY || millis >= W2(weap, timedelay, true)))
+                    showweap = false; // thrown, so not in hand until picked back up
+                if(fitanim && weapanimfit && !streaming)
+                {   // play the whole animation within the state, sped up when longer, then go straight to idle
+                    int len = weapanimlength(d, third, mdlname, weap, mdl.anim, mdl.basetime);
+                    if(len > 0)
+                    {
+                        if(wait > 0 && len > wait)
+                        {
+                            mdl.speed = len/float(wait);
+                            len = wait;
+                        }
+                        if(millis >= len)
+                        {
+                            mdl.anim = weaptype[weap].anim|ANIM_LOOP;
+                            mdl.basetime = 0; // same as the idle state, so the state ending doesn't restart it
+                            mdl.speed = 1;
+                            if(state == W_S_SWITCH || state == W_S_USE) mdl.blendtime = weapswitchblend;
+                        }
                     }
                 }
             }
@@ -4442,7 +4500,9 @@ namespace game
             {
                 mdl.basetime = d->lastpain;
                 mdl.anim = ANIM_PAIN;
+                mdl.speed = 1;
             }
+            weapscale *= 1.f-d->emoteblend(lastmillis, G(emoteblendtime)); // put away like a switch while emoting
             if(mdlattach && showweap && weapscale > 0.0f)
             {
                 const char *weapmdl = third ? weaptype[weap].vwep : weaptype[weap].hwep;
@@ -4532,7 +4592,7 @@ namespace game
             }
             case 1:
             {
-                if(d == focus && d == player1 && thirdpersonview(true, d))
+                if(d == focus && d == player1 && thirdpersonview(true, d) && !d->emotebusy(lastmillis, G(emoteblendtime)))
                     vectoyawpitch(vec(worldpos).sub(d->headpos()).normalize(), mdl.yaw, mdl.pitch);
                 break;
             }
@@ -4553,9 +4613,27 @@ namespace game
         {
             mdl.anim = (animoverride < 0 ? ANIM_ALL : animoverride)|ANIM_LOOP;
             mdl.basetime = 0;
+            mdl.speed = 1;
+        }
+        else if(d == previewent && previewanim >= 0)
+        {   // a set pose, either looping or held at a time into the animation
+            int anim = previewanim|(previewanimtime >= 0 ? ANIM_SETTIME : ANIM_LOOP);
+            mdl.anim = anim|(anim<<ANIM_SECONDARY); // both parts, so the idle legs don't take over
+            mdl.basetime = mdl.basetime2 = previewanimtime >= 0 ? previewanimtime : previewanimoffset;
+            mdl.speed = previewanimspeed;
+            mdl.blendtime = previewanimblend;
+        }
+        else if((third || firstpersoncamera) && d->emoting(lastmillis))
+        {
+            int anim = (EMOTE_ANIM+d->emote)|ANIM_CLAMP;
+            mdl.anim = anim|(anim<<ANIM_SECONDARY);
+            mdl.basetime = mdl.basetime2 = d->emotetime;
+            mdl.speed = 1;
+            mdl.blendtime = G(emoteblendtime);
         }
         else if(third || firstpersoncamera)
         {
+            if(d->emotebusy(lastmillis, G(emoteblendtime))) mdl.blendtime = G(emoteblendtime);
             if(allowmove(d))
             {
                 // Test if the player is actually moving at a meaningful speed. This may not be the case if the player is running against a wall or another obstacle.
@@ -4660,7 +4738,7 @@ namespace game
             {
                 case ANIM_IDLE: case ANIM_CLAW: case ANIM_PISTOL: case ANIM_SWORD:
                 case ANIM_SHOTGUN: case ANIM_SMG: case ANIM_FLAMER: case ANIM_PLASMA: case ANIM_ZAPPER:
-                case ANIM_RIFLE: case ANIM_CORRODER: case ANIM_GRENADE: case ANIM_MINE: case ANIM_ROCKET:
+                case ANIM_RIFLE: case ANIM_CORRODER: case ANIM_TRIDENT: case ANIM_GRENADE: case ANIM_MINE: case ANIM_ROCKET:
                 {
                     mdl.anim = (mdl.anim>>ANIM_SECONDARY) | ((mdl.anim&((1<<ANIM_SECONDARY)-1))<<ANIM_SECONDARY);
                     swap(mdl.basetime, mdl.basetime2);
@@ -4688,42 +4766,46 @@ namespace game
     }
     ICOMMAND(0, findmixer, "s", (char *s), intret(mixerfind(s)));
 
-    int mixeritem(const char *id, const char *name, const char *tpname, int tclamp, float tpscale, float fpscale, float split, float blur, bool anytype, const char *fpname)
+    // mixers used to come in variants, those names still find the mixer they were a variant of
+    int mixerresolve(const char *id)
+    {
+        int n = mixerfind(id);
+        if(n >= 0) return n;
+
+        static const char * const variants[] = { "trisoft", "soft", "tri" };
+        size_t len = strlen(id);
+        loopi(sizeof(variants)/sizeof(variants[0]))
+        {
+            size_t vlen = strlen(variants[i]);
+            if(len <= vlen || strcmp(id + len - vlen, variants[i])) continue;
+            string base;
+            copystring(base, id, len - vlen + 1);
+            return mixerfind(base);
+        }
+        return -1;
+    }
+
+    int mixeritem(const char *id, const char *name, const char *tpname, const char *fpname)
     {
         if(!id || !*id || !name || !*name || !tpname || !*tpname || mixerfind(id) >= 0) return -1;
 
         mixer &m = mixers.add();
-        m.tclamp = tclamp;
-        m.tpscale = tpscale;
-        m.fpscale = fpscale;
-        m.split = split;
-        m.blur = blur;
-        m.anytype = anytype;
         m.setnames(id, name, tpname, fpname);
 
         return mixers.length() - 1;
     }
-    
-    ICOMMAND(0, addmixer, "sssiggffis", (char *d, char *n, char *tp, int *t, float *ts, float *fs, float *m, float *b, int *a, char *fp),
-        intret(mixeritem(d, n, tp, *t, *ts >= 0.0f ? *ts : 1.0f, *fs >= 0.0f ? *fs : 1.0f, *m, *b, *a != 0, fp))
-    );
+    ICOMMAND(0, addmixer, "ssss", (char *d, char *n, char *tp, char *fp), intret(mixeritem(d, n, tp, fp)));
 
     void mixerinfo(int id, int value)
     {
         if(id < 0) intret(mixers.length());
-        else if(value < 0) intret(10);
+        else if(value < 0) intret(4);
         else if(mixers.inrange(id)) switch(value)
         {
             case 0: result(mixers[id].id); break;
             case 1: result(mixers[id].name); break;
             case 2: result(mixers[id].loadtex(false) ? mixers[id].tptex->name : ""); break;
-            case 3: intret(mixers[id].tclamp); break;
-            case 4: floatret(mixers[id].tpscale); break;
-            case 5: floatret(mixers[id].split); break;
-            case 6: floatret(mixers[id].blur); break;
-            case 7: intret(mixers[id].anytype ? 1 : 0); break;
-            case 8: floatret(mixers[id].fpscale); break;
-            case 9: result(mixers[id].loadtex(true) ? mixers[id].fptex->name : ""); break;
+            case 3: result(mixers[id].loadtex(true) ? mixers[id].fptex->name : ""); break;
             default: break;
         }
     }
@@ -4733,66 +4815,89 @@ namespace game
     {
         int atype = clamp(d->actortype, 0, A_MAX - 1);
         
-        if(actors[atype].isplayer && drawtex != DRAWTEX_HALO)
+        if(actors[atype].isplayer)
         {
-            int playermix = mixerfind(d->mixer);
+            int playermix = mixerresolve(d->mixer);
             if(mixers.inrange(playermix))
             {
                 mixer &m = mixers[playermix];
 
                 mdl.mixer = m.loadtex(third == 0);
-                mdl.mixerscale = third == 0 ? m.fpscale : m.tpscale;
-                mdl.matsplit = m.split;
             }
         }
     }
 
-    void getplayereffects(gameent *d, modelstate &mdl)
+    // the pulse of the streak a player shows and how far across it has swept, -1 when there isn't one, as their model and blip show it
+    int playerstreak(gameent *d, float &progress)
     {
-        if(regentime && d->lastregen && playerregenslice > 0)
+        int pulse = -1;
+        progress = 0;
+        if(regenstreak && regentime && d->lastregen)
         {
-            int regenoffset = lastmillis - d->lastregen, regenscaled = int(ceilf(regentime * playerregentime));
+            int regenoffset = lastmillis - d->lastregen, regenscaled = int(ceilf(regentime * regenstreaktime));
             if(regenoffset <= regenscaled)
             {
-                int regenpulse = PULSE_HEALTH;
-                bool regendecay = d->lastregenamt < 0;
-                float regenamt = regenoffset / float(regenscaled),
-                    regenblend = playerregenblend, regenbright = playerregenbright;
-
-                if(regendecay)
-                {
-                    regenpulse = PULSE_DECAY;
-                    regenblend = playerregendecayblend;
-                    regenbright = playerregendecaybright;
-                    regenamt = 1.0f - regenamt;
+                pulse = d->lastbuff ? PULSE_BUFF : PULSE_REGEN; // a buff regenerates health too
+                progress = regenoffset / float(regenscaled);
+                if(d->lastregenamt < 0)
+                {   // decay sweeps back the other way
+                    pulse = PULSE_HIT;
+                    progress = 1.0f - progress;
                 }
-
-                mdl.effecttype = MDLFX_SHIMMER;
-                mdl.effectcolor = vec4(pulsehexcol(d, regenpulse, 50), regenblend);
-                mdl.effectparams = vec4(regenamt, playerregenslice, playerregenfade / playerregenslice, regenbright);
             }
         }
-        else if(playereffect)
+        else if(spawnstreak)
         {
             float fade = d->isalive() ? protectfade(d) : spawnfade(d);
             if(fade < 1.0f)
             {
-                mdl.effecttype = MDLFX_SHIMMER;
-                mdl.effectcolor = vec4(pulsehexcol(d, d->isalive() ? PULSE_HEALTH : PULSE_DECAY, 50), playereffectblend);
-                mdl.effectparams = vec4(fade, playereffectslice, playereffectfade / playereffectslice, playereffectbright);
+                pulse = d->isalive() ? PULSE_BUFF : PULSE_HIT;
+                progress = fade;
             }
         }
+        if(pulse < 0 && buffstreak && d->lastbuff && d->isalive())
+        {   // a shield sweeping again and again while buffed, in the gaps between the other streaks
+            int buffoffset = (lastmillis - d->lastbuff) % (buffstreaktime * 2);
+            if(buffoffset >= 0 && buffoffset < buffstreaktime)
+            {
+                pulse = PULSE_BUFF;
+                progress = buffoffset / float(buffstreaktime);
+            }
+        }
+        return pulse;
+    }
 
-        if(drawtex == DRAWTEX_HALO && playerhalodamage && (d != focus || playerhalodamage&2))
+    void getplayerstreak(gameent *d, modelstate &mdl, int third)
+    {
+        int pulse = -1;
+        float progress = 0;
+        if(d == previewent && previewfade < 1)
+        {   // materialise like a spawn
+            pulse = PULSE_BUFF;
+            progress = previewfade;
+        }
+        else pulse = playerstreak(d, progress);
+        if(pulse < 0) return;
+
+        vec colour = vec::fromcolor(pulsehexcol(d, pulse));
+        if(d != focus && d != previewent) setstreak(mdl, colour, progress, playerstreakbright, playerstreaksharp, playerstreakglow);
+        else if(third != 1 && d == focus) setstreak(mdl, colour, progress, firstpersonstreakbright, firstpersonstreaksharp, firstpersonstreakglow);
+        else setstreak(mdl, colour, progress, thirdpersonstreakbright, thirdpersonstreaksharp, thirdpersonstreakglow);
+    }
+
+    vec damagecolour(gameent *d, const vec &colour, int mask, int time)
+    {
+        vec accumcolor = colour;
+
+        if(mask && (d != focus || mask&2))
         {
-            vec accumcolor = mdl.material[2].tocolor();
-            int dmgtime = min(playerhalodamagetime, damagemergetime);
-            
+            int dmgtime = min(time, damagemergetime);
+
             loopv(damagemerges)
             {
                 damagemerge &m = damagemerges[i];
                 if(m.to != d || m.amt <= 0) continue;
-                if(m.to != focus && (m.from == focus ? !(playerhalodamage&1) : !(playerhalodamage&4))) continue;
+                if(m.to != focus && (m.from == focus ? !(mask&1) : !(mask&4))) continue;
 
                 int offset = totalmillis - m.millis;
                 if(offset >= m.delay + dmgtime) continue;
@@ -4804,40 +4909,157 @@ namespace game
                     case damagemerge::BLEED: curcolor = pulsecolour(m.to, PULSE_BLEED, 50); break;
                     case damagemerge::SHOCK: curcolor = pulsecolour(m.to, PULSE_SHOCK, 50); break;
                     case damagemerge::CORRODE: curcolor = pulsecolour(m.to, PULSE_CORRODE, 50); break;
-                    default: curcolor = pulsecolour(m.to, PULSE_WARN, 50); break;
+                    default: curcolor = pulsecolour(m.to, PULSE_HIT, 50); break;
                 }
 
                 float amt = offset > damagemergedelay ? 1.0f - ((offset - damagemergedelay) / float(dmgtime)) : offset / float(damagemergedelay);
                 accumcolor.mul(1.0f - amt).add(curcolor.mul(amt));
             }
-            
-            mdl.material[2] = bvec::fromcolor(accumcolor);
         }
+
+        return accumcolor;
     }
 
-    void haloadjust(const vec &o, modelstate &mdl)
+    void setaura(modelstate &mdl, const vec &o, const vec &colour, bool ontop, float blend)
     {
-        if(drawtex != DRAWTEX_HALO) return;
+        if(drawtex != DRAWTEX_NONE) return;
 
-        loopk(MAXMDLMATERIALS) mdl.material[k].mul(mdl.color.a);
-        mdl.color.a = hud::radardepth(o, halodist, halotolerance, haloaddz);
+        float alpha = clamp(hud::radardepth(o, auradist), 0.0f, 1.0f) * mdl.color.a * blend;
+        if(alpha <= 0) return;
+
+        mdl.aura = vec4(colour, alpha);
+        if(ontop) mdl.flags |= MDL_AURA_TOP;
     }
 
-    bool haloallow(const vec &o, gameent *d, bool justtest)
+    bool auraallow(const vec &o, gameent *d, bool firstperson)
     {
-        if(d == focus && inzoom()) return false;
-        if(drawtex != DRAWTEX_HALO) return true;
-        if(!(d == focus ? playerhalos&1 : playerhalos&2) || !halosurf.check()) return false;
+        if(!aurasurf.check()) return false;
+        if(d == focus) return !inzoom() && playerauras&(firstperson ? 2 : 1);
+        if(!(playerauras&4)) return false;
 
-        if(d != focus)
-        {
-            vec dir(0, 0, 0);
-            float dist = -1;
-            if(!client::radarallow(o, d, dir, dist, justtest)) return false;
-            if(dist > halodist) return false;
-        }
+        vec dir(0, 0, 0);
+        float dist = -1;
+        if(!client::radarallow(o, d, dir, dist, false)) return false;
+        if(dist > auradist) return false;
 
         return true;
+    }
+
+    void setrimlight(modelstate &mdl, const vec &colour, float bright, float sharp, float glow, float blend)
+    {
+        if(drawtex != DRAWTEX_NONE || bright <= 0 || mdl.color.a*blend <= 0) return;
+
+        mdl.rimlight = vec4(colour, mdl.color.a*blend);
+        mdl.rimparams = vec(bright, sharp, glow);
+    }
+
+    // a line of light swept across the model from the viewer's left as progress goes from 0 to 1, whatever the rim light settings
+    void setstreak(modelstate &mdl, const vec &colour, float progress, float bright, float sharp, float glow)
+    {
+        if(bright <= 0) return;
+        mdl.streak = vec4(colour, bright);
+        mdl.streakprogress = clamp(progress, 0.0f, 1.0f);
+        mdl.streakshape = vec2(sharp, glow);
+    }
+
+    // how far across an objective's streak has swept, sweeping once from start or, while repeat holds, again after a pause as long as the sweep, -1 when it isn't
+    float affinitystreak(int start, bool repeat)
+    {
+        if(!start || affinitystreakbright <= 0) return -1;
+        int millis = lastmillis - start;
+        if(millis < 0) return -1;
+        if(repeat) millis %= affinitystreaktime*2;
+        if(millis >= affinitystreaktime) return -1;
+        return millis/float(affinitystreaktime);
+    }
+
+    void setaffinitystreak(modelstate &mdl, const vec &colour, int start, bool repeat)
+    {
+        float progress = affinitystreak(start, repeat);
+        if(progress >= 0) setstreak(mdl, colour, progress, affinitystreakbright, affinitystreaksharp, affinitystreakglow);
+    }
+
+    static void addaffinityring(const vec &o, float radius, float height, const vec &colour, float blend)
+    {
+        addarea(o, radius, height, vec(colour).mul(affinityringbright), blend, affinityringedge, affinityringfill, affinityringfillblend, affinityringdarken, affinityringslopeat, affinityringslopecut, affinityringwallband, affinityringwallfill);
+    }
+
+    static bool insideaffinityring(const vec &p, const vec &o, float radius, float height)
+    {
+        vec dir = vec(p).sub(o);
+        if(height > 0) return fabs(dir.z) <= height && dir.magnitude2() <= radius;
+        return dir.magnitude() <= radius;
+    }
+
+    static float affinityringfade(const vec &o, float radius, float fadeat, float fadecut)
+    {
+        float dist = max(camera1->o.dist(o) - radius, 0.0f);
+        if(dist <= fadeat) return 1;
+        if(dist >= fadecut || fadecut <= fadeat) return 0;
+        return 1 - (dist - fadeat)/(fadecut - fadeat);
+    }
+
+    // an objective's own ring and the ring of where it buffs, painted where their edges meet the world, measured from a player's feet;
+    // a radius of 0 has no ring, a height of 0 is a sphere, a buff team of 0 isn't buffing anyone and a buff radius of 0 buffs anywhere;
+    // a buff ring is only shown to the team it buffs
+    void addaffinityrings(int team, const vec &colour, const vec &o, float radius, float height, int buffteam, const vec &buffo, float buffradius, float buffheight)
+    {
+        if(!affinityrings || !focus) return;
+        int viewteam = viewer()->team;
+        float teamblend = m_team(gamemode, mutators) && team && team != viewteam ? affinityringenemyblend : 1.0f;
+        if(buffteam != viewteam && !viewall()) buffteam = 0;
+
+        bool buffing = false;
+        if(buffteam)
+        {
+            gameent *d;
+            int numdyns = numdynents();
+            loopi(numdyns) if((d = (gameent *)iterdynents(i)) && d->isalive() && d->team == buffteam && d->lastbuff)
+            {
+                if(buffradius > 0 && !insideaffinityring(d->feetpos(), buffo, buffradius, buffheight)) continue;
+                buffing = true;
+                break;
+            }
+        }
+        vec buffcolour = buffing ? pulsecolour(PULSE_BUFF, affinityringshift) : vec::fromcolor(pulsecols[PULSE_BUFF][0]);
+
+        if(radius > 0)
+        {
+            bool merge = buffteam && (buffradius <= 0 || (fabs(radius - buffradius) <= 4 && o.dist(buffo) <= 4 && (height > 0) == (buffheight > 0)));
+            float blend = affinityringblend*teamblend*affinityringfade(o, radius, affinityringfadeat, affinityringfadecut);
+            addaffinityring(o, radius, height, merge && buffing ? buffcolour : colour, blend);
+            if(merge) return;
+        }
+        if(buffteam && buffradius > 0)
+        {
+            float pulse = affinityringpulse ? 1 - affinityringpulsedepth*(0.5f - 0.5f*cosf(2*M_PI*(lastmillis%affinityringpulse)/float(affinityringpulse))) : 1.0f;
+            float blend = affinityringbuffblend*pulse*(buffing ? 1.0f : affinityringidleblend)*affinityringfade(buffo, buffradius, affinityringbufffadeat, affinityringbufffadecut);
+            addaffinityring(buffo, buffradius, buffheight, buffcolour, blend);
+        }
+    }
+
+    // a ring around a player carrying objectives, in their colours, shifting from one to the next when there's more than one
+    void addaffinitycarrier(gameent *d, const vec *colours, int n)
+    {
+        if(!affinityrings || !focus || !d || !d->isalive() || n <= 0) return;
+        int step = lastmillis/affinityringcarrycycle;
+        vec colour = colours[step%n];
+        if(n > 1) colour.lerp(colours[(step+1)%n], (lastmillis%affinityringcarrycycle)/float(affinityringcarrycycle));
+        vec o = d->feetpos();
+        float radius = m_bomber(gamemode) ? bomberarea : capturearea;
+        float teamblend = m_team(gamemode, mutators) && d->team && d->team != viewer()->team ? affinityringenemyblend : 1.0f;
+        addaffinityring(o, radius, 0, colour, affinityringblend*teamblend*affinityringfade(o, radius, affinityringfadeat, affinityringfadecut));
+    }
+
+    bool rimlightallow(const vec &o, gameent *d, bool firstperson)
+    {
+        if(!rimlights) return false;
+        if(d == focus) return !inzoom() && (firstperson ? firstpersonrimbright : thirdpersonrimbright) > 0;
+        if(playerrimbright <= 0) return false;
+
+        vec dir(0, 0, 0);
+        float dist = -1;
+        return client::radarallow(o, d, dir, dist, false, false); // seen at any distance, unlike the radar
     }
 
     void renderplayer(gameent *d, int third, float size, int flags = 0, const vec4 &color = vec4(1, 1, 1, 1), bool vanitypoints = false)
@@ -4853,7 +5075,7 @@ namespace game
         mdl.color = color;
         getplayermixer(d, mdl, third);
         getplayermaterials(d, mdl);
-        getplayereffects(d, mdl);
+        getplayerstreak(d, mdl, third);
 
         if(actors[d->actortype].mdlflags > 0) mdl.flags |= actors[d->actortype].mdlflags;
 
@@ -4866,24 +5088,25 @@ namespace game
 
             if(d != focus || (d != player1 ? fullbrightfocus&1 : fullbrightfocus&2)) mdl.flags |= MDL_FULLBRIGHT;
 
-            if((d != focus && playershadow < 2) || playershadow < 1 || (d == focus && d->isediting()) || (camera1->o.squaredist(d->o) > playershadowsqdist))
+            if((d != focus && playershadow < 2) || playershadow < 1 || (d == focus && d->isediting()) || (camera1->o.squaredist(d->o) > playershadowdist*playershadowdist))
                 mdl.flags |= MDL_NOSHADOW;
         }
-        else if(drawtex == DRAWTEX_HALO)
+
+        if(!(flags&MDL_NORENDER) && auraallow(camera1->o, d, third != 1))
         {
-            if(haloallow(camera1->o, d))
-            {
-                if(d == focus || d->ishighlight(focus) || focus->isobserver() || (m_team(gamemode, mutators) && focus->team == d->team))
-                    mdl.flags |= MDL_HALO_TOP;
-            }
-            else
-            {
-                loopi(MAXMDLMATERIALS) mdl.material[i] = bvec(0, 0, 0);
-                mdl.color.a = 0;
-            }
+            gameent *v = viewer();
+            bool ontop = d == focus || d->ishighlight(v) || viewall() || (m_team(gamemode, mutators) && v->team == d->team);
+            setaura(mdl, d->center(), damagecolour(d, vec::fromcolor(getcolour(d, playerauratone, playerauratonelevel, playerauratonemix)), playerauradamage, playerauradamagetime), ontop, client::radarfade(d));
         }
 
-        haloadjust(d->center(), mdl);
+        if(!(flags&MDL_NORENDER) && rimlightallow(camera1->o, d, third != 1))
+        {
+            vec rimcolour = damagecolour(d, vec::fromcolor(getcolour(d, playerrimlighttone, playerrimlighttonelevel, playerrimlighttonemix)), playerrimlightdamage, playerrimlightdamagetime);
+            if(d != focus) setrimlight(mdl, rimcolour, playerrimbright, playerrimsharp, playerrimglow, client::radarfade(d));
+            else if(third != 1) setrimlight(mdl, rimcolour, firstpersonrimbright, firstpersonrimsharp, firstpersonrimglow);
+            else setrimlight(mdl, rimcolour, thirdpersonrimbright, thirdpersonrimsharp, thirdpersonrimglow);
+        }
+
         rendermodel(mdlname, mdl, e);
     }
 
@@ -4959,31 +5182,30 @@ namespace game
         }
     }
 
-    void render(int n)
+    void renderplayers(int flags = 0)
     {
-        if(n != 2)
+        gameent *d;
+        int numdyns = numdynents();
+        bool third = thirdpersonview();
+        loopi(numdyns) if((d = (gameent *)iterdynents(i)) != NULL)
         {
-            gameent *d;
-            int numdyns = numdynents();
-            bool third = thirdpersonview();
-            loopi(numdyns) if((d = (gameent *)iterdynents(i)) != NULL)
-            {
-                if(drawtex == DRAWTEX_HALO) d->cleartags();
-                if(d->actortype == A_HAZARD) continue;
-                renderplayer(d, 1, d->curscale, d == focus ? MDL_AVATAR|(third ? MDL_FORCESHADOW : MDL_ONLYSHADOW) : 0, vec4(1, 1, 1, opacity(d, true)));
-            }
+            if(flags&MDL_NORENDER) d->cleartags();
+            if(d->actortype == A_HAZARD) continue;
+            renderplayer(d, 1, d->curscale, flags|(d == focus ? MDL_AVATAR|(third ? MDL_FORCESHADOW : MDL_ONLYSHADOW) : 0), vec4(1, 1, 1, opacity(d, true)));
         }
+    }
 
-        if(n != 1)
-        {
-            ai::render();
-            entities::render();
-            projs::render();
+    void render()
+    {
+        renderplayers();
 
-            if(m_capture(gamemode)) capture::render();
-            else if(m_defend(gamemode)) defend::render();
-            else if(m_bomber(gamemode)) bomber::render();
-        }
+        ai::render();
+        entities::render();
+        projs::render();
+
+        if(m_capture(gamemode)) capture::render();
+        else if(m_defend(gamemode)) defend::render();
+        else if(m_bomber(gamemode)) bomber::render();
     }
 
     void renderpost()
@@ -5007,12 +5229,13 @@ namespace game
         loopi(TAG_N_EJECT) calcfirstpersontag(d, TAG_EJECT + i);
     }
 
-    void renderavatar()
+    void renderavatar(int flags)
     {
         if(thirdpersonview() || focus->obliterated) return;
 
+        flags |= MDL_NOBATCH;
         vec4 color = vec4(1, 1, 1, opacity(focus, false, false));
-        if(firstpersoncamera) renderplayer(focus, 2, focus->curscale, MDL_NOBATCH, color);
+        if(firstpersoncamera) renderplayer(focus, 2, focus->curscale, flags, color);
         else if(firstpersonmodel)
         {
             float depthfov = firstpersondepthfov != 0 ? firstpersondepthfov : curfov;
@@ -5020,20 +5243,28 @@ namespace game
 
             setavatarscale(depthfov, firstpersondepth);
 
-            if(focus->isalive() && firstpersonmodel&1) renderplayer(focus, 0, focus->curscale, MDL_NOBATCH, color);
+            if(focus->isalive() && firstpersonmodel&1) renderplayer(focus, 0, focus->curscale, flags, color);
 
             if(focus->isalive() && firstpersonmodel&2)
             {
                 bool onfloor = !(A(focus->actortype, abilities)&(1<<A_A_FLOAT)) && (focus->physstate >= PHYS_SLOPE || physics::sticktospecial(focus, false) || physics::liquidcheck(focus));
                 float depth = (!onfloor && focus->action[AC_SPECIAL]) || focus->impulse[IM_TYPE] == IM_T_KICK || focus->hasparkour() ? firstpersonbodydepthkick : firstpersonbodydepth;
                 setavatarscale(firstpersonbodydepthfov != 0 ? firstpersonbodydepthfov : curfov, depth);
-                renderplayer(focus, 2, focus->curscale, MDL_NOBATCH, color);
+                renderplayer(focus, 2, focus->curscale, flags, color);
             }
         }
 
         calcfirstpersontags(focus);
 
-        if(drawtex != DRAWTEX_HALO) rendercheck(focus, false);
+        if(!(flags&MDL_NORENDER)) rendercheck(focus, false);
+    }
+
+    void renderavatar() { renderavatar(0); }
+
+    void rendertags()
+    {   // update animations and tags before anything else in the frame uses them
+        renderplayers(MDL_NORENDER|MDL_NOBATCH);
+        renderavatar(MDL_NORENDER);
     }
 
     void initplayerpreview()
@@ -5051,7 +5282,23 @@ namespace game
         previewent->aboveeye = 1;
     }
 
-    void renderplayerpreview(float scale, const vec4 &mcolor, const char *actions, float yaw, float offsetyaw)
+    // loads everything a preview will draw ahead of time, as loading in the middle of drawing it breaks the render
+    void prepareplayerpreview(const char *actions)
+    {
+        if(!previewent) initplayerpreview();
+        if(actions && *actions) execute(actions);
+        modelstate mdl;
+        modelattach mdlattach[VANITYMAX + ATTACHMENTMAX];
+        const char *mdlname = getplayerstate(previewent, mdl, 1, 1, MDL_NORENDER, mdlattach, false);
+        if(mdlname && *mdlname) loadmodel(mdlname);
+        for(int i = 0; i < VANITYMAX + ATTACHMENTMAX && mdlattach[i].tag; i++) if(mdlattach[i].name) loadmodel(mdlattach[i].name);
+        getplayermixer(previewent, mdl, 1);
+        previewanim = previewanimtime = -1;
+        previewanimoffset = previewanimblend = 0;
+        previewanimspeed = previewfade = 1;
+    }
+
+    void renderplayerpreview(float scale, const vec4 &mcolor, const char *actions, float yaw, float offsetyaw, animinterpinfo *interp)
     {
         if(!previewent) initplayerpreview();
         previewent->yaw = yaw;
@@ -5061,14 +5308,21 @@ namespace game
         previewent->o = calcmodelpreviewpos(vec(xyrad, zrad), previewent->yaw).addz(previewent->height - zrad);
         previewent->yaw += offsetyaw;
         previewent->cleartags();
+        // previews share the entity, so each one keeps its own animation blending until endplayerpreview
+        if(interp) loopi(MAXANIMPARTS) swap(previewent->animinterp[i], interp[i]);
         renderplayer(previewent, 1, scale, 0, mcolor, true);
+        previewanim = previewanimtime = -1;
+        previewanimoffset = previewanimblend = 0;
+        previewanimspeed = previewfade = 1;
     }
 
-    vec playerpreviewvanitypos(int vanity, bool relative)
-    {
-        if(!previewent || !vanitytypetags.inrange(vanity)) return vec(0, 0, 0);
-
-        return relative ? vec(previewent->o).sub(previewent->tag[vanity]) : previewent->tag[vanity];
+    void endplayerpreview(animinterpinfo *interp, vector<vec> &tags, vec &origin)
+    {   // called once the preview batches have rendered, keeping what the next preview to use the entity will overwrite
+        if(!previewent) return;
+        if(interp) loopi(MAXANIMPARTS) swap(previewent->animinterp[i], interp[i]);
+        origin = previewent->o;
+        tags.setsize(0);
+        tags.put(previewent->tag, TAG_MAX);
     }
 
     #define PLAYERPREV(name, arglist, argexpr, body) ICOMMAND(0, uiplayerpreview##name, arglist, argexpr, if(previewent) { body; });
@@ -5125,6 +5379,29 @@ namespace game
         #undef RESIDUAL
     }
     PLAYERPREV(residual, "ibbb", (int *n, int *q, int *r, int *s), setplayerprevresidual(*n, *q, *r, *s));
+
+    // 1:<animation name or index> 2:<hold at millis, or loop when negative> 3:<speed> 4:<millis into the loop to start from>
+    void setplayerprevanim(const char *name, int time, float speed, int offset)
+    {
+        previewanim = -1;
+        if(isdigit(name[0])) previewanim = clamp(parseint(name), 0, ANIM_MAX-1);
+        else if(*name)
+        {
+            loopi(int(sizeof(animnames)/sizeof(animnames[0]))) if(!strcmp(animnames[i], name)) { previewanim = i; break; }
+            if(previewanim < 0)
+            {
+                vector<int> anims;
+                findanims(name, anims);
+                if(anims.length()) previewanim = anims[0];
+            }
+        }
+        previewanimtime = time;
+        previewanimspeed = speed > 0 ? speed : 1;
+        previewanimoffset = -max(offset, 0) - 1; // never 0, which the engine replaces with its own
+    }
+    ICOMMAND(0, uiplayerpreviewanim, "sbfi", (char *s, int *t, float *f, int *o), setplayerprevanim(s, *t, *f, *o));
+    ICOMMAND(0, uiplayerpreviewblend, "i", (int *n), previewanimblend = max(*n, 0)); // millis to blend into a new animation, 0 for animationinterpolationtime
+    ICOMMAND(0, uiplayerpreviewfade, "f", (float *n), previewfade = clamp(*n, 0.0f, 1.0f));
     #undef PLAYERPREV
 
     bool clientoption(char *arg) { return false; }

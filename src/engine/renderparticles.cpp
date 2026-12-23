@@ -3,11 +3,12 @@
 #include "engine.h"
 
 Shader *particleshader = NULL, *particlenotextureshader = NULL, *particletextshader = NULL, *particleenvshader = NULL, *particlesoftshader = NULL,
-       *particlehazeshader = NULL, *particlehazemixshader = NULL;
+       *particlehazeshader = NULL, *particlemulshader = NULL;
 
 VAR(IDF_PERSIST, particlelayers, 0, 1, 1);
 VAR(IDF_PERSIST, particletext, 0, 1, 1);
 VAR(IDF_PERSIST, particleicon, 0, 1, 1);
+extern float textantialias;
 FVAR(IDF_PERSIST, particlebright, 0, 2, 100);
 VAR(IDF_PERSIST, particlesize, 20, 100, 500);
 VAR(IDF_PERSIST, particlewind, 0, 1, 1);
@@ -24,18 +25,36 @@ VAR(IDF_PERSIST, softparticles, 0, 1, 1);
 VAR(IDF_PERSIST, softparticleblend, 1, 8, 64);
 
 Texture *particletex = NULL;
-VAR(IDF_PERSIST, particlehaze, 0, 1, 1);
-FVAR(IDF_PERSIST, particlehazeblend, 0, 1, 1);
-SVARF(IDF_PERSIST, particlehazetex, "textures/watern", particletex = textureload(particlehazetex, 0, true, false));
-FVAR(IDF_PERSIST, particlehazedist, 0, 64, FVAR_MAX);
-FVAR(IDF_PERSIST, particlehazemargin, 0, 8, FVAR_MAX);
-FVAR(IDF_PERSIST, particlehazescalex, FVAR_NONZERO, 0.5f, FVAR_MAX);
-FVAR(IDF_PERSIST, particlehazescaley, FVAR_NONZERO, 1, FVAR_MAX);
-FVAR(IDF_PERSIST, particlehazerefract, FVAR_NONZERO, 2, 10);
-FVAR(IDF_PERSIST, particlehazerefract2, FVAR_NONZERO, 4, 10);
-FVAR(IDF_PERSIST, particlehazerefract3, FVAR_NONZERO, 8, 10);
-FVAR(IDF_PERSIST, particlehazescrollx, FVAR_MIN, 0, FVAR_MAX);
-FVAR(IDF_PERSIST, particlehazescrolly, FVAR_MIN, -0.5f, FVAR_MAX);
+VAR(IDF_PERSIST, particlehaze, 0, 1, 1); // whether haze particles bend what lies behind them; their colour is drawn either way
+
+// the same for every player, as each haze particle sets how it bends with setparticlehaze
+FVAR(0, particlehazeblend, 0, 1, 1);
+SVARF(0, particlehazetex, "textures/watern", particletex = textureload(particlehazetex, 0, true, false));
+FVAR(0, particlehazedist, 0, 64, FVAR_MAX);
+FVAR(0, particlehazemargin, 0, 8, FVAR_MAX);
+FVAR(0, particlehazescalex, FVAR_NONZERO, 0.5f, FVAR_MAX);
+FVAR(0, particlehazescaley, FVAR_NONZERO, 1, FVAR_MAX);
+
+// how the haze particles made next bend, packed as they go to the vertices
+struct ParticleHazeState
+{
+    bvec4 packed;
+
+    ParticleHazeState() { set(); }
+
+    void set(float refract = PART_HAZE_REFRACT, float scale = PART_HAZE_SCALE, float scrollx = PART_HAZE_SCROLLX, float scrolly = PART_HAZE_SCROLLY)
+    {
+        packed.x = uchar(clamp(refract/PART_HAZE_REFRACT_MAX, 0.0f, 1.0f)*255 + 0.5f);
+        packed.y = uchar(clamp(scale/PART_HAZE_SCALE_MAX, 0.0f, 1.0f)*255 + 0.5f);
+        packed.z = uchar(clamp(int(roundf(scrollx/PART_HAZE_SCROLL_MAX*127)), -127, 127) + 128);
+        packed.w = uchar(clamp(int(roundf(scrolly/PART_HAZE_SCROLL_MAX*127)), -127, 127) + 128);
+    }
+} parthaze;
+
+void setparticlehaze(float refract, float scale, float scrollx, float scrolly)
+{
+    parthaze.set(refract, scale, scrollx, scrolly);
+}
 
 VARR(numenvparts, 0);
 
@@ -124,7 +143,7 @@ const char *partnames[] = { "part", "tape", "trail", "text", "explosion", "light
 struct partvert
 {
     vec pos;
-    bvec4 color;
+    bvec4 color, haze;
     bvec hintcolor;
     vec2 tc, hintblend;
 };
@@ -556,8 +575,9 @@ struct portalrenderer : listrenderer<portal>
         {
             matrix3 e;
             e.identity();
-            e.rotate_around_y(-p->destpitch*RAD);
-            e.rotate_around_z(-(p->destyaw+180.f)*RAD);
+            e.rotate_around_z(p->destyaw*RAD);
+            e.rotate_around_x((p->destpitch+p->pitch)*RAD);
+            e.rotate_around_z(-(p->yaw+180.f)*RAD);
             LOCALPARAM(envmatrix, e);
             LOCALPARAMF(envblend, p->envmapblend);
             glActiveTexture_(GL_TEXTURE1);
@@ -599,21 +619,23 @@ struct portalrenderer : listrenderer<portal>
 struct icon : listparticle<icon>
 {
     Texture *tex;
-    float start, length, end;
+    float start, length, end, outline;
 };
 
 struct iconrenderer : listrenderer<icon>
 {
     Texture *lasttex;
+    float lastoutline;
     bool inrender;
 
     iconrenderer(int type = 0)
-        : listrenderer<icon>(type|PT_ICON|PT_LERP), inrender(false)
+        : listrenderer<icon>(type|PT_ICON|PT_LERP|PT_SHADER), lastoutline(-1), inrender(false)
     {}
 
     void startrender()
     {
         lasttex = NULL;
+        lastoutline = -1; // force a shader change on the first icon
         gle::defvertex();
         gle::deftexcoord0();
         gle::defcolor(4, GL_UNSIGNED_BYTE);
@@ -626,18 +648,37 @@ struct iconrenderer : listrenderer<icon>
         if(inrender) gle::end();
     }
 
+    void setoutline(icon *p)
+    {
+        if(p->outline > 0)
+        {   // an outline copy is a distance field, drawn as text is with a dark band outside its edge
+            particletextshader->set();
+            GLOBALPARAMF(textshape, 0, textantialias);
+            LOCALPARAMF(textparams, 0.5f - p->outline, 0.5f - p->outline, 0.5f, 0.5f);
+            LOCALPARAMF(textfield, OUTLINECOPY_PAD*0.5f/(OUTLINECOPY_SPREAD*max(p->tex->w, p->tex->h)), 0);
+        }
+        else
+        {
+            particleshader->set();
+            LOCALPARAMF(colorscale, ldrscale, ldrscale, ldrscale, 1);
+        }
+        lastoutline = p->outline;
+    }
+
     void renderpart(icon *p, int blend, int ts, float size)
     {
-        if(p->tex != lasttex)
+        if(p->tex != lasttex || p->outline != lastoutline)
         {
             if(inrender) gle::end();
             inrender = false;
+            if(p->outline != lastoutline || (p->outline > 0 && p->tex != lasttex)) setoutline(p);
             settexture(p->tex);
             lasttex = p->tex;
         }
 
         matrix4x3 m(camright, vec(camup).neg(), vec(camdir).neg(), p->o);
         float aspect = p->tex->w/float(p->tex->h);
+        if(p->outline > 0) size *= OUTLINECOPY_PAD; // the copy has room around the icon, so it keeps its size
         m.scale(size*aspect, size, 1);
 
         bvec4 color(p->color.r, p->color.g, p->color.b, uchar(p->blend*blend));
@@ -679,10 +720,20 @@ struct iconrenderer : listrenderer<icon>
         }
     }
 
-    icon *addicon(const vec &o, Texture *tex, int fade, int color, float size, float blend, int hintcolor, float hintblend, float gravity, int collide, float start, float length, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f)
+    icon *addicon(const vec &o, Texture *tex, int fade, int color, float size, float blend, int hintcolor, float hintblend, float gravity, int collide, float start, float length, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f, float outline = 0)
     {
         icon *p = (icon *)listrenderer<icon>::addpart(o, vec(0, 0, 0), fade, color, size, blend, hintcolor, hintblend, gravity, collide, 0, NULL, envcolor, envblend);
         p->tex = tex;
+        p->outline = 0;
+        if(outline > 0)
+        {   // icons with no outline copy are drawn as they are
+            Texture *t = outlinetexture(tex);
+            if(t)
+            {
+                p->tex = t;
+                p->outline = min(outline, 0.45f);
+            }
+        }
         p->start = start;
         p->length = length;
         p->end = p->start + p->length;
@@ -877,6 +928,7 @@ struct varenderer : partrenderer
         p->val = val;
         p->owner = pl;
         p->flags = 0x80 | (rndmask ? rnd(0x80) & rndmask : 0);
+        if(type&PT_HAZE) p->haze = parthaze.packed;
         p->enviro = enviroparts;
         p->inmaterial = type&PT_MATERIAL ? lookupmaterial(p->o) : -1;
         p->wind.reset();
@@ -997,6 +1049,7 @@ struct varenderer : partrenderer
 
             if(type&PT_MOD) SETMODCOLOR
             else SETCOLOR
+            if(type&PT_HAZE) loopi(4) vs[i].haze = p->haze;
         }
         else if(type&PT_MOD) SETMODCOLOR
         else loopi(4) vs[i].color.a = uchar(p->blend*blend);
@@ -1053,6 +1106,11 @@ struct varenderer : partrenderer
         gle::colorpointer(sizeof(partvert), ptr->color.v);
         gle::hintcolorpointer(sizeof(partvert), ptr->hintcolor.v);
         gle::hintblendpointer(sizeof(partvert), ptr->hintblend.v);
+        if(type&PT_HAZE)
+        {
+            gle::texcoord1pointer(sizeof(partvert), ptr->haze.v, GL_UNSIGNED_BYTE, 4, GL_TRUE);
+            gle::enabletexcoord1();
+        }
         gle::enablevertex();
         gle::enabletexcoord0();
         gle::enablecolor();
@@ -1065,6 +1123,7 @@ struct varenderer : partrenderer
         gle::disablequads();
         gle::disablevertex();
         gle::disabletexcoord0();
+        if(type&PT_HAZE) gle::disabletexcoord1();
         gle::disablecolor();
         gle::disablehintcolor();
         gle::disablehintblend();
@@ -1349,8 +1408,8 @@ static partrenderer *parts[] =
     new quadrenderer("<comp:1,1,2>fire", PT_PART|PT_BRIGHT|PT_HFLIP|PT_RND4|PT_WIND),
     new quadrenderer("<grey>particles/plasma", PT_SOFT|PT_PART|PT_BRIGHT|PT_FLIP|PT_WIND),
     new quadrenderer("<grey>particles/plasma", PT_PART|PT_BRIGHT|PT_FLIP|PT_WIND),
-    new quadrenderer("<grey>particles/electric", PT_SOFT|PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
-    new quadrenderer("<grey>particles/electric", PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
+    new quadrenderer("<comp:1,1,2>electric", PT_SOFT|PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
+    new quadrenderer("<comp:1,1,2>electric", PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
     new quadrenderer("<grey>particles/eleczap", PT_SOFT|PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
     new quadrenderer("<grey>particles/eleczap", PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
     new quadrenderer("<comp:1,1,2>fire", PT_PART|PT_BRIGHT|PT_HFLIP|PT_RND4|PT_BRIGHT|PT_WIND),
@@ -1372,6 +1431,8 @@ static partrenderer *parts[] =
     new quadrenderer("<grey>particles/splash", PT_PART|PT_BRIGHT|PT_RND4|PT_FLIP|PT_WIND),
     new quadrenderer("<comp:1,1,2>bubble", PT_HAZE|PT_PART|PT_RND4|PT_FLIP|PT_WIND),
     new quadrenderer("<comp:1,1,2>bubble", PT_SOFT|PT_PART|PT_RND4|PT_FLIP|PT_MATERIAL),
+    new quadrenderer("<comp:0,0.25,2>ring", PT_SOFT|PT_PART|PT_BRIGHT),
+    new quadrenderer("<comp:0,0.25,2>ring", PT_PART|PT_BRIGHT),
     &texts, &textontop,
     &explosions, &shockwaves, &shockballs, &glimmerballs, &lightnings, &lightzaps,
     &flares // must be done last!
@@ -1395,7 +1456,7 @@ void initparticles()
     if(!particleenvshader) particleenvshader = lookupshaderbyname("particleenv");
     if(!particlesoftshader) particlesoftshader = lookupshaderbyname("particlesoft");
     if(!particlehazeshader) particlehazeshader = lookupshaderbyname("particlehaze");
-    if(!particlehazemixshader) particlehazemixshader = lookupshaderbyname("particlehazemix");
+    if(!particlemulshader) particlemulshader = lookupshaderbyname("particlemul");
     loopi(sizeof(parts)/sizeof(parts[0])) parts[i]->init(parts[i]->type&PT_FEW ? min(fewparticles, maxparticles) : maxparticles);
     loopi(sizeof(parts)/sizeof(parts[0]))
     {
@@ -1433,7 +1494,12 @@ void debugparticles()
     pophudmatrix();
 }
 
-bool hazeparticles = false;
+bool hashazeparticles()
+{
+    if(!particlehaze) return false;
+    loopi(sizeof(parts)/sizeof(parts[0])) if(parts[i]->type&PT_HAZE && parts[i]->haswork()) return true;
+    return false;
+}
 
 void renderparticles(int layer)
 {
@@ -1453,12 +1519,7 @@ void renderparticles(int layer)
     {
         partrenderer *p = parts[partsorder[i]];
         if((p->type&PT_NOLAYER) == excludemask || !p->haswork()) continue;
-        if(p->type&PT_HAZE)
-        {
-            if(particlehaze) hazeparticles = true;
-            else p->reset();
-            continue;
-        }
+        if(p->type&PT_HAZE) continue; // drawn below
 
         if(!rendered)
         {
@@ -1521,53 +1582,54 @@ void renderparticles(int layer)
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
     }
+
+    // haze particles multiply their colour into what lies behind them here, and bend it through the haze buffer
+    bool hazed = false;
+    loopi(sizeof(parts)/sizeof(parts[0]))
+    {
+        partrenderer *p = parts[partsorder[i]];
+        if(!(p->type&PT_HAZE) || (p->type&PT_NOLAYER) == excludemask || !p->haswork()) continue;
+        if(!hazed)
+        {
+            hazed = true;
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR);
+            zerofogcolor();
+            particlemulshader->set();
+            LOCALPARAMF(colorscale, 1, 1, 1, 1);
+        }
+        p->render();
+    }
+    if(hazed)
+    {
+        resetfogcolor();
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    }
     canstep = false;
 
     if(!drawtex) endtimer(parttimer);
 }
 
-void renderhazeparticles(GLuint hazertex, bool hazemix)
+// draws the bend of the haze particles into the haze buffer, which is bound with additive blending
+void renderhazeparticles()
 {
-    if(!particlehaze)
-    {
-        hazeparticles = false;
-        return;
-    }
-    timer *parttimer = drawtex ? NULL : begintimer("Particles", false);
+    timer *parttimer = drawtex ? NULL : begintimer("Haze particles", false);
 
     if(!particletex) particletex = textureload(particlehazetex, 0, true, false);
-    canstep = !drawtex;
-
-    glDepthMask(GL_FALSE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    glActiveTexture_(GL_TEXTURE0 + TEX_EARLY_DEPTH);
-    if(msaalight) glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msearlydepthtex);
-    else glBindTexture(GL_TEXTURE_RECTANGLE, earlydepthtex);
+    canstep = false;
 
     glActiveTexture_(GL_TEXTURE4);
     settexture(particletex);
-
-    glActiveTexture_(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_RECTANGLE, hazertex);
     glActiveTexture_(GL_TEXTURE0);
 
-    float scroll = lastmillis/1000.0f;
-    GLOBALPARAMF(hazerefract, particlehazerefract, particlehazerefract2, particlehazerefract3);
-    GLOBALPARAMF(hazetexgen, particlehazescalex, particlehazescaley, particlehazescrollx*scroll, particlehazescrolly*scroll);
+    GLOBALPARAMF(hazetexgen, particlehazescalex, particlehazescaley, lastmillis/1000.0f);
+    GLOBALPARAMF(hazepartlimits, PART_HAZE_REFRACT_MAX, PART_HAZE_SCALE_MAX, PART_HAZE_SCROLL_MAX);
     GLOBALPARAMF(hazeparams, 1.0f/particlehazedist, 1.0f/particlehazemargin);
 
-    if(hazemix)
-    {
-        const bvec &color = worldcols[WORLDCOL_F_HAZE];
-        float colormix = gethazecolourmix(), blend = gethazeblend();
-        GLOBALPARAMF(worldhazecolor, color.x*ldrscaleb, color.y*ldrscaleb, color.z*ldrscaleb, colormix*blend);
-        float margin = gethazemargin(), mindist = gethazemindist(), maxdist = max(max(mindist, gethazemaxdist())-mindist, margin);
-        GLOBALPARAMF(worldhazeparams, mindist, 1.0f/maxdist, 1.0f/margin);
-        particlehazemixshader->set();
-    }
-    else particlehazeshader->set();
+    particlehazeshader->set();
     LOCALPARAMF(colorscale, 1, 1, 1, particlehazeblend);
 
     loopi(sizeof(parts)/sizeof(parts[0]))
@@ -1577,11 +1639,7 @@ void renderhazeparticles(GLuint hazertex, bool hazemix)
         p->render();
     }
 
-    glDisable(GL_BLEND);
-    glDepthMask(GL_TRUE);
-    canstep = hazeparticles = false;
-
-    if(!drawtex) endtimer(parttimer);
+    if(parttimer) endtimer(parttimer);
 }
 
 static int addedparticles = 0;
@@ -1757,22 +1815,22 @@ void part_portal(const vec &o, float size, float blend, float yaw, float pitch, 
     p->addportal(o, fade, color, size, blend, yaw, pitch, envmap, envblend, destyaw, destpitch, hintcolor, hintblend);
 }
 
-void part_icons(const vec &o, Texture *tex, int type, float size, float blend, float gravity, int collide, int fade, int color, int hintcolor, float hintblend, float start, float length, physent *pl, int envcolor, float envblend)
+void part_icons(const vec &o, Texture *tex, int type, float size, float blend, float gravity, int collide, int fade, int color, int hintcolor, float hintblend, float start, float length, physent *pl, int envcolor, float envblend, float outline)
 {
     if(!canaddparticles() || (parts[type]->type&PT_TYPE) != PT_ICON) return;
     if(!particleicon || camera1->o.dist(o) > maxparticleicondistance) return;
     iconrenderer *p = (iconrenderer *)parts[type];
-    p->addicon(o, tex, fade, color, size, blend, hintcolor, hintblend, gravity, collide, start, length, pl, envcolor, envblend);
+    p->addicon(o, tex, fade, color, size, blend, hintcolor, hintblend, gravity, collide, start, length, pl, envcolor, envblend, outline);
 }
 
-void part_icon(const vec &o, Texture *tex, float size, float blend, float gravity, int collide, int fade, int color, int hintcolor, float hintblend, float start, float length, physent *pl, int envcolor, float envblend)
+void part_icon(const vec &o, Texture *tex, float size, float blend, float gravity, int collide, int fade, int color, int hintcolor, float hintblend, float start, float length, physent *pl, int envcolor, float envblend, float outline)
 {
-    part_icons(o, tex, PART_ICON, size, blend, gravity, collide, fade, color, hintcolor, hintblend, start, length, pl, envcolor, envblend);
+    part_icons(o, tex, PART_ICON, size, blend, gravity, collide, fade, color, hintcolor, hintblend, start, length, pl, envcolor, envblend, outline);
 }
 
-void part_icon_ontop(const vec &o, Texture *tex, float size, float blend, float gravity, int collide, int fade, int color, int hintcolor, float hintblend, float start, float length, physent *pl, int envcolor, float envblend)
+void part_icon_ontop(const vec &o, Texture *tex, float size, float blend, float gravity, int collide, int fade, int color, int hintcolor, float hintblend, float start, float length, physent *pl, int envcolor, float envblend, float outline)
 {
-    part_icons(o, tex, PART_ICON_ONTOP, size, blend, gravity, collide, fade, color, hintcolor, hintblend, start, length, pl, envcolor, envblend);
+    part_icons(o, tex, PART_ICON_ONTOP, size, blend, gravity, collide, fade, color, hintcolor, hintblend, start, length, pl, envcolor, envblend, outline);
 }
 
 void part_line(const vec &o, const vec &v, float size, float blend, int fade, int color, int type)
@@ -1863,38 +1921,28 @@ VAR(IDF_PERSIST, weatherdropheight, 0, 200, VAR_MAX);
 FVAR(IDF_PERSIST, weatherviewangle, 1, 160, 360);
 FVAR(IDF_PERSIST, weatherdropnumscale, 0, 1.0f, FVAR_MAX);
 
-#define MPVVARS(name) \
-    FVAR(IDF_MAP, weatherdrops##name, 0, 0, FVAR_MAX); \
-    VAR(IDF_MAP, weatherdroppart##name, PART_FIREBALL_LERP, PART_RAIN, PART_LAST); \
-    VAR(IDF_MAP, weatherdropcollide##name, -2, -1, STAIN_MAX); \
-    VAR(IDF_MAP, weatherdropfade##name, 1, 750, VAR_MAX); \
-    VAR(IDF_MAP, weatherdropgravity##name, VAR_MIN, 300, VAR_MAX); \
-    PCVAR(IDF_MAP, weatherdropcolour##name, 0xFFFFFF); \
-    PCVAR(IDF_MAP, weatherdrophintcolour##name, 0xFFFFFF); \
-    PCVAR(IDF_MAP, weatherdropenvcolour##name, 0xFFFFFF); \
-    FVAR(IDF_MAP, weatherdrophintblend##name, 0, 0, 1); \
-    FVAR(IDF_MAP, weatherdropblend##name, 0, 0.4f, 1); \
-    FVAR(IDF_MAP, weatherdropenvblend##name, 0, 0.5f, 1); \
-    FVAR(IDF_MAP, weatherdropsize##name, FVAR_NONZERO, 0.15f, FVAR_MAX); \
-    FVAR(IDF_MAP, weatherdroplen##name, FVAR_NONZERO, 1, FVAR_MAX); \
-    FVAR(IDF_MAP, weatherdropvariance##name, 0, 0.05f, 1); \
-    VAR(IDF_MAP, weatherdropmindist##name, 0, 0, VAR_MAX); \
-    VAR(IDF_MAP, weatherdropmaxdist##name, 0, 0, VAR_MAX);
-MPVVARS();
-MPVVARS(alt);
-
-#define GETMPV(name, type) \
-    type get##name() \
-    { \
-        if(checkmapvariant(MPV_ALTERNATE)) return name##alt; \
-        return name; \
-    }
+MPVDECL(FVAR, IDF_MAP, weatherdrops, 0, 0, FVAR_MAX);
+MPVDECL(VAR, IDF_MAP, weatherdroppart, PART_FIREBALL_LERP, PART_RAIN, PART_LAST);
+MPVDECL(VAR, IDF_MAP, weatherdropcollide, -2, -1, STAIN_MAX);
+MPVDECL(VAR, IDF_MAP, weatherdropfade, 1, 750, VAR_MAX);
+MPVDECL(VAR, IDF_MAP, weatherdropgravity, VAR_MIN, 300, VAR_MAX);
+MPVDECL(PCVAR, IDF_MAP, weatherdropcolour, 0xFFFFFF);
+MPVDECL(PCVAR, IDF_MAP, weatherdrophintcolour, 0xFFFFFF);
+MPVDECL(PCVAR, IDF_MAP, weatherdropenvcolour, 0xFFFFFF);
+MPVDECL(FVAR, IDF_MAP, weatherdrophintblend, 0, 0, 1);
+MPVDECL(FVAR, IDF_MAP, weatherdropblend, 0, 0.4f, 1);
+MPVDECL(FVAR, IDF_MAP, weatherdropenvblend, 0, 0.5f, 1);
+MPVDECL(FVAR, IDF_MAP, weatherdropsize, FVAR_NONZERO, 0.15f, FVAR_MAX);
+MPVDECL(FVAR, IDF_MAP, weatherdroplen, FVAR_NONZERO, 1, FVAR_MAX);
+MPVDECL(FVAR, IDF_MAP, weatherdropvariance, 0, 0.05f, 1);
+MPVDECL(VAR, IDF_MAP, weatherdropmindist, 0, 0, VAR_MAX);
+MPVDECL(VAR, IDF_MAP, weatherdropmaxdist, 0, 0, VAR_MAX);
 
 #define GETMPVDARK(name, type) \
     type get##name() \
     { \
         static int res; \
-        res = int((checkmapvariant(MPV_ALTERNATE) ? name##alt : name)*game::darkness(DARK_PART)); \
+        res = int(MPV(name)*game::darkness(DARK_PART)); \
         return res; \
     }
 
@@ -2200,12 +2248,12 @@ void makeparticle(const vec &o, attrvector &attr)
             regularsplash(PART_SPARK, color, 10, 4, 200, offsetvec(o, attr[1], rnd(10)), 0.6f, 1.f, hintcolor, hintblend);
             break;
         }
-        case 3: // fire ball - <size> <rgb> <type> <blend>
+        case 3: // fire ball - <size> <rgb> <type> <blend> <palette> <palindex>
         {
             int types[4] = { PART_EXPLOSION, PART_SHOCKWAVE, PART_SHOCKBALL, PART_GLIMMERY }, type = types[attr[3] >= 0 && attr[3] <= 3 ? attr[3] : 0];
             float blend = attr[4] > 0 && attr[4] < 100 ? attr[4]/100.f : 1.f;
             float hintblend = attr[18] > 0 ? attr[18]/100.f : 0.f;
-            int color = partcolour(attr[2], attr[3], attr[4]), hintcolor = attr[17] > 0 ? attr[17] : vec::fromcolor(color).neg().tohexcolor();
+            int color = partcolour(attr[2], attr[5], attr[6]), hintcolor = attr[17] > 0 ? attr[17] : vec::fromcolor(color).neg().tohexcolor();
             newparticle(o, vec(0, 0, 0), 1, type, color, 4.f, blend, hintcolor, hintblend, 0, 0, 1+attr[1]);
             break;
         }
@@ -2239,8 +2287,12 @@ void makeparticle(const vec &o, attrvector &attr)
                 hintcolor = attr[17] > 0 ? attr[17] : vec::fromcolor(color).neg().tohexcolor();
 
             float size = attr[5] != 0 ? attr[5]/100.f : sizemap[mapped], vel = !istape ? attr[8] : 1, blend = attr[11] > 0 ? attr[11]/100.f : 1.f, hintblend = attr[18] > 0 ? attr[18]/100.f : 0.f;
+            // haze in hundredths, or the default where 0: bend strength, ripple size and ripple drift a second
+            if(ishaze) setparticlehaze(attr[19] ? attr[19]/100.f : PART_HAZE_REFRACT, attr[20] ? attr[20]/100.f : PART_HAZE_SCALE,
+                attr[21] ? attr[21]/100.f : PART_HAZE_SCROLLX, attr[22] ? attr[22]/100.f : PART_HAZE_SCROLLY);
             if(attr[1] >= 256) regularshape(type, max(1+attr[2], 1), color, attr[1]-256, 5, fade, o, size, blend, hintcolor, hintblend, gravity, stain, vel);
             else newparticle(o, vec(offsetvec(!istape ? vec(0, 0, 0) : o, attr[1], max(1+attr[2], 0))).mul(vel), fade, type, color, size, blend, hintcolor, hintblend, gravity, stain);
+            if(ishaze) setparticlehaze();
             break;
         }
         case 14: // flames <radius> <height> <rgb>

@@ -27,6 +27,7 @@ enum
     SND_NOFILTER = 1<<13,   // disable filtering
     SND_PREVIEW  = 1<<14,   // sound is a preview
     SND_DUCKING  = 1<<15,   // sound is ducking other sounds
+    SND_YIELD    = 1<<16,   // music in a match gives way to this sound by how loud it's heard
     SND_MASKF    = SND_LOOP|SND_MAP,
     SND_LAST     = 7        // top N are used for entities
 };
@@ -34,16 +35,24 @@ enum
 #ifndef STANDALONE
 #define SOUNDMINDIST        16.0f
 #define SOUNDMAXDIST        10000.f
+#define SOUNDFLOORSTART      1.1f // a streamed sound starts this far above the floor it stops at, so it doesn't flicker at the edge
+#define SND_ENTYIELD        (1<<SND_LAST) // the entity flag asking for SND_YIELD, past the ones entities share with sounds
 
 extern bool al_ext_efx, al_soft_spatialize, al_ext_float32;
 
 extern bool nosound;
-extern float soundmastervol, soundeffectvol, soundmusicvol, soundrefdist, soundrolloff;
+extern float soundmastervol, soundeffectvol, soundrefdist, soundrolloff;
+
+// what the music is playing over, each with its own volume
+enum { MUSIC_MENU = 0, MUSIC_PROGRESS, MUSIC_INTERMISSION, MUSIC_GAME, MUSIC_EDIT, MUSIC_MAX };
+extern int musiccontext;
+extern float soundmusicvolume();
 extern int soundmusicfadein, soundmusicfadeout;
 
 #define SOUND_FDRS 2
 #define SOUND_MDRS 4
 #define SOUND_EXTS 4
+#define SOUND_MAXSAMPLES (1<<26) // the most samples a sound held whole may have, about 23 minutes of 48 kHz stereo
 
 #ifdef CPP_ENGINE_SOUND
 const char *sounddirs[SOUND_FDRS] = { "", "sounds/" },
@@ -51,6 +60,8 @@ const char *sounddirs[SOUND_FDRS] = { "", "sounds/" },
            *soundexts[SOUND_EXTS] = { "", ".ogg", ".flac", ".wav" };
 #else
 extern const char *sounddirs[SOUND_FDRS], *musicdirs[SOUND_MDRS], *soundexts[SOUND_EXTS];
+extern bool portsound(const char *name, bool music, int variants, string &out);
+extern void portmapsounds();
 #endif
 
 #include "AL/al.h"
@@ -116,13 +127,16 @@ struct soundfile
     size_t size;
     SNDFILE *sndfile;
     stream *viofile;
+    bool downmix;
 
     soundfile() { reset(); }
     ~soundfile() { clear(); }
 
-    bool setup(const char *name, int t, int m);
+    bool setup(const char *name, int t, int m, bool streamed = false);
     bool setupmus();
     bool fillmus(bool retry = false);
+    float time() { return info.samplerate > 0 ? info.frames / float(info.samplerate) : 0.f; }
+    void seek(float secs);
     bool setupsnd();
     void reset();
     void clear();
@@ -130,18 +144,19 @@ struct soundfile
 
 struct soundsample
 {
-    char *name;
+    char *name, *file; // file is where a streamed sound reads from, found on the given redirect pass
     ALuint buffer;
     float time;
+    int filepass;
 
-    soundsample() : name(NULL) { reset(); }
+    soundsample() : name(NULL), file(NULL), filepass(0) { reset(); }
     ~soundsample() { clear(); }
 
     ALenum setup(soundfile *s);
     void reset();
     void cleanup();
     void clear();
-    bool valid();
+    bool valid(bool streamed = false);
 };
 extern hashnameset<soundsample> soundsamples;
 
@@ -151,8 +166,9 @@ struct soundslot
     char *name;
     int variants;
     float gain, pitch, rolloff, refdist, maxdist;
+    bool streamed; // read as it plays rather than held whole in memory
 
-    soundslot() : name(NULL), variants(1), gain(1), pitch(1), rolloff(1), refdist(-1), maxdist(-1) {}
+    soundslot() : name(NULL), variants(1), gain(1), pitch(1), rolloff(1), refdist(-1), maxdist(-1), streamed(false) {}
     ~soundslot() { DELETEA(name); }
 
     void reset();
@@ -215,6 +231,30 @@ struct soundenvzone
     bool isvalid();
 };
 
+#define MUSICBUFS 4
+#define MUSICSAMP 8192
+
+// feeds a source from its file a few buffers at a time, kept filled by the music thread
+struct soundstream
+{
+    ALuint source;
+    ALuint buffer[MUSICBUFS];
+    sf_count_t bufframes[MUSICBUFS], queuedframes;
+    soundfile *data;
+    bool looping, ended;
+
+    soundstream() : source(AL_INVALID), queuedframes(0), data(NULL), looping(true), ended(false) { loopi(MUSICBUFS) { buffer[i] = 0; bufframes[i] = 0; } }
+    ~soundstream() { clear(); }
+
+    ALenum setup(ALuint src, soundfile *s, bool looped, float offset);
+    ALenum fill(ALuint bufid);
+    void track(ALuint bufid, sf_count_t frames);
+    ALenum queue();
+    ALenum update();
+    ALenum seek(float offset);
+    void clear();
+};
+
 struct soundsource
 {
     enum
@@ -231,16 +271,21 @@ struct soundsource
     physent *owner;
     int index, flags, material, lastupdate, groupid;
     int millis, ends, slotnum, *hook;
-    float gain, curgain, pitch, curpitch, rolloff, refdist, maxdist, offset;
+    float gain, curgain, pitch, curpitch, rolloff, refdist, maxdist, offset, length;
     float finalrolloff, finalrefdist, fade;
     bool mute, ducking, occluded;
     vector<int> buffer;
     ident *cshook;
+    soundstream *stream;
 
-    soundsource() : vpos(NULL), index(-1), hook(NULL), cshook(NULL) { reset(); }
+    soundsource() : vpos(NULL), index(-1), hook(NULL), cshook(NULL), stream(NULL) { reset(); }
     ~soundsource() { clear(); }
 
     ALenum setup(soundsample *s);
+    float startoffset();
+    void resync();
+    float loudness();
+    float yield();
     void cleanup();
     void reset(bool dohook = true);
     void clear(bool dohook = true);
@@ -258,23 +303,19 @@ struct soundsource
 };
 extern vector<soundsource> soundsources;
 
-#define MUSICBUFS 4
-#define MUSICSAMP 8192
 struct musicstream
 {
     char *name, *artist, *title, *album;
     ALuint source;
-    ALuint buffer[MUSICBUFS];
-    soundfile *data;
+    soundstream stream; // feeds the source, as it does a streamed sound's
     float gain;
-    bool looping, fadeout;
+    bool fadeout;
     int fademillis, fadetime;
 
     musicstream() { reset(); }
     ~musicstream() { clear(); }
 
     ALenum setup(const char *n, soundfile *s, bool looped = true, int fadems = 0, int fadet = 0);
-    ALenum fill(ALint bufid);
     void cleanup();
     void reset();
     void clear();
@@ -287,6 +328,8 @@ struct musicstream
     ALenum pause();
     ALenum stop();
     ALenum push(const char *n, soundfile *s);
+    int millis();
+    int length();
 };
 extern musicstream *music;
 
@@ -300,9 +343,17 @@ extern void mapsoundslot(int index, const char *name);
 extern int getsoundslot(int index);
 extern void initsound();
 extern void stopsound();
+extern void resetsound();
+extern int soundloopback;
+extern bool soundcapturing;
+extern bool soundcapture(void *buf, int samples);
+extern bool soundmonitorstart(int rate);
+extern void soundmonitor(const void *buf, int samples);
+extern void soundmonitorstop();
 extern int fademusic(int dir, bool fast = false);
 extern bool playmusic(const char *name, bool looping = true);
 extern bool playingmusic(bool active = true);
+extern int musicmillis(const char *name = NULL);
 extern bool canplaymusic();
 extern void smartmusic(int type = 0, bool init = false);
 extern void stopmusic();

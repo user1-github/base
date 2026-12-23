@@ -7,6 +7,7 @@
 TVAR(IDF_PERSIST|IDF_PRELOAD, notexturetex, "textures/notexture", 3);
 TVAR(IDF_PERSIST|IDF_PRELOAD, blanktex, "<comp:0,-2>blank", 3);
 TVAR(IDF_PERSIST|IDF_PRELOAD, logotex, "textures/logo", 3);
+TVAR(IDF_PERSIST|IDF_PRELOAD, logotexttex, "textures/logotext", 3); // without the eclipse, for over the menu scene
 TVAR(IDF_PERSIST|IDF_PRELOAD, logocroptex, "textures/logocrop", 3);
 TVAR(IDF_PERSIST|IDF_PRELOAD, emblemtex, "textures/emblem", 3);
 TVAR(IDF_PERSIST|IDF_PRELOAD, icontex, "textures/icon", 3);
@@ -573,7 +574,7 @@ void texinvert(ImageData &d, int channelmask = 0xffffffff)
 
 void texdup(ImageData &s, int srcchan, int dstchan)
 {
-    if(srcchan==dstchan || max(srcchan, dstchan) >= s.bpp) return;
+    if(srcchan==dstchan || min(srcchan, dstchan) < 0 || max(srcchan, dstchan) >= s.bpp) return;
     writetex(s, dst[dstchan] = dst[srcchan]);
 }
 
@@ -581,6 +582,8 @@ void texmix(ImageData &s, int c1, int c2, int c3, int c4)
 {
     int numchans = c1 < 0 ? 0 : (c2 < 0 ? 1 : (c3 < 0 ? 2 : (c4 < 0 ? 3 : 4)));
     if(numchans <= 0) return;
+    int *chans[4] = { &c1, &c2, &c3, &c4 };
+    loopi(numchans) if(*chans[i] >= s.bpp) *chans[i] = 255; // channels the image lacks fill with 255
     ImageData d(s.w, s.h, numchans);
     readwritetex(d, s,
         switch(numchans)
@@ -718,6 +721,7 @@ VAR(0, hwcubetexsize, 1, 0, 0);
 VAR(0, hwmaxaniso, 1, 0, 0);
 VAR(0, hwtexunits, 1, 0, 0);
 VAR(0, hwvtexunits, 1, 0, 0);
+VAR(0, hwtexbuffersize, 1, 0, 0);
 VARF(IDF_PERSIST, maxtexsize, 0, 0, 1<<12, initwarning("texture quality", INIT_LOAD));
 VARF(IDF_PERSIST, reducefilter, 0, 1, 1, initwarning("texture quality", INIT_LOAD));
 VARF(IDF_PERSIST, texreduce, 0, 0, 12, initwarning("texture quality", INIT_LOAD));
@@ -765,9 +769,9 @@ GLenum compressedformat(GLenum format, int w, int h, int force = 0)
         case GL_RGB5_A1: return usetexcompress > 1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGBA;
         case GL_RGBA: return usetexcompress > 1 ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT : GL_COMPRESSED_RGBA;
         case GL_RED:
-        case GL_R8: return hasRGTC ? (usetexcompress > 1 ? GL_COMPRESSED_RED_RGTC1 : GL_COMPRESSED_RED) : (usetexcompress > 1 ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT : GL_COMPRESSED_RGB);
+        case GL_R8: return usetexcompress > 1 ? GL_COMPRESSED_RED_RGTC1 : GL_COMPRESSED_RED;
         case GL_RG:
-        case GL_RG8: return hasRGTC ? (usetexcompress > 1 ? GL_COMPRESSED_RG_RGTC2 : GL_COMPRESSED_RG) : (usetexcompress > 1 ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT : GL_COMPRESSED_RGBA);
+        case GL_RG8: return usetexcompress > 1 ? GL_COMPRESSED_RG_RGTC2 : GL_COMPRESSED_RG;
         case GL_LUMINANCE:
         case GL_LUMINANCE8: return hasLATC ? (usetexcompress > 1 ? GL_COMPRESSED_LUMINANCE_LATC1_EXT : GL_COMPRESSED_LUMINANCE) : (usetexcompress > 1 ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT : GL_COMPRESSED_RGB);
         case GL_LUMINANCE_ALPHA:
@@ -897,7 +901,7 @@ void uploadtexture(int tnum, GLenum target, GLenum internal, int tw, int th, GLe
             loopi(th) memcpy(&buf[i*tw*bpp], &((uchar *)pixels)[i*pitch], tw*bpp);
         }
     }
-    bool shouldgpumipmap = pixels && mipmap && max(tw, th) > 1 && gpumipmap && hasFBB && !uncompressedformat(internal);
+    bool shouldgpumipmap = pixels && mipmap && max(tw, th) > 1 && gpumipmap && !uncompressedformat(internal);
     for(int level = 0, align = 0, mw = tw, mh = th;; level++)
     {
         uchar *src = buf ? buf : (uchar *)pixels;
@@ -929,6 +933,9 @@ void uploadtexture(int tnum, GLenum target, GLenum internal, int tw, int th, GLe
             if(mh > 1) mh /= 2;
             glTexImage2D(target, level, internal, mw, mh, 0, format, type, NULL);
         }
+        // a texture can load mid-draw, as an icon in clipped text does, and a blit is cut by the scissor like any draw
+        GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+        if(scissor) glDisable(GL_SCISSOR_TEST);
         if(!mipmapfbo[0]) glGenFramebuffers_(2, mipmapfbo);
         glBindFramebuffer_(GL_READ_FRAMEBUFFER, mipmapfbo[0]);
         glBindFramebuffer_(GL_DRAW_FRAMEBUFFER, mipmapfbo[1]);
@@ -944,6 +951,7 @@ void uploadtexture(int tnum, GLenum target, GLenum internal, int tw, int th, GLe
         glFramebufferTexture2D_(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, 0, 0);
         glFramebufferTexture2D_(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, 0, 0);
         glBindFramebuffer_(GL_FRAMEBUFFER, fbo);
+        if(scissor) glEnable(GL_SCISSOR_TEST);
     }
 }
 
@@ -1010,7 +1018,7 @@ void setuptexparameters(int tnum, const void *pixels, int tclamp, int filter, GL
                 (bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR) :
                 (bilinear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)) :
             (!(tclamp&0x8000) && filter && bilinear ? GL_LINEAR : GL_NEAREST));
-    if(swizzle && hasTRG && hasTSW)
+    if(swizzle)
     {
         const GLint *mask = swizzlemask(format);
         if(mask) glTexParameteriv(target, GL_TEXTURE_SWIZZLE_RGBA, mask);
@@ -1175,7 +1183,7 @@ void createtexture(int tnum, int w, int h, const void *pixels, int tclamp, int f
         resizetexture(w, h, mipmap, false, target, 0, tw, th);
         if(mipmap) component = compressedformat(component, tw, th);
     }
-    bool prealloc = !resize && hasTS && hasTRG && hasTSW && !uncompressedformat(component);
+    bool prealloc = !resize && hasTS && !uncompressedformat(component);
     if(filter >= 0 && tclamp >= 0)
     {
         setuptexparameters(tnum, pixels, tclamp, filter, format, target, swizzle);
@@ -1188,7 +1196,7 @@ void createtexture(int tnum, int w, int h, const void *pixels, int tclamp, int f
 void createcompressedtexture(int tnum, int w, int h, const uchar *data, int align, int blocksize, int levels, int tclamp, int filter, GLenum format, GLenum subtarget, bool swizzle = false)
 {
     GLenum target = textarget(subtarget);
-    bool mipmap = filter > 1, prealloc = hasTS && hasTRG && hasTSW;
+    bool mipmap = filter > 1, prealloc = hasTS;
     if(filter >= 0 && tclamp >= 0)
     {
         setuptexparameters(tnum, data, tclamp, filter, format, target, swizzle);
@@ -1205,6 +1213,7 @@ void create3dtexture(int tnum, int w, int h, int d, const void *pixels, int tcla
 }
 
 hashnameset<Texture> textures;
+static vector<Texture *> animtextures; // textures with more than one frame, pruned when frames are dropped
 Texture *notexture = NULL, *blanktexture = NULL; // used as default, ensured to be loaded
 
 VAR(IDF_PERSIST, texturepause, 0, 10000, VAR_MAX);
@@ -1212,9 +1221,14 @@ VAR(IDF_PERSIST, texturepause, 0, 10000, VAR_MAX);
 void updatetextures()
 {
     int ticks = getclockticks();
-    enumerate(textures, Texture, t,
+    loopvrev(animtextures)
     {
-        if(t.type&Texture::COMPOSITE || t.frames.length() <= 1) continue;
+        Texture &t = *animtextures[i];
+        if(t.type&Texture::COMPOSITE || t.frames.length() <= 1)
+        {
+            animtextures.remove(i);
+            continue;
+        }
 
         int delay = 0;
         int elapsed = t.update(delay, ticks);
@@ -1227,7 +1241,7 @@ void updatetextures()
         int frame = t.throb && t.frame >= t.frames.length() ? animlen - t.frame : t.frame;
         t.id = t.frames.inrange(frame) ? t.frames[frame] : 0;
         t.last = delay > 1 ? ticks - (elapsed % delay) : ticks;
-    });
+    }
 
     UI::updatetextures();
 }
@@ -1245,8 +1259,8 @@ static GLenum texformat(int bpp, bool swizzle = false)
 {
     switch(bpp)
     {
-        case 1: return hasTRG && (hasTSW || !glcompat || !swizzle) ? GL_RED : GL_LUMINANCE;
-        case 2: return hasTRG && (hasTSW || !glcompat || !swizzle) ? GL_RG : GL_LUMINANCE_ALPHA;
+        case 1: return GL_RED;
+        case 2: return GL_RG;
         case 3: return GL_RGB;
         case 4: return GL_RGBA;
         default: return 0;
@@ -1329,12 +1343,6 @@ static Texture *newtexture(Texture *t, const char *rname, ImageData &s, int tcla
     {
         t->format = texformat(s.bpp, swizzle);
         t->bpp = s.bpp;
-        if(swizzle && hasTRG && !hasTSW && swizzlemask(t->format))
-        {
-            swizzleimage(s);
-            t->format = texformat(s.bpp, swizzle);
-            t->bpp = s.bpp;
-        }
     }
     if(alphaformat(t->format)) t->type |= Texture::ALPHA;
 
@@ -1398,6 +1406,7 @@ static Texture *newtexture(Texture *t, const char *rname, ImageData &s, int tcla
     t->id = t->frames.length() ? t->frames[0] : 0;
     t->used = t->last = getclockticks();
     t->rendered = 1;
+    if(t->frames.length() > 1 && animtextures.find(t) < 0) animtextures.add(t);
     return t;
 }
 
@@ -1687,6 +1696,33 @@ VAR(0, usedds, 0, 0, 1);
 VAR(0, dbgdds, 0, 0, 1);
 VAR(0, scaledds, 0, 2, 4);
 
+static bool redirectcomposite(const char *name, void *data) { return !strncmp(name, "<comp", 5); }
+
+// whether a texture file that couldn't load says so: not when it's missing but redirected to a composite, which
+// textureredirect loads in its place; one missing with no redirect at all is also noted for fileredirectmissing
+static bool texturefailed(const char *file, bool msg)
+{
+    if(!msg && !fileredirectmissing) return false;
+    string replacement;
+    bool composite = findredirect(file, replacement, redirectcomposite); // cached, so ahead of looking for the file again
+    if(!composite && !fileredirectmissing) return msg;
+    if(loadsurface(file, true)) return msg;
+    if(composite) return false;
+    filemissing(file);
+    return msg;
+}
+
+#define TEXCMD_MAXBLUR 32 // most passes <blur> makes
+#define TEXCMD_MAXOUTLINE 32 // widest radius <outline> samples
+#define TEXCMD_MAXFRAMES 256 // most frames and cells across or down <anim> makes
+
+// a texture coordinate argument within [0, maxval], where one that isn't a number is 0
+static float texcoordarg(const char *arg, float maxval)
+{
+    float v = atof(arg);
+    return v > 0 ? min(v, maxval) : 0.0f;
+}
+
 static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, bool msg = true, int *compress = NULL, int *tclamp = NULL, TextureAnim *anim = NULL)
 {
     const char *cmds = NULL, *file = tname;
@@ -1736,7 +1772,7 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
         memcpy(dfile + flen - 4, ".dds", 4);
         if(!loaddds(dfile, d, raw ? 1 : (dds ? 0 : -1)) && (!dds || raw))
         {
-            if(msg) conoutf(colourred, "Could not load texture: %s", dfile);
+            if(texturefailed(file, msg)) conoutf(colourred, "Could not load texture: %s", dfile);
             return false;
         }
         if(d.data && !d.compressed && !dds && compress) *compress = scaledds;
@@ -1745,7 +1781,7 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
     if(!d.data)
     {
         SDL_Surface *s = loadsurface(file);
-        if(!s) { if(msg) conoutf(colourred, "Could not load texture: %s", file); return false; }
+        if(!s) { if(texturefailed(file, msg)) conoutf(colourred, "Could not load texture: %s", file); return false; }
         int bpp = s->format->BitsPerPixel;
         if(bpp%8 || !texformat(bpp/8)) { SDL_FreeSurface(s); conoutf(colourred, "Texture must be 8, 16, 24, or 32 bpp: %s", file); return false; }
         if(max(s->w, s->h) > (1<<12)) { SDL_FreeSurface(s); conoutf(colourred, "Texture size exceeded %dx%d pixels: %s", 1<<12, 1<<12, file); return false; }
@@ -1771,17 +1807,32 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
         else if(matchstring(cmd, len, "rotate")) texrotate(d, atoi(arg[0]), tex ? tex->type : 0);
         else if(matchstring(cmd, len, "reorient")) texreorient(d, atoi(arg[0])>0, atoi(arg[1])>0, atoi(arg[2])>0, tex ? tex->type : TEX_DIFFUSE);
         else if(matchstring(cmd, len, "crop")) texcrop(d, atoi(arg[0]), atoi(arg[1]), *arg[2] ? atoi(arg[2]) : -1, *arg[3] ? atoi(arg[3]) : -1);
+        else if(matchstring(cmd, len, "region")) // crop given in texture coordinates, for when the size isn't known up front
+        {
+            float x = texcoordarg(arg[0], 1.0f), y = texcoordarg(arg[1], 1.0f);
+            float w = *arg[2] ? texcoordarg(arg[2], 1.0f - x) : 1.0f - x, h = *arg[3] ? texcoordarg(arg[3], 1.0f - y) : 1.0f - y;
+            texcrop(d, int(x*d.w + 0.5f), int(y*d.h + 0.5f), max(int(w*d.w + 0.5f), 1), max(int(h*d.h + 0.5f), 1));
+        }
+        else if(matchstring(cmd, len, "scale")) // only ever down, to at most w by h, a missing or negative h keeps the aspect ratio
+        {
+            int w = min(atoi(arg[0]), d.w), h = *arg[1] ? atoi(arg[1]) : -1; // only ever down, so no wider than the image
+            if(w > 0)
+            {
+                if(h <= 0) h = max(int(d.h * w / float(d.w) + 0.5f), 1);
+                if(d.w > w || d.h > h) scaleimage(d, min(d.w, w), min(d.h, h));
+            }
+        }
         else if(matchstring(cmd, len, "mix")) texmix(d, *arg[0] ? atoi(arg[0]) : -1, *arg[1] ? atoi(arg[1]) : -1, *arg[2] ? atoi(arg[2]) : -1, *arg[3] ? atoi(arg[3]) : -1);
         else if(matchstring(cmd, len, "grey")) texgrey(d);
         else if(matchstring(cmd, len, "blur"))
         {
             int emphasis = atoi(arg[0]), repeat = atoi(arg[1]);
-            texblur(d, emphasis > 0 ? clamp(emphasis, 1, 2) : 1, repeat > 0 ? repeat : 1);
+            texblur(d, emphasis > 0 ? clamp(emphasis, 1, 2) : 1, repeat > 0 ? min(repeat, TEXCMD_MAXBLUR) : 1);
         }
         else if(matchstring(cmd, len, "outline"))
         {
             int supersample = atoi(arg[0]), radius = atoi(arg[1]);
-            texoutline(d, supersample > 0 ? clamp(supersample, 1, 32) : 1, radius > 0 ? radius : 1);
+            texoutline(d, supersample > 0 ? clamp(supersample, 1, 32) : 1, radius > 0 ? min(radius, TEXCMD_MAXOUTLINE) : 1);
         }
         else if(matchstring(cmd, len, "premul")) texpremul(d);
         else if(matchstring(cmd, len, "agrad")) texagrad(d, atof(arg[0]), atof(arg[1]), atof(arg[2]), atof(arg[3]));
@@ -1799,7 +1850,7 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
             int w = atoi(arg[0]), h = atoi(arg[1]);
             if(w <= 0 || w > (1<<12)) w = 64;
 
-            if(h < 0) h = ((float)d.h / d.w) * w; // keep aspect ratio when supplied h < 0
+            if(h < 0) h = max(int(((float)d.h / d.w) * w), 1); // keep aspect ratio when supplied h < 0
             else if(h == 0 || h > (1<<12)) h = w;
 
             if(d.w > w || d.h > h) scaleimage(d, w, h);
@@ -1827,9 +1878,9 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
         {
             if(anim)
             {
-                anim->delay = *arg[0] ? atoi(arg[0]) : 50;
-                anim->x = max(1, *arg[1] ? atoi(arg[1]) : 1);
-                anim->y = max(1, *arg[2] ? atoi(arg[2]) : 2);
+                anim->delay = *arg[0] ? max(atoi(arg[0]), 0) : 50; // negative delays are only for composites
+                anim->x = clamp(*arg[1] ? atoi(arg[1]) : 1, 1, min(d.w, TEXCMD_MAXFRAMES)); // every cell at least a pixel
+                anim->y = clamp(*arg[2] ? atoi(arg[2]) : 2, 1, min(d.h, TEXCMD_MAXFRAMES));
                 anim->w = d.w/anim->x;
                 anim->h = d.h/anim->y;
                 anim->throb = *arg[3] && atoi(arg[3]);
@@ -1839,6 +1890,7 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
                 else maxcount -= anim->skip;
                 anim->count = *arg[5] ? atoi(arg[5]) : 0;
                 if(anim->count <= 0 || anim->count > maxcount) anim->count = maxcount;
+                anim->count = min(anim->count, TEXCMD_MAXFRAMES);
             }
         }
         else if(matchstring(cmd, len, "rgba")) forcergbaimage(d);
@@ -1867,6 +1919,21 @@ static bool texturedata(ImageData &d, const char *tname, Slot::Tex *tex = NULL, 
     }
 
     return true;
+}
+
+// loads an image through the texture commands into memory, without making a texture of it
+bool loadimagedata(const char *name, ImageData &d)
+{
+    return texturedata(d, name, NULL, false) && d.data && !d.compressed && texformat(d.bpp);
+}
+
+// uploads uncompressed image data to a texture, making one if there isn't one yet
+void uploadimagedata(GLuint &id, ImageData &d, int tclamp)
+{
+    if(!d.data || d.compressed) return;
+    if(!id) glGenTextures(1, &id);
+    GLenum format = texformat(d.bpp);
+    createtexture(id, d.w, d.h, d.data, tclamp, 1, format, GL_TEXTURE_2D, d.w, d.h, d.pitch, false, format);
 }
 
 static inline bool texturedata(ImageData &d, Slot &slot, Slot::Tex &tex, bool msg = true, int *compress = NULL, int *tclamp = NULL, TextureAnim *anim = NULL)
@@ -1905,6 +1972,23 @@ Texture *textureloaded(const char *name)
     return textures.access(tname);
 }
 
+// the outline copy of an image, textures/<folders>/outline/<name>, a distance field with room around it for an outline, or NULL
+Texture *outlinetexture(Texture *t)
+{
+    if(!t || t == notexture || !t->name) return NULL;
+    const char *base = strrchr(t->name, '>'), *file = strrchr(base ? base : t->name, '/');
+    if(!file) return NULL;
+    string name;
+    copystring(name, t->name, file + 2 - t->name);
+    concatstring(name, "outline/");
+    concatstring(name, file + 1);
+    // most images have none, and looking for a file every frame would be slow, so each is only looked for once
+    static hashtable<const char *, bool> found;
+    bool *has = found.access(name);
+    if(!has) has = &found.access(newstring(name), textureload(name, 3, true, false) != notexture);
+    return *has ? textureload(name, 3, true, false) : NULL;
+}
+
 Texture *textureload(const char *name, int tclamp, bool mipit, bool msg, bool gc)
 {
     if(name && !strncmp(name, "<comp", 5)) return UI::composite(name, tclamp, mipit, msg, gc);
@@ -1927,7 +2011,38 @@ Texture *textureload(const char *name, int tclamp, bool mipit, bool msg, bool gc
     if(texturedata(s, tname, NULL, msg, &compress, &tclamp, &anim))
         return newtexture(NULL, tname, s, tclamp, mipit, false, false, compress, &anim, gc);
 
-    return notexture;
+    Texture *r = textureredirect(tname, tclamp, mipit, msg, gc, false);
+    return r ? r : notexture;
+}
+
+// a texture that couldn't load: a composite whose UI is gone, or a file whose redirects lead to a composite
+// (redirects to other files are already followed when the file is opened)
+Texture *textureredirect(const char *name, int tclamp, bool mipit, bool msg, bool gc, bool composite)
+{
+    static int depth = 0; // composites and files can redirect to each other, so a loop has to stop here too
+    if(depth >= REDIRECT_DEPTH) return NULL;
+    string replacement;
+    if(composite)
+    {
+        if(!findredirect(name, replacement)) return NULL;
+    }
+    else
+    {
+        const char *file = name; // only the file name is matched, a composite can't take the commands in front of it
+        if(file[0] == '<')
+        {
+            file = strrchr(file, '>');
+            if(!file) return NULL;
+            file++;
+        }
+        if(!findredirect(file, replacement, redirectcomposite)) return NULL;
+        if(loadsurface(file, true)) return NULL; // there, just not loadable, and a redirect only fills in for what's gone
+        if(msg && file != name) scriptconoutf(colouryellow, "Redirect to %s drops the texture commands of %s", replacement, name);
+    }
+    depth++;
+    Texture *t = redirectcomposite(replacement, NULL) ? UI::composite(replacement, tclamp, mipit, msg, gc) : textureload(replacement, tclamp, mipit, msg, gc);
+    depth--;
+    return t != notexture ? t : NULL;
 }
 
 bool settexture(Texture *t)
@@ -1944,6 +2059,7 @@ bool settexture(const char *name, int tclamp)
     return settexture(textureload(name, tclamp, true, false));
 }
 
+const VSlotGrass VSlotGrass::usual;
 vector<VSlot *> vslots;
 vector<Slot *> slots;
 MatSlot materialslots[(MATF_VOLUME|MATF_INDEX)+1];
@@ -2054,14 +2170,42 @@ void resettextures(int n)
         delete vslots.pop();
     }
 }
-ICOMMAND(0, texturereset, "i", (int *n), if(editmode || identflags&IDF_MAP) resettextures(*n););
+// a map's config cuts the list back as it loads, while in the editor no geometry may still use a slot it cuts
+static void texturereset(int *n)
+{
+    if(identflags&IDF_MAP) resettextures(*n);
+    else if(!noslotedit())
+    {
+        bool world = false, history = false, copied = false;
+        textureslotuse(max(*n, 0), world, history, copied);
+        if(world || history || copied)
+        {
+            const char *parts[3];
+            int num = 0;
+            if(world) parts[num++] = "geometry";
+            if(history) parts[num++] = "undo history";
+            if(copied) parts[num++] = "copied geometry";
+            string desc = "";
+            loopi(num)
+            {
+                if(i) concatstring(desc, i == num-1 ? " and " : ", ");
+                concatstring(desc, parts[i]);
+            }
+            conoutf(colourred, "Can't cut the textures back to %d: slots from there on are used by %s", *n, desc);
+            return;
+        }
+        resettextures(*n);
+        allchanged();
+    }
+}
+COMMAND(IDF_SAFE, texturereset, "i");
 
 void resetmaterials()
 {
     defslot = NULL;
     loopi((MATF_VOLUME|MATF_INDEX)+1) materialslots[i].reset();
 }
-ICOMMAND(0, materialreset, "", (void), if(editmode || identflags&IDF_MAP) resetmaterials(););
+ICOMMAND(IDF_SAFE, materialreset, "", (void), if(editmode || identflags&IDF_MAP) resetmaterials(););
 
 bool materialcheck = false;
 void checkmaterials(const char *name)
@@ -2083,7 +2227,17 @@ void resetdecals(int n)
     resetslotshader();
     decalslots.deletecontents(n);
 }
-ICOMMAND(0, decalreset, "i", (int *n), if(editmode || identflags&IDF_MAP) resetdecals(*n););
+// a map's config cuts the list back as it loads, while in the editor nothing may still use a slot it cuts
+ICOMMAND(IDF_SAFE, decalreset, "i", (int *n),
+{
+    if(identflags&IDF_MAP) resetdecals(*n);
+    else if(!noslotedit())
+    {
+        if(*n < decalslots.length() && !entslotfree(ET_DECAL, "decal slot", max(*n, 0), decalslots.length()-1)) return;
+        resetdecals(*n);
+        allchanged();
+    }
+});
 
 static int compactedvslots = 0, compactvslotsprogress = 0, clonedvslots = 0;
 static bool markingvslots = false;
@@ -2105,34 +2259,54 @@ void clearslots()
     }
 }
 
-void removedecalslots(int *from, int *to)
+// drops the decal slots remap marks -1, the rest keeping their order, and moves decal entities to where their slot went
+static void dropdecalslots(const vector<int> &remap)
 {
-    *from = clamp(*from, 0, decalslots.length());
-
-    if(*to < 0) *to = decalslots.length() - 1;
-    else *to = clamp(*to, *from, decalslots.length());
-
-    int num = *to - *from + 1;
-
-    for(int i = *to; i >= *from; i--)
-    {
-        DecalSlot *ds = decalslots[i];
-        decalslots.remove(i);
-        delete ds;
-    }
-
-    // Correct entities that were previously using the removed decals
-    vector<extentity *> &ents = entities::getents();
-    loopv(ents)
-    {
-        extentity &e = *ents[i];
-        if(e.flags&EF_VIRTUAL) continue; // skip virtual entities
-        if(e.type == ET_DECAL && e.attrs[0] > *to) e.attrs[0] -= num;
-    }
-
+    defslot = NULL;
+    loopvrev(decalslots) if(remap.inrange(i) && remap[i] < 0) delete decalslots.remove(i);
+    loopv(decalslots) decalslots[i]->Slot::index = i;
+    remapentslots(ET_DECAL, remap);
     allchanged();
 }
-COMMAND(0, removedecalslots, "ii");
+
+// removes the decal slots from to to, -1 reaching the last, unless something uses one of them
+static bool removedecalrange(int from, int to)
+{
+    from = max(from, 0);
+    to = to < 0 ? decalslots.length()-1 : min(to, decalslots.length()-1);
+    if(from > to || noslotedit() || !entslotfree(ET_DECAL, "decal slot", from, to)) return false;
+    static vector<int> remap;
+    remap.setsize(0);
+    int num = to - from + 1;
+    loopv(decalslots) remap.add(i < from ? i : (i > to ? i - num : -1));
+    dropdecalslots(remap);
+    return true;
+}
+
+ICOMMAND(0, remdecal, "i", (int *index), intret(decalslots.inrange(*index) && removedecalrange(*index, *index) ? 1 : 0));
+ICOMMAND(0, removedecalslots, "ii", (int *from, int *to), intret(removedecalrange(*from, *to) ? 1 : 0));
+
+ICOMMAND(0, cleardecals, "", (),
+{
+    intret(0);
+    if(noslotedit() || !entslotfree(ET_DECAL, "decal slot")) return;
+    static vector<int> remap;
+    remap.setsize(0);
+    loopv(decalslots) remap.add(-1);
+    dropdecalslots(remap);
+    intret(1);
+});
+
+// removes the decal slots from to to that nothing uses, all of them without a range
+static void decalcull(int *from, int *to, int *numargs)
+{
+    if(noslotedit()) return;
+    static vector<int> remap;
+    int held = 0, removed = cullentslots(ET_DECAL, *numargs > 0 ? *from : 0, *numargs > 1 ? *to : -1, remap, held);
+    if(removed) dropdecalslots(remap);
+    cullentslotsmsg("decal slot", removed, held);
+}
+COMMAND(0, decalcull, "iiN");
 
 static void assignvslot(VSlot &vs);
 
@@ -2140,6 +2314,7 @@ static inline void assignvslotlayer(VSlot &vs)
 {
     if(vs.layer && vslots.inrange(vs.layer) && vslots[vs.layer]->index < 0) assignvslot(*vslots[vs.layer]);
     if(vs.detail && vslots.inrange(vs.detail) && vslots[vs.detail]->index < 0) assignvslot(*vslots[vs.detail]);
+    if(vs.touchtex && vslots.inrange(vs.touchtex) && vslots[vs.touchtex]->index < 0) assignvslot(*vslots[vs.touchtex]);
 }
 
 static void assignvslot(VSlot &vs)
@@ -2188,7 +2363,9 @@ int compactvslots(bool cull, int from, int to)
 
     if(!vslots.inrange(from)) from = 0;
     if(!vslots.inrange(to)) to = vslots.length() - 1;
-    for(int i = from; i <= to; i++) vslots[i]->index = -1;
+    if(from > to) swap(from, to);
+    // every vslot is renumbered, so none can share an index or be freed while still linked; a partial range keeps those outside it
+    loopv(vslots) vslots[i]->index = -1;
 
     if(cull)
     {
@@ -2200,6 +2377,16 @@ int compactvslots(bool cull, int from, int to)
     {
         loopv(slots) slots[i]->variants->index = compactedvslots++;
         loopv(slots) assignvslotlayer(*slots[i]->variants);
+    }
+    loopv(vslots) if(i < from || i > to)
+    {
+        VSlot &vs = *vslots[i];
+        if(vs.changed || vs.index >= 0) continue;
+        if(vs.slot && vs.slot->variants && vs.slot->variants->index < 0) assignvslot(*vs.slot->variants);
+        if(vs.index < 0) assignvslot(vs);
+    }
+    if(!cull)
+    {
         loopv(vslots)
         {
             VSlot &vs = *vslots[i];
@@ -2251,6 +2438,7 @@ int compactvslots(bool cull, int from, int to)
         {
             if(vs.layer && vslots.inrange(vs.layer)) vs.layer = vslots[vs.layer]->index;
             if(vs.detail && vslots.inrange(vs.detail)) vs.detail = vslots[vs.detail]->index;
+            if(vs.touchtex && vslots.inrange(vs.touchtex)) vs.touchtex = vslots[vs.touchtex]->index;
         }
     }
     if(cull)
@@ -2265,14 +2453,28 @@ int compactvslots(bool cull, int from, int to)
     }
     for(int i = compactedvslots; i < vslots.length(); i++) delete vslots[i];
     vslots.setsize(compactedvslots);
+    cleartouchtex(); // lit tiles are kept by the index of their touch texture, which may have changed
     return total;
+}
+
+// every player's texture slots are the same, so other players compact theirs the same way
+void mpcompactvslots(int cull, int from, int to, bool local)
+{
+    // a partial range is only for editing alone, the others always compact everything
+    if(!local || connected(false, false)) { from = 0; to = -1; }
+    if(local) client::edittrigger(sel, EDIT_COMPACTVSLOTS, cull);
+    compactvslots(cull!=0, from, to);
+    // the undo history holds texture slots by their old numbers
+    extern void clearundos();
+    clearundos();
+    allchanged();
 }
 
 ICOMMAND(0, compactvslots, "iiiN", (int *cull, int *from, int *to, int *numargs),
 {
-    if(nompedit && multiplayer()) return;
-    compactvslots(*cull!=0, *from, *numargs > 2 ? *to : -1);
-    allchanged();
+    // only an editor's changes reach other players
+    if(multiplayer(false) && noedit(true)) return;
+    mpcompactvslots(*cull, *from, *numargs > 2 ? *to : -1, true);
 });
 
 static void clampvslotoffset(VSlot &dst, Slot *slot = NULL)
@@ -2291,56 +2493,162 @@ static void clampvslotoffset(VSlot &dst, Slot *slot = NULL)
     else dst.offset.max(0);
 }
 
-static void propagatevslot(VSlot &dst, const VSlot &src, int diff, bool edit = false)
+// copies the grass settings in diff, leaving a slot without grass settings when neither has any
+static void copygrass(VSlot &dst, const VSlot &src, vslotmask diff)
 {
-    if(diff & (1<<VSLOT_SHPARAM)) loopv(src.params) dst.params.add(src.params[i]);
-    if(diff & (1<<VSLOT_SCALE)) dst.scale = src.scale;
-    if(diff & (1<<VSLOT_ROTATION))
+    if(!(diff & VSLOTGRASS) || (!src.grass && !dst.grass)) return;
+    VSlotGrass &d = dst.editgrass();
+    const VSlotGrass &s = src.getgrass();
+    if(diff & VSLOTBIT(VSLOT_GRASSCOLOURROOT)) d.colours[0] = s.colours[0];
+    if(diff & VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE)) d.colours[1] = s.colours[1];
+    if(diff & VSLOTBIT(VSLOT_GRASSCOLOURTIP)) d.colours[2] = s.colours[2];
+    if(diff & VSLOTBIT(VSLOT_GRASSBLEND)) d.blend = s.blend;
+    if(diff & VSLOTBIT(VSLOT_GRASSDENSITY)) d.density = s.density;
+    if(diff & VSLOTBIT(VSLOT_GRASSWIDTH)) d.width = s.width;
+    if(diff & VSLOTBIT(VSLOT_GRASSHEIGHT)) d.height = s.height;
+    if(diff & VSLOTBIT(VSLOT_GRASSSPEC)) d.spec = s.spec;
+    if(diff & VSLOTBIT(VSLOT_GRASSNORMALBLEND)) d.normalblend = s.normalblend;
+    if(diff & VSLOTBIT(VSLOT_GRASSRECOVER)) d.recover = s.recover;
+    if(diff & VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD)) d.tramplehold = s.tramplehold;
+    if(diff & VSLOTBIT(VSLOT_GRASSCASTSHADOW)) d.castshadow = s.castshadow;
+    if(diff & VSLOTBIT(VSLOT_GRASSSTIFFNESS)) d.stiffness = s.stiffness;
+    if(diff & VSLOTBIT(VSLOT_GRASSANIMMILLIS)) d.animmillis = s.animmillis;
+    if(diff & VSLOTBIT(VSLOT_GRASSANIMSCALE)) d.animscale = s.animscale;
+    if(diff & VSLOTBIT(VSLOT_GRASSVARIATION)) d.variation = s.variation;
+    if(diff & VSLOTBIT(VSLOT_GRASSMOTTLE)) d.mottle = s.mottle;
+    if(diff & VSLOTBIT(VSLOT_GRASSMOTTLESIZE)) d.mottlesize = s.mottlesize;
+    if(diff & VSLOTBIT(VSLOT_GRASSBLADETAPER)) d.bladetaper = s.bladetaper;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDRIBBONS)) d.frondribbons = s.frondribbons;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDWAVES)) d.frondwaves = s.frondwaves;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDSWING)) d.frondswing = s.frondswing;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDRUFFLE)) d.frondruffle = s.frondruffle;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDRIPPLE)) d.frondripple = s.frondripple;
+    if(diff & VSLOTBIT(VSLOT_GRASSELEMENTS)) d.elements = s.elements;
+    if(diff & VSLOTBIT(VSLOT_GRASSSCORCHHOLD)) d.scorchhold = s.scorchhold;
+    if(diff & VSLOTBIT(VSLOT_GRASSSCORCHREGROW)) d.scorchregrow = s.scorchregrow;
+    if(diff & VSLOTBIT(VSLOT_GRASSBLADESHAPE)) d.bladeshape = s.bladeshape;
+    loopi(GRASSHEADS)
+    {
+        VSlotGrassHead &dh = d.heads[i];
+        const VSlotGrassHead &sh = s.heads[i];
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSHAPE + i)) dh.shape = sh.shape;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADCOLOUR + i)) dh.colour = sh.colour;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSHARE + i)) dh.share = sh.share;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSIZE + i)) dh.size = sh.size;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADVARIANCE + i)) dh.variance = sh.variance;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + i)) dh.stiffness = sh.stiffness;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + i)) dh.stalkheight = sh.stalkheight;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + i)) dh.stalkwidth = sh.stalkwidth;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + i)) dh.stalktaper = sh.stalktaper;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADACCENT + i)) dh.accent = sh.accent;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + i)) dh.stalkshape = sh.stalkshape;
+    }
+}
+
+static bool comparegrass(const VSlot &dst, const VSlot &src, vslotmask diff)
+{
+    if(!(diff & VSLOTGRASS) || dst.grass == src.grass) return true;
+    const VSlotGrass &d = dst.getgrass(), &s = src.getgrass();
+    if(diff & VSLOTBIT(VSLOT_GRASSCOLOURROOT) && d.colours[0] != s.colours[0]) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE) && d.colours[1] != s.colours[1]) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSCOLOURTIP) && d.colours[2] != s.colours[2]) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSBLEND) && d.blend != s.blend) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSDENSITY) && d.density != s.density) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSWIDTH) && d.width != s.width) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSHEIGHT) && d.height != s.height) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSSPEC) && d.spec != s.spec) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSNORMALBLEND) && d.normalblend != s.normalblend) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSRECOVER) && d.recover != s.recover) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD) && d.tramplehold != s.tramplehold) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSCASTSHADOW) && d.castshadow != s.castshadow) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSSTIFFNESS) && d.stiffness != s.stiffness) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSANIMMILLIS) && d.animmillis != s.animmillis) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSANIMSCALE) && d.animscale != s.animscale) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSVARIATION) && d.variation != s.variation) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSMOTTLE) && d.mottle != s.mottle) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSMOTTLESIZE) && d.mottlesize != s.mottlesize) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSBLADETAPER) && d.bladetaper != s.bladetaper) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDRIBBONS) && d.frondribbons != s.frondribbons) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDWAVES) && d.frondwaves != s.frondwaves) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDSWING) && d.frondswing != s.frondswing) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDRUFFLE) && d.frondruffle != s.frondruffle) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSFRONDRIPPLE) && d.frondripple != s.frondripple) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSELEMENTS) && d.elements != s.elements) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSSCORCHHOLD) && d.scorchhold != s.scorchhold) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSSCORCHREGROW) && d.scorchregrow != s.scorchregrow) return false;
+    if(diff & VSLOTBIT(VSLOT_GRASSBLADESHAPE) && d.bladeshape != s.bladeshape) return false;
+    loopi(GRASSHEADS)
+    {
+        const VSlotGrassHead &dh = d.heads[i], &sh = s.heads[i];
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSHAPE + i) && dh.shape != sh.shape) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADCOLOUR + i) && dh.colour != sh.colour) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSHARE + i) && dh.share != sh.share) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSIZE + i) && dh.size != sh.size) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADVARIANCE + i) && dh.variance != sh.variance) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + i) && dh.stiffness != sh.stiffness) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + i) && dh.stalkheight != sh.stalkheight) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + i) && dh.stalkwidth != sh.stalkwidth) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + i) && dh.stalktaper != sh.stalktaper) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADACCENT + i) && dh.accent != sh.accent) return false;
+        if(diff & VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + i) && dh.stalkshape != sh.stalkshape) return false;
+    }
+    return true;
+}
+
+static void propagatevslot(VSlot &dst, const VSlot &src, vslotmask diff, bool edit = false)
+{
+    if(diff & VSLOTBIT(VSLOT_SHPARAM)) loopv(src.params) dst.params.add(src.params[i]);
+    if(diff & VSLOTBIT(VSLOT_SCALE)) dst.scale = src.scale;
+    if(diff & VSLOTBIT(VSLOT_ROTATION))
     {
         dst.rotation = src.rotation;
         if(edit && !dst.offset.iszero()) clampvslotoffset(dst);
     }
-    if(diff & (1<<VSLOT_ANGLE)) dst.angle = src.angle;
-    if(diff & (1<<VSLOT_OFFSET))
+    if(diff & VSLOTBIT(VSLOT_ANGLE)) dst.angle = src.angle;
+    if(diff & VSLOTBIT(VSLOT_OFFSET))
     {
         dst.offset = src.offset;
         if(edit) clampvslotoffset(dst);
     }
-    if(diff & (1<<VSLOT_SCROLL)) dst.scroll = src.scroll;
-    if(diff & (1<<VSLOT_LAYER)) dst.layer = src.layer;
-    if(diff & (1<<VSLOT_ALPHA))
+    if(diff & VSLOTBIT(VSLOT_SCROLL)) dst.scroll = src.scroll;
+    if(diff & VSLOTBIT(VSLOT_LAYER)) dst.layer = src.layer;
+    if(diff & VSLOTBIT(VSLOT_ALPHA))
     {
         dst.alphafront = src.alphafront;
         dst.alphaback = src.alphaback;
     }
-    if(diff & (1<<VSLOT_COLOR)) dst.colorscale = src.colorscale;
-    if(diff & (1<<VSLOT_PALETTE))
+    if(diff & VSLOTBIT(VSLOT_COLOR)) dst.colorscale = src.colorscale;
+    if(diff & VSLOTBIT(VSLOT_PALETTE))
     {
         dst.palette = src.palette;
         dst.palindex = src.palindex;
     }
-    if(diff & (1<<VSLOT_COAST)) dst.coastscale = src.coastscale;
-    if(diff & (1<<VSLOT_REFRACT))
+    if(diff & VSLOTBIT(VSLOT_COAST)) dst.coastscale = src.coastscale;
+    if(diff & VSLOTBIT(VSLOT_REFRACT))
     {
         dst.refractscale = src.refractscale;
         dst.refractcolor = src.refractcolor;
     }
-    if(diff & (1<<VSLOT_DETAIL)) dst.detail = src.detail;
-    if(diff & (1<<VSLOT_SHADOW)) dst.shadow = src.shadow;
+    if(diff & VSLOTBIT(VSLOT_DETAIL)) dst.detail = src.detail;
+    if(diff & VSLOTBIT(VSLOT_SHADOW)) dst.shadow = src.shadow;
+    copygrass(dst, src, diff);
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEXFADE)) dst.touchtexfade = src.touchtexfade;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEXBY)) dst.touchtexby = src.touchtexby;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEX)) dst.touchtex = src.touchtex;
 }
 
-static void propagatevslot(VSlot *root, int changed)
+static void propagatevslot(VSlot *root, vslotmask changed)
 {
     for(VSlot *vs = root->next; vs; vs = vs->next)
     {
-        int diff = changed & ~vs->changed;
+        vslotmask diff = changed & ~vs->changed;
         if(diff) propagatevslot(*vs, *root, diff);
     }
 }
 
-static void mergevslot(VSlot &dst, const VSlot &src, int diff, Slot *slot = NULL)
+static void mergevslot(VSlot &dst, const VSlot &src, vslotmask diff, Slot *slot = NULL)
 {
-    if(diff & (1<<VSLOT_SHPARAM)) loopv(src.params)
+    if(diff & VSLOTBIT(VSLOT_SHPARAM)) loopv(src.params)
     {
         const SlotShaderParam &sp = src.params[i];
         loopvj(dst.params)
@@ -2357,48 +2665,52 @@ static void mergevslot(VSlot &dst, const VSlot &src, int diff, Slot *slot = NULL
         dst.params.add(sp);
     nextparam:;
     }
-    if(diff & (1<<VSLOT_SCALE))
+    if(diff & VSLOTBIT(VSLOT_SCALE))
     {
         dst.scale = clamp(dst.scale*src.scale, 1/8.0f, 8.0f);
     }
-    if(diff & (1<<VSLOT_ROTATION))
+    if(diff & VSLOTBIT(VSLOT_ROTATION))
     {
         dst.rotation = clamp(dst.rotation + src.rotation, 0, 7);
         if(!dst.offset.iszero()) clampvslotoffset(dst, slot);
     }
-    if(diff & (1<<VSLOT_ANGLE)) dst.angle.add(src.angle);
-    if(diff & (1<<VSLOT_OFFSET))
+    if(diff & VSLOTBIT(VSLOT_ANGLE)) dst.angle.add(src.angle);
+    if(diff & VSLOTBIT(VSLOT_OFFSET))
     {
         dst.offset.add(src.offset);
         clampvslotoffset(dst, slot);
     }
-    if(diff & (1<<VSLOT_SCROLL)) dst.scroll.add(src.scroll);
-    if(diff & (1<<VSLOT_LAYER)) dst.layer = src.layer;
-    if(diff & (1<<VSLOT_ALPHA))
+    if(diff & VSLOTBIT(VSLOT_SCROLL)) dst.scroll.add(src.scroll);
+    if(diff & VSLOTBIT(VSLOT_LAYER)) dst.layer = src.layer;
+    if(diff & VSLOTBIT(VSLOT_ALPHA))
     {
         dst.alphafront = src.alphafront;
         dst.alphaback = src.alphaback;
     }
-    if(diff & (1<<VSLOT_COLOR)) dst.colorscale.mul(src.colorscale);
-    if(diff & (1<<VSLOT_PALETTE))
+    if(diff & VSLOTBIT(VSLOT_COLOR)) dst.colorscale.mul(src.colorscale);
+    if(diff & VSLOTBIT(VSLOT_PALETTE))
     {
         dst.palette = src.palette;
         dst.palindex = src.palindex;
     }
-    if(diff & (1<<VSLOT_COAST)) dst.coastscale = src.coastscale;
-    if(diff & (1<<VSLOT_REFRACT))
+    if(diff & VSLOTBIT(VSLOT_COAST)) dst.coastscale = src.coastscale;
+    if(diff & VSLOTBIT(VSLOT_REFRACT))
     {
         dst.refractscale *= src.refractscale;
         dst.refractcolor.mul(src.refractcolor);
     }
-    if(diff & (1<<VSLOT_DETAIL)) dst.detail = src.detail;
-    if(diff & (1<<VSLOT_SHADOW)) dst.shadow = src.shadow;
+    if(diff & VSLOTBIT(VSLOT_DETAIL)) dst.detail = src.detail;
+    if(diff & VSLOTBIT(VSLOT_SHADOW)) dst.shadow = src.shadow;
+    copygrass(dst, src, diff);
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEXFADE)) dst.touchtexfade = src.touchtexfade;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEXBY)) dst.touchtexby = src.touchtexby;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEX)) dst.touchtex = src.touchtex;
 }
 
 void mergevslot(VSlot &dst, const VSlot &src, const VSlot &delta)
 {
     dst.changed = src.changed | delta.changed;
-    propagatevslot(dst, src, (1<<VSLOT_NUM)-1);
+    propagatevslot(dst, src, VSLOTALL);
     mergevslot(dst, delta, delta.changed, src.slot);
 }
 
@@ -2428,9 +2740,9 @@ VSlot &Slot::emptyvslot()
     return *::emptyvslot(*this);
 }
 
-static bool comparevslot(const VSlot &dst, const VSlot &src, int diff)
+static bool comparevslot(const VSlot &dst, const VSlot &src, vslotmask diff)
 {
-    if(diff & (1<<VSLOT_SHPARAM))
+    if(diff & VSLOTBIT(VSLOT_SHPARAM))
     {
         if(src.params.length() != dst.params.length()) return false;
         loopv(src.params)
@@ -2439,25 +2751,45 @@ static bool comparevslot(const VSlot &dst, const VSlot &src, int diff)
             if(sp.name != dp.name || sp.palette != dp.palette || sp.palindex != dp.palindex || memcmp(sp.val, dp.val, sizeof(sp.val))) return false;
         }
     }
-    if(diff & (1<<VSLOT_SCALE) && dst.scale != src.scale) return false;
-    if(diff & (1<<VSLOT_ROTATION) && dst.rotation != src.rotation) return false;
-    if(diff & (1<<VSLOT_ANGLE) && dst.angle != src.angle) return false;
-    if(diff & (1<<VSLOT_OFFSET) && dst.offset != src.offset) return false;
-    if(diff & (1<<VSLOT_SCROLL) && dst.scroll != src.scroll) return false;
-    if(diff & (1<<VSLOT_LAYER) && dst.layer != src.layer) return false;
-    if(diff & (1<<VSLOT_ALPHA) && (dst.alphafront != src.alphafront || dst.alphaback != src.alphaback)) return false;
-    if(diff & (1<<VSLOT_COLOR) && dst.colorscale != src.colorscale) return false;
-    if(diff & (1<<VSLOT_PALETTE) && (dst.palette != src.palette || dst.palindex != src.palindex)) return false;
-    if(diff & (1<<VSLOT_COAST) && dst.coastscale != src.coastscale) return false;
-    if(diff & (1<<VSLOT_REFRACT) && (dst.refractscale != src.refractscale || dst.refractcolor != src.refractcolor)) return false;
-    if(diff & (1<<VSLOT_DETAIL) && dst.detail != src.detail) return false;
-    if(diff & (1<<VSLOT_SHADOW) && dst.shadow != src.shadow) return false;
+    if(diff & VSLOTBIT(VSLOT_SCALE) && dst.scale != src.scale) return false;
+    if(diff & VSLOTBIT(VSLOT_ROTATION) && dst.rotation != src.rotation) return false;
+    if(diff & VSLOTBIT(VSLOT_ANGLE) && dst.angle != src.angle) return false;
+    if(diff & VSLOTBIT(VSLOT_OFFSET) && dst.offset != src.offset) return false;
+    if(diff & VSLOTBIT(VSLOT_SCROLL) && dst.scroll != src.scroll) return false;
+    if(diff & VSLOTBIT(VSLOT_LAYER) && dst.layer != src.layer) return false;
+    if(diff & VSLOTBIT(VSLOT_ALPHA) && (dst.alphafront != src.alphafront || dst.alphaback != src.alphaback)) return false;
+    if(diff & VSLOTBIT(VSLOT_COLOR) && dst.colorscale != src.colorscale) return false;
+    if(diff & VSLOTBIT(VSLOT_PALETTE) && (dst.palette != src.palette || dst.palindex != src.palindex)) return false;
+    if(diff & VSLOTBIT(VSLOT_COAST) && dst.coastscale != src.coastscale) return false;
+    if(diff & VSLOTBIT(VSLOT_REFRACT) && (dst.refractscale != src.refractscale || dst.refractcolor != src.refractcolor)) return false;
+    if(diff & VSLOTBIT(VSLOT_DETAIL) && dst.detail != src.detail) return false;
+    if(diff & VSLOTBIT(VSLOT_SHADOW) && dst.shadow != src.shadow) return false;
+    if(!comparegrass(dst, src, diff)) return false;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEXFADE) && dst.touchtexfade != src.touchtexfade) return false;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEXBY) && dst.touchtexby != src.touchtexby) return false;
+    if(diff & VSLOTBIT(VSLOT_TOUCHTEX) && dst.touchtex != src.touchtex) return false;
     return true;
 }
 
-void packvslot(vector<uchar> &buf, const VSlot &src)
+#define MAXVSLOTREFDEPTH 4
+
+static void packvslot(vector<uchar> &buf, const VSlot &src, int depth);
+
+// a layer or detail that is itself changed is sent as its slot and changes, as only an unchanged slot's index is the same for everyone
+static void packvslotref(vector<uchar> &buf, int index, int depth)
 {
-    if(src.changed & (1<<VSLOT_SHPARAM))
+    if(vslots.inrange(index) && vslots[index]->changed && vslots[index]->slot && depth < MAXVSLOTREFDEPTH)
+    {
+        putint(buf, -1 - vslots[index]->slot->index);
+        packvslot(buf, *vslots[index], depth + 1);
+    }
+    else putint(buf, vslots.inrange(index) && !vslots[index]->changed ? index : 0);
+}
+
+static void packvslot(vector<uchar> &buf, const VSlot &src, int depth)
+{
+    const VSlotGrass &g = src.getgrass();
+    if(src.changed & VSLOTBIT(VSLOT_SHPARAM))
     {
         loopv(src.params)
         {
@@ -2469,65 +2801,65 @@ void packvslot(vector<uchar> &buf, const VSlot &src)
             putint(buf, p.palindex);
         }
     }
-    if(src.changed & (1<<VSLOT_SCALE))
+    if(src.changed & VSLOTBIT(VSLOT_SCALE))
     {
         buf.put(VSLOT_SCALE);
         putfloat(buf, src.scale);
     }
-    if(src.changed & (1<<VSLOT_ROTATION))
+    if(src.changed & VSLOTBIT(VSLOT_ROTATION))
     {
         buf.put(VSLOT_ROTATION);
         putint(buf, src.rotation);
     }
-    if(src.changed & (1<<VSLOT_ANGLE))
+    if(src.changed & VSLOTBIT(VSLOT_ANGLE))
     {
         buf.put(VSLOT_ANGLE);
         putfloat(buf, src.angle.x);
         putfloat(buf, src.angle.y);
         putfloat(buf, src.angle.z);
     }
-    if(src.changed & (1<<VSLOT_OFFSET))
+    if(src.changed & VSLOTBIT(VSLOT_OFFSET))
     {
         buf.put(VSLOT_OFFSET);
         putint(buf, src.offset.x);
         putint(buf, src.offset.y);
     }
-    if(src.changed & (1<<VSLOT_SCROLL))
+    if(src.changed & VSLOTBIT(VSLOT_SCROLL))
     {
         buf.put(VSLOT_SCROLL);
         putfloat(buf, src.scroll.x);
         putfloat(buf, src.scroll.y);
     }
-    if(src.changed & (1<<VSLOT_LAYER))
+    if(src.changed & VSLOTBIT(VSLOT_LAYER))
     {
         buf.put(VSLOT_LAYER);
-        putuint(buf, vslots.inrange(src.layer) && !vslots[src.layer]->changed ? src.layer : 0);
+        packvslotref(buf, src.layer, depth);
     }
-    if(src.changed & (1<<VSLOT_ALPHA))
+    if(src.changed & VSLOTBIT(VSLOT_ALPHA))
     {
         buf.put(VSLOT_ALPHA);
         putfloat(buf, src.alphafront);
         putfloat(buf, src.alphaback);
     }
-    if(src.changed & (1<<VSLOT_COLOR))
+    if(src.changed & VSLOTBIT(VSLOT_COLOR))
     {
         buf.put(VSLOT_COLOR);
         putfloat(buf, src.colorscale.r);
         putfloat(buf, src.colorscale.g);
         putfloat(buf, src.colorscale.b);
     }
-    if(src.changed & (1<<VSLOT_PALETTE))
+    if(src.changed & VSLOTBIT(VSLOT_PALETTE))
     {
         buf.put(VSLOT_PALETTE);
         putint(buf, src.palette);
         putint(buf, src.palindex);
     }
-    if(src.changed & (1<<VSLOT_COAST))
+    if(src.changed & VSLOTBIT(VSLOT_COAST))
     {
         buf.put(VSLOT_COAST);
         putfloat(buf, src.coastscale);
     }
-    if(src.changed & (1<<VSLOT_REFRACT))
+    if(src.changed & VSLOTBIT(VSLOT_REFRACT))
     {
         buf.put(VSLOT_REFRACT);
         putfloat(buf, src.refractscale);
@@ -2535,18 +2867,233 @@ void packvslot(vector<uchar> &buf, const VSlot &src)
         putfloat(buf, src.refractcolor.g);
         putfloat(buf, src.refractcolor.b);
     }
-    if(src.changed & (1<<VSLOT_DETAIL))
+    if(src.changed & VSLOTBIT(VSLOT_DETAIL))
     {
         buf.put(VSLOT_DETAIL);
-        putuint(buf, vslots.inrange(src.detail) && !vslots[src.detail]->changed ? src.detail : 0);
+        packvslotref(buf, src.detail, depth);
     }
-    if(src.changed & (1<<VSLOT_SHADOW))
+    if(src.changed & VSLOTBIT(VSLOT_SHADOW))
     {
         buf.put(VSLOT_SHADOW);
         putfloat(buf, src.shadow);
     }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSCOLOURROOT))
+    {
+        buf.put(VSLOT_GRASSCOLOURROOT);
+        putint(buf, g.colours[0]);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE))
+    {
+        buf.put(VSLOT_GRASSCOLOURMIDDLE);
+        putint(buf, g.colours[1]);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSCOLOURTIP))
+    {
+        buf.put(VSLOT_GRASSCOLOURTIP);
+        putint(buf, g.colours[2]);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSBLEND))
+    {
+        buf.put(VSLOT_GRASSBLEND);
+        putfloat(buf, g.blend);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSDENSITY))
+    {
+        buf.put(VSLOT_GRASSDENSITY);
+        putfloat(buf, g.density);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSWIDTH))
+    {
+        buf.put(VSLOT_GRASSWIDTH);
+        putfloat(buf, g.width);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSHEIGHT))
+    {
+        buf.put(VSLOT_GRASSHEIGHT);
+        putint(buf, g.height);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSSPEC))
+    {
+        buf.put(VSLOT_GRASSSPEC);
+        putfloat(buf, g.spec);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSNORMALBLEND))
+    {
+        buf.put(VSLOT_GRASSNORMALBLEND);
+        putfloat(buf, g.normalblend);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSRECOVER))
+    {
+        buf.put(VSLOT_GRASSRECOVER);
+        putint(buf, g.recover);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD))
+    {
+        buf.put(VSLOT_GRASSTRAMPLEHOLD);
+        putfloat(buf, g.tramplehold);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSCASTSHADOW))
+    {
+        buf.put(VSLOT_GRASSCASTSHADOW);
+        putint(buf, g.castshadow);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSSTIFFNESS))
+    {
+        buf.put(VSLOT_GRASSSTIFFNESS);
+        putfloat(buf, g.stiffness);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSANIMMILLIS))
+    {
+        buf.put(VSLOT_GRASSANIMMILLIS);
+        putint(buf, g.animmillis);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSANIMSCALE))
+    {
+        buf.put(VSLOT_GRASSANIMSCALE);
+        putfloat(buf, g.animscale);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSVARIATION))
+    {
+        buf.put(VSLOT_GRASSVARIATION);
+        putfloat(buf, g.variation);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSMOTTLE))
+    {
+        buf.put(VSLOT_GRASSMOTTLE);
+        putfloat(buf, g.mottle);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSMOTTLESIZE))
+    {
+        buf.put(VSLOT_GRASSMOTTLESIZE);
+        putint(buf, g.mottlesize);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSBLADETAPER))
+    {
+        buf.put(VSLOT_GRASSBLADETAPER);
+        putfloat(buf, g.bladetaper);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSFRONDRIBBONS))
+    {
+        buf.put(VSLOT_GRASSFRONDRIBBONS);
+        putint(buf, g.frondribbons);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSFRONDWAVES))
+    {
+        buf.put(VSLOT_GRASSFRONDWAVES);
+        putfloat(buf, g.frondwaves);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSFRONDSWING))
+    {
+        buf.put(VSLOT_GRASSFRONDSWING);
+        putfloat(buf, g.frondswing);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSFRONDRUFFLE))
+    {
+        buf.put(VSLOT_GRASSFRONDRUFFLE);
+        putfloat(buf, g.frondruffle);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSFRONDRIPPLE))
+    {
+        buf.put(VSLOT_GRASSFRONDRIPPLE);
+        putfloat(buf, g.frondripple);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSELEMENTS))
+    {
+        buf.put(VSLOT_GRASSELEMENTS);
+        putint(buf, g.elements);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSSCORCHHOLD))
+    {
+        buf.put(VSLOT_GRASSSCORCHHOLD);
+        putint(buf, g.scorchhold);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSSCORCHREGROW))
+    {
+        buf.put(VSLOT_GRASSSCORCHREGROW);
+        putint(buf, g.scorchregrow);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_TOUCHTEXFADE))
+    {
+        buf.put(VSLOT_TOUCHTEXFADE);
+        putint(buf, src.touchtexfade);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_TOUCHTEXBY))
+    {
+        buf.put(VSLOT_TOUCHTEXBY);
+        putint(buf, src.touchtexby);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_TOUCHTEX))
+    {
+        buf.put(VSLOT_TOUCHTEX);
+        packvslotref(buf, src.touchtex, depth);
+    }
+    if(src.changed & VSLOTBIT(VSLOT_GRASSBLADESHAPE))
+    {
+        buf.put(VSLOT_GRASSBLADESHAPE);
+        putint(buf, g.bladeshape);
+    }
+    loopi(GRASSHEADS)
+    {
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSHAPE + i))
+        {
+            buf.put(VSLOT_GRASSHEADSHAPE + i);
+            putint(buf, g.heads[i].shape);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADCOLOUR + i))
+        {
+            buf.put(VSLOT_GRASSHEADCOLOUR + i);
+            putint(buf, g.heads[i].colour);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSHARE + i))
+        {
+            buf.put(VSLOT_GRASSHEADSHARE + i);
+            putfloat(buf, g.heads[i].share);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSIZE + i))
+        {
+            buf.put(VSLOT_GRASSHEADSIZE + i);
+            putfloat(buf, g.heads[i].size);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADVARIANCE + i))
+        {
+            buf.put(VSLOT_GRASSHEADVARIANCE + i);
+            putfloat(buf, g.heads[i].variance);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + i))
+        {
+            buf.put(VSLOT_GRASSHEADSTIFFNESS + i);
+            putfloat(buf, g.heads[i].stiffness);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + i))
+        {
+            buf.put(VSLOT_GRASSHEADSTALKHEIGHT + i);
+            putfloat(buf, g.heads[i].stalkheight);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + i))
+        {
+            buf.put(VSLOT_GRASSHEADSTALKWIDTH + i);
+            putfloat(buf, g.heads[i].stalkwidth);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + i))
+        {
+            buf.put(VSLOT_GRASSHEADSTALKTAPER + i);
+            putfloat(buf, g.heads[i].stalktaper);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADACCENT + i))
+        {
+            buf.put(VSLOT_GRASSHEADACCENT + i);
+            putint(buf, g.heads[i].accent);
+        }
+        if(src.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + i))
+        {
+            buf.put(VSLOT_GRASSHEADSTALKSHAPE + i);
+            putint(buf, g.heads[i].stalkshape);
+        }
+    }
     buf.put(0xFF);
 }
+
+void packvslot(vector<uchar> &buf, const VSlot &src) { packvslot(buf, src, 0); }
 
 void packvslot(vector<uchar> &buf, int index)
 {
@@ -2560,7 +3107,43 @@ void packvslot(vector<uchar> &buf, const VSlot *vs)
     else buf.put(0xFF);
 }
 
-bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta)
+static int noautocompact = 0;
+
+static bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta, bool insert, int depth);
+
+// a float from someone else's edit that isn't a number, or is infinite, counts as none, as rendering and the clamps after can't use it
+static float getfinite(ucharbuf &buf)
+{
+    float f = getfloat(buf);
+    return isfinite(f) ? f : 0.0f;
+}
+
+static bool unpackvslotref(ucharbuf &buf, int &index, bool insert, int depth)
+{
+    int tex = getint(buf);
+    if(tex >= 0)
+    {
+        index = vslots.inrange(tex) ? tex : 0;
+        return true;
+    }
+    VSlot ds;
+    if(depth >= MAXVSLOTREFDEPTH || !unpackvslot(buf, ds, false, insert, depth + 1)) return false;
+    index = 0;
+    int slot = -1 - tex;
+    if(!slots.inrange(slot)) return true;
+    VSlot &vs = *lookupslot(slot, false).variants;
+    if(vs.index < 0 || vs.index == DEFAULT_SKY) return true;
+    // compacting now would drop the slots already found for this one
+    noautocompact++;
+    VSlot *edit = insert ? editvslot(vs, ds) : findvslot(*vs.slot, vs, ds);
+    noautocompact--;
+    if(edit) index = edit->index;
+    return true;
+}
+
+bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta, bool insert) { return unpackvslot(buf, dst, delta, insert, 0); }
+
+static bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta, bool insert, int depth)
 {
     while(buf.remaining())
     {
@@ -2573,14 +3156,14 @@ bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta)
                 string name;
                 getstring(name, buf);
                 SlotShaderParam p = { name[0] ? getshaderparamname(name) : NULL, -1, 0, 0, 0, { 0, 0, 0, 0 } };
-                loopi(4) p.val[i] = getfloat(buf);
+                loopi(4) p.val[i] = getfinite(buf);
                 p.palette = getint(buf);
                 p.palindex = getint(buf);
                 if(p.name) dst.params.add(p);
                 break;
             }
             case VSLOT_SCALE:
-                dst.scale = getfloat(buf);
+                dst.scale = getfinite(buf);
                 if(dst.scale <= 0) dst.scale = 1;
                 else if(!delta) dst.scale = clamp(dst.scale, 1/8.0f, 8.0f);
                 break;
@@ -2589,9 +3172,9 @@ bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta)
                 if(!delta) dst.rotation = clamp(dst.rotation, 0, 7);
                 break;
             case VSLOT_ANGLE:
-                dst.angle.x = getfloat(buf);
-                dst.angle.y = getfloat(buf);
-                dst.angle.z = getfloat(buf);
+                dst.angle.x = getfinite(buf);
+                dst.angle.y = getfinite(buf);
+                dst.angle.z = getfinite(buf);
                 break;
             case VSLOT_OFFSET:
                 dst.offset.x = getint(buf);
@@ -2599,50 +3182,160 @@ bool unpackvslot(ucharbuf &buf, VSlot &dst, bool delta)
                 if(!delta) dst.offset.max(0);
                 break;
             case VSLOT_SCROLL:
-                dst.scroll.x = getfloat(buf);
-                dst.scroll.y = getfloat(buf);
+                dst.scroll.x = getfinite(buf);
+                dst.scroll.y = getfinite(buf);
                 break;
             case VSLOT_LAYER:
-            {
-                int tex = getuint(buf);
-                dst.layer = vslots.inrange(tex) ? tex : 0;
+                if(!unpackvslotref(buf, dst.layer, insert, depth)) return false;
                 break;
-            }
             case VSLOT_ALPHA:
-                dst.alphafront = clamp(getfloat(buf), 0.0f, 1.0f);
-                dst.alphaback = clamp(getfloat(buf), 0.0f, 1.0f);
+                dst.alphafront = clamp(getfinite(buf), 0.0f, 1.0f);
+                dst.alphaback = clamp(getfinite(buf), 0.0f, 1.0f);
                 break;
             case VSLOT_COLOR:
-                dst.colorscale.r = clamp(getfloat(buf), 0.0f, 2.0f);
-                dst.colorscale.g = clamp(getfloat(buf), 0.0f, 2.0f);
-                dst.colorscale.b = clamp(getfloat(buf), 0.0f, 2.0f);
+                dst.colorscale.r = clamp(getfinite(buf), 0.0f, 2.0f);
+                dst.colorscale.g = clamp(getfinite(buf), 0.0f, 2.0f);
+                dst.colorscale.b = clamp(getfinite(buf), 0.0f, 2.0f);
                 break;
             case VSLOT_PALETTE:
                 dst.palette = max(getint(buf), 0);
                 dst.palindex = max(getint(buf), 0);
                 break;
             case VSLOT_COAST:
-                dst.coastscale = clamp(getfloat(buf), 0.0f, 1000.0f);
+                dst.coastscale = clamp(getfinite(buf), 0.0f, 1000.0f);
                 break;
             case VSLOT_REFRACT:
-                dst.refractscale = clamp(getfloat(buf), 0.0f, 1.0f);
-                dst.refractcolor.r = clamp(getfloat(buf), 0.0f, 1.0f);
-                dst.refractcolor.g = clamp(getfloat(buf), 0.0f, 1.0f);
-                dst.refractcolor.b = clamp(getfloat(buf), 0.0f, 1.0f);
+                dst.refractscale = clamp(getfinite(buf), 0.0f, 1.0f);
+                dst.refractcolor.r = clamp(getfinite(buf), 0.0f, 1.0f);
+                dst.refractcolor.g = clamp(getfinite(buf), 0.0f, 1.0f);
+                dst.refractcolor.b = clamp(getfinite(buf), 0.0f, 1.0f);
                 break;
             case VSLOT_DETAIL:
-            {
-                int tex = getuint(buf);
-                dst.detail = vslots.inrange(tex) ? tex : 0;
+                if(!unpackvslotref(buf, dst.detail, insert, depth)) return false;
                 break;
-            }
             case VSLOT_SHADOW:
-                dst.shadow = getfloat(buf);
+                dst.shadow = getfinite(buf);
+                break;
+            case VSLOT_GRASSCOLOURROOT:
+                dst.editgrass().colours[0] = clampgrasscolour(getint(buf));
+                break;
+            case VSLOT_GRASSCOLOURMIDDLE:
+                dst.editgrass().colours[1] = clampgrasscolour(getint(buf));
+                break;
+            case VSLOT_GRASSCOLOURTIP:
+                dst.editgrass().colours[2] = clampgrasscolour(getint(buf));
+                break;
+            case VSLOT_GRASSBLEND:
+                dst.editgrass().blend = clamp(getfinite(buf), 0.0f, 1.0f);
+                break;
+            case VSLOT_GRASSDENSITY:
+                dst.editgrass().density = clamp(getfinite(buf), 0.0f, 16.0f);
+                break;
+            case VSLOT_GRASSWIDTH:
+                dst.editgrass().width = clamp(getfinite(buf), 0.0f, 8.0f);
+                break;
+            case VSLOT_GRASSHEIGHT:
+                dst.editgrass().height = clamp(getint(buf), 0, 64);
+                break;
+            case VSLOT_GRASSSPEC:
+                dst.editgrass().spec = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSNORMALBLEND:
+                dst.editgrass().normalblend = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSRECOVER:
+                dst.editgrass().recover = clamp(getint(buf), 0, 60000);
+                break;
+            case VSLOT_GRASSTRAMPLEHOLD:
+                dst.editgrass().tramplehold = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSCASTSHADOW:
+                dst.editgrass().castshadow = clamp(getint(buf), 0, 2);
+                break;
+            case VSLOT_GRASSSTIFFNESS:
+                dst.editgrass().stiffness = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSANIMMILLIS:
+                dst.editgrass().animmillis = clamp(getint(buf), 0, 60000);
+                break;
+            case VSLOT_GRASSANIMSCALE:
+                dst.editgrass().animscale = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSVARIATION:
+                dst.editgrass().variation = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSMOTTLE:
+                dst.editgrass().mottle = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSMOTTLESIZE:
+                dst.editgrass().mottlesize = clampgrassmottlesize(getint(buf));
+                break;
+            case VSLOT_GRASSBLADETAPER:
+                dst.editgrass().bladetaper = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSFRONDRIBBONS:
+                dst.editgrass().frondribbons = clampgrassfrondribbons(getint(buf));
+                break;
+            case VSLOT_GRASSFRONDWAVES:
+                dst.editgrass().frondwaves = clampgrassfrondrate(getfinite(buf));
+                break;
+            case VSLOT_GRASSFRONDSWING:
+                dst.editgrass().frondswing = clampgrassfrondswing(getfinite(buf));
+                break;
+            case VSLOT_GRASSFRONDRUFFLE:
+                dst.editgrass().frondruffle = clampgrassmap(getfinite(buf));
+                break;
+            case VSLOT_GRASSFRONDRIPPLE:
+                dst.editgrass().frondripple = clampgrassfrondrate(getfinite(buf));
+                break;
+            case VSLOT_GRASSELEMENTS:
+                dst.editgrass().elements = clampgrasselements(getint(buf));
+                break;
+            case VSLOT_GRASSSCORCHHOLD:
+                dst.editgrass().scorchhold = clampgrassscorchhold(getint(buf));
+                break;
+            case VSLOT_GRASSSCORCHREGROW:
+                dst.editgrass().scorchregrow = clampgrassscorchregrow(getint(buf));
+                break;
+            case VSLOT_TOUCHTEXFADE:
+                dst.touchtexfade = clamptouchtexfade(getint(buf));
+                break;
+            case VSLOT_TOUCHTEXBY:
+                dst.touchtexby = clamptouchtexby(getint(buf));
+                break;
+            case VSLOT_TOUCHTEX:
+                if(!unpackvslotref(buf, dst.touchtex, insert, depth)) return false;
+                break;
+            case VSLOT_GRASSBLADESHAPE:
+                dst.editgrass().bladeshape = clampgrassbladeshape(getint(buf));
                 break;
             default:
-                return false;
+                if(changed >= VSLOT_GRASSHEADSHAPE && changed < VSLOT_GRASSHEADSHAPE + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSHAPE].shape = clampgrassheadshape(getint(buf));
+                else if(changed >= VSLOT_GRASSHEADCOLOUR && changed < VSLOT_GRASSHEADCOLOUR + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADCOLOUR].colour = clampgrasscolour(getint(buf));
+                else if(changed >= VSLOT_GRASSHEADSHARE && changed < VSLOT_GRASSHEADSHARE + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSHARE].share = clamp(getfinite(buf), 0.0f, 1.0f);
+                else if(changed >= VSLOT_GRASSHEADSIZE && changed < VSLOT_GRASSHEADSIZE + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSIZE].size = clamp(getfinite(buf), 0.1f, 3.0f);
+                else if(changed >= VSLOT_GRASSHEADVARIANCE && changed < VSLOT_GRASSHEADVARIANCE + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADVARIANCE].variance = clamp(getfinite(buf), 0.0f, 1.0f);
+                else if(changed >= VSLOT_GRASSHEADSTIFFNESS && changed < VSLOT_GRASSHEADSTIFFNESS + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSTIFFNESS].stiffness = clampgrassmap(getfinite(buf));
+                else if(changed >= VSLOT_GRASSHEADSTALKHEIGHT && changed < VSLOT_GRASSHEADSTALKHEIGHT + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSTALKHEIGHT].stalkheight = clampgrassstalk(getfinite(buf));
+                else if(changed >= VSLOT_GRASSHEADSTALKWIDTH && changed < VSLOT_GRASSHEADSTALKWIDTH + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSTALKWIDTH].stalkwidth = clampgrassstalk(getfinite(buf));
+                else if(changed >= VSLOT_GRASSHEADSTALKTAPER && changed < VSLOT_GRASSHEADSTALKTAPER + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSTALKTAPER].stalktaper = clampgrassmap(getfinite(buf));
+                else if(changed >= VSLOT_GRASSHEADACCENT && changed < VSLOT_GRASSHEADACCENT + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADACCENT].accent = clampgrasscolour(getint(buf));
+                else if(changed >= VSLOT_GRASSHEADSTALKSHAPE && changed < VSLOT_GRASSHEADSTALKSHAPE + GRASSHEADS)
+                    dst.editgrass().heads[changed - VSLOT_GRASSHEADSTALKSHAPE].stalkshape = clampgrassstalkshape(getint(buf));
+                else return false;
+                break;
         }
-        dst.changed |= 1<<changed;
+        dst.changed |= VSLOTBIT(changed);
     }
     if(buf.overread()) return false;
     return true;
@@ -2664,7 +3357,7 @@ static VSlot *clonevslot(const VSlot &src, const VSlot &delta)
 {
     VSlot *dst = vslots.add(new VSlot(src.slot, vslots.length()));
     dst->changed = src.changed | delta.changed;
-    propagatevslot(*dst, src, ((1<<VSLOT_NUM)-1) & ~delta.changed);
+    propagatevslot(*dst, src, VSLOTALL & ~delta.changed);
     propagatevslot(*dst, delta, delta.changed, true);
     return dst;
 }
@@ -2677,12 +3370,6 @@ static Slot *cloneslot(const Slot &src)
     dst->shader      = src.shader;
     dst->loaded      = false;
     dst->texmask     = src.texmask;
-    dst->grass       = src.grass ? newstring(src.grass) : NULL;
-    dst->grasscolor  = src.grasscolor;
-    dst->grassblend  = src.grassblend;
-    dst->grassscale  = src.grassscale;
-    dst->grassheight = src.grassheight;
-    dst->grasstex    = src.grasstex;
     dst->tags        = src.tags ? newstring(src.tags) : NULL;
     dst->group       = src.group ? newstring(src.group) : NULL;
 
@@ -2690,7 +3377,7 @@ static Slot *cloneslot(const Slot &src)
     {
         Slot::Tex &t = dst->sts.add();
         t.type = src.sts[i].type;
-        copystring(t.name, src.sts[i].name);
+        t.setname(src.sts[i].name);
     }
 
     loopv(src.params)
@@ -2706,7 +3393,7 @@ static Slot *cloneslot(const Slot &src)
 
     VSlot &vs  = dst->emptyvslot();
     VSlot &vs2 = src.variants[0];
-    propagatevslot(vs, vs2, (1<<VSLOT_NUM)-1);
+    propagatevslot(vs, vs2, VSLOTALL);
 
     return dst;
 }
@@ -2725,11 +3412,14 @@ VSlot *editvslot(const VSlot &src, const VSlot &delta)
     if(exists) return exists;
     if(vslots.length()>=0x10000)
     {
-        compactvslots();
-        allchanged();
+        if(!noautocompact)
+        {
+            compactvslots();
+            allchanged();
+        }
         if(vslots.length()>=0x10000) return NULL;
     }
-    if(autocompactvslots && ++clonedvslots >= autocompactvslots)
+    if(autocompactvslots && ++clonedvslots >= autocompactvslots && !noautocompact)
     {
         compactvslots();
         allchanged();
@@ -2748,12 +3438,16 @@ static void fixinsidefaces(cube *c, const ivec &o, int size, int tex)
     }
 }
 
-ICOMMAND(0, fixinsidefaces, "i", (int *tex),
+// other players run it on the same map, with the texture sent as its slot and changes when it is a changed one
+void mpfixinsidefaces(int tex, bool local)
 {
-    if(noedit(true) || (nompedit && multiplayer())) return;
-    fixinsidefaces(worldroot, ivec(0, 0, 0), worldsize>>1, *tex && vslots.inrange(*tex) ? *tex : DEFAULT_GEOM);
+    if(!tex || !vslots.inrange(tex)) tex = DEFAULT_GEOM;
+    if(local) client::edittrigger(sel, EDIT_FIXINSIDEFACES, tex);
+    fixinsidefaces(worldroot, ivec(0, 0, 0), worldsize>>1, tex);
     allchanged();
-});
+}
+
+ICOMMAND(0, fixinsidefaces, "i", (int *tex), if(!noedit(true)) mpfixinsidefaces(*tex, true));
 
 extern const namemap slottexs[] =
 {
@@ -2794,7 +3488,7 @@ void remtexture(char *type)
     s.loaded = false;
     s.texmask &= ~(1<<tnum);
 
-    if(stidx >= 0) s.sts.remove(stidx);
+    if(stidx >= 0) s.removetex(stidx);
 }
 COMMAND(0, remtexture, "s");
 
@@ -2847,8 +3541,10 @@ void texture(char *type, char *name, int *rot, int *xoffset, int *yoffset, float
     if(s.sts.length() >= TEX_MAX && stidx < 0) conoutf(colourred, "Warning: too many textures, [%d] %s (%d)", slots.length()-1, name, matslot);
     Slot::Tex &st = stidx < 0 ? s.sts.add() : s.sts[stidx];
     st.type = tnum;
-    copystring(st.name, name);
-    path(st.name);
+    string stname;
+    copystring(stname, name);
+    path(stname);
+    st.setname(stname);
 
     if(tnum == TEX_DIFFUSE && !slotedit)
     {
@@ -2857,122 +3553,774 @@ void texture(char *type, char *name, int *rot, int *xoffset, int *yoffset, float
         vs.rotation = clamp(*rot, 0, 7);
         vs.offset = ivec2(*xoffset, *yoffset).max(0);
         vs.scale = *scale <= 0 ? 1 : *scale;
-        propagatevslot(&vs, (1<<VSLOT_NUM)-1);
+        propagatevslot(&vs, VSLOTALL);
     }
 }
-COMMAND(0, texture, "ssiiif");
+COMMAND(IDF_SAFE, texture, "ssiiif");
 
-ICOMMAND(0, texgroup, "s", (char *group), group[0] ? curtexgroup = newstring(group) : NULL);
-ICOMMAND(0, gettexgroup, "ii", (int *index, int *decal),
+ICOMMAND(IDF_SAFE, texgroup, "s", (char *group), group[0] ? curtexgroup = newstring(group) : NULL);
+ICOMMAND(IDF_SAFE, gettexgroup, "ii", (int *index, int *decal),
 {
     VSlot &vs = universallookup(*index, *decal);
     result(vs.slot->group ? vs.slot->group : "");
 });
 
+int clampgrasscolour(int colour) { return clamp(colour, int(PC(LAST)), 0xFFFFFF); }
+int clampgrassbladeshape(int shape) { return clamp(shape, 0, 255); }
+int clampgrassstalkshape(int shape) { return clamp(shape, -1, 255); }
+int clampgrassheadshape(int shape) { return clamp(shape, 0, 255); }
+
+// the colour of grass from its root up, which turns grass on, or 0 for none
+void texgrasscolourroot(int *colour)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().colours[0] = clampgrasscolour(*colour);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSCOLOURROOT));
+}
+COMMAND(IDF_SAFE, texgrasscolourroot, "i");
+
+// the colours grass blends to at its middle and tip, or 0 to keep the one below
+void texgrasscolourmiddle(int *colour)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().colours[1] = clampgrasscolour(*colour);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE));
+}
+COMMAND(IDF_SAFE, texgrasscolourmiddle, "i");
+
+void texgrasscolourtip(int *colour)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().colours[2] = clampgrasscolour(*colour);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSCOLOURTIP));
+}
+COMMAND(IDF_SAFE, texgrasscolourtip, "i");
+
+void texgrassblend(float *blend)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().blend = clamp(*blend, 0.0f, 1.0f);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSBLEND));
+}
+COMMAND(IDF_SAFE, texgrassblend, "f");
+
+void texgrassdensity(float *density)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().density = clamp(*density, 0.0f, 16.0f);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSDENSITY));
+}
+COMMAND(IDF_SAFE, texgrassdensity, "f");
+
+void texgrasswidth(float *width)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().width = clamp(*width, 0.0f, 8.0f);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSWIDTH));
+}
+COMMAND(IDF_SAFE, texgrasswidth, "f");
+
+void texgrassheight(int *height)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().height = clamp(*height, 0, 64);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEIGHT));
+}
+COMMAND(IDF_SAFE, texgrassheight, "i");
+
+// spec and normal blend take -1 to use the map's value, as 0 is a value of its own
+void texgrassspec(float *spec)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().spec = clampgrassmap(*spec);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSSPEC));
+}
+COMMAND(IDF_SAFE, texgrassspec, "f");
+
+void texgrassnormalblend(float *blend)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().normalblend = clampgrassmap(*blend);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSNORMALBLEND));
+}
+COMMAND(IDF_SAFE, texgrassnormalblend, "f");
+
+// takes 0 to use the map's recovery time
+void texgrassrecover(int *millis)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().recover = clamp(*millis, 0, 60000);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSRECOVER));
+}
+COMMAND(IDF_SAFE, texgrassrecover, "i");
+
+// the share of the recovery time trampled grass stays flat, or -1 to use the map's
+void texgrasstramplehold(float *hold)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().tramplehold = clampgrassmap(*hold);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD));
+}
+COMMAND(IDF_SAFE, texgrasstramplehold, "f");
+
+// the shadows the blades cast where grassshadow allows them, 0 = none, 1 = static, 2 = animated
+void texgrasscastshadow(int *cast)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().castshadow = clamp(*cast, 0, 2);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSCASTSHADOW));
+}
+COMMAND(IDF_SAFE, texgrasscastshadow, "i");
+
+// how far the blades resist leaning, the wind and trampling, 0 to 1, or -1 to use the map's
+void texgrassstiffness(float *stiffness)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().stiffness = clampgrassmap(*stiffness);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSSTIFFNESS));
+}
+COMMAND(IDF_SAFE, texgrassstiffness, "f");
+
+// the period of the wind's gusts through the blades, or 0 to use the map's
+void texgrassanimmillis(int *millis)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().animmillis = clamp(*millis, 0, 60000);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSANIMMILLIS));
+}
+COMMAND(IDF_SAFE, texgrassanimmillis, "i");
+
+// how far the wind bends the blades, or -1 to use the map's
+void texgrassanimscale(float *scale)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().animscale = clampgrassmap(*scale);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSANIMSCALE));
+}
+COMMAND(IDF_SAFE, texgrassanimscale, "f");
+
+// how far clumps and blades stray from the grass colours, or -1 to use the map's
+void texgrassvariation(float *variation)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().variation = clampgrassmap(*variation);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSVARIATION));
+}
+COMMAND(IDF_SAFE, texgrassvariation, "f");
+
+// how much the grass changes across the ground in broad patches, or -1 to use the map's
+void texgrassmottle(float *mottle)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().mottle = clampgrassmap(*mottle);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSMOTTLE));
+}
+COMMAND(IDF_SAFE, texgrassmottle, "f");
+
+// how wide the patches of grass are, or 0 to use the map's
+void texgrassmottlesize(int *size)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().mottlesize = clampgrassmottlesize(*size);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSMOTTLESIZE));
+}
+COMMAND(IDF_SAFE, texgrassmottlesize, "i");
+
+// how far blades narrow to their tips, from 0 not at all to 1 to a point, or -1 for the usual point
+void texgrassbladetaper(float *taper)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().bladetaper = clampgrassmap(*taper);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSBLADETAPER));
+}
+COMMAND(IDF_SAFE, texgrassbladetaper, "f");
+
+// how many ribbons each blade is drawn as, from 0 for a plain blade to 3
+void texgrassfrondribbons(int *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().frondribbons = clampgrassfrondribbons(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSFRONDRIBBONS));
+}
+COMMAND(IDF_SAFE, texgrassfrondribbons, "i");
+
+// how many waves run up each ribbon, or -1 for the usual
+void texgrassfrondwaves(float *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().frondwaves = clampgrassfrondrate(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSFRONDWAVES));
+}
+COMMAND(IDF_SAFE, texgrassfrondwaves, "f");
+
+// how far a frond's ribbons swing to each side, in ribbon widths, or -1 for the usual
+void texgrassfrondswing(float *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().frondswing = clampgrassfrondswing(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSFRONDSWING));
+}
+COMMAND(IDF_SAFE, texgrassfrondswing, "f");
+
+// how much the width of a frond's ribbons ruffles, or -1 for the usual
+void texgrassfrondruffle(float *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().frondruffle = clampgrassmap(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSFRONDRUFFLE));
+}
+COMMAND(IDF_SAFE, texgrassfrondruffle, "f");
+
+// how fast the waves ripple up a frond's ribbons, or -1 for the usual
+void texgrassfrondripple(float *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().frondripple = clampgrassfrondrate(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSFRONDRIPPLE));
+}
+COMMAND(IDF_SAFE, texgrassfrondripple, "f");
+
+// which elements affect the grass of a slot, as bits: 1 = fire, 2 = energy, 4 = acid, or -1 for all
+void texgrasselements(int *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().elements = clampgrasselements(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSELEMENTS));
+}
+COMMAND(IDF_SAFE, texgrasselements, "i");
+
+// how long scorched or wilted grass stays that way in milliseconds, or 0 for the usual
+void texgrassscorchhold(int *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().scorchhold = clampgrassscorchhold(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSSCORCHHOLD));
+}
+COMMAND(IDF_SAFE, texgrassscorchhold, "i");
+
+// how long scorched or wilted grass takes to recover in milliseconds, or 0 for the usual
+void texgrassscorchregrow(int *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().scorchregrow = clampgrassscorchregrow(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSSCORCHREGROW));
+}
+COMMAND(IDF_SAFE, texgrassscorchregrow, "i");
+
+// how long a touched tile of a slot's touch texture takes to fade back in milliseconds, 0 for never lit
+void textouchtexfade(int *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->touchtexfade = clamptouchtexfade(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_TOUCHTEXFADE));
+}
+COMMAND(IDF_SAFE, textouchtexfade, "i");
+
+// what can light a slot's touch texture, as bits: 1 = live actors, 2 = dead ones, 4 = dropped items, 8 = shots, or -1 for all
+void textouchtexby(int *val)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->touchtexby = clamptouchtexby(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_TOUCHTEXBY));
+}
+COMMAND(IDF_SAFE, textouchtexby, "i");
+
+// the texture shown where a slot's texture is touched, by its index like texlayer's, or 0 for none
+void textouchtex(int *tex)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->touchtex = *tex < 0 ? max(slots.length()-1+*tex, 0) : *tex;
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_TOUCHTEX));
+}
+COMMAND(IDF_SAFE, textouchtex, "i");
+
+// the shape around blades, by its place in the list of grassbladeshapedef
+void texgrassbladeshape(int *shape)
+{
+    if(!defslot) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().bladeshape = clampgrassbladeshape(*shape);
+    checkgrassbladeshape(s.variants->getgrass().bladeshape);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSBLADESHAPE));
+}
+COMMAND(IDF_SAFE, texgrassbladeshape, "i");
+
+// the shape of the heads grown in a slot, by its place in the list of grassheadshapedef
+void texgrassheadshape(int *slot, int *shape)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].shape = clampgrassheadshape(*shape);
+    checkgrassheadshape(s.variants->getgrass().heads[*slot].shape);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSHAPE + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadshape, "ii");
+
+// grows the heads of a slot in this colour, negative for a pulse colour, or 0 for none
+void texgrassheadcolour(int *slot, int *colour)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].colour = clampgrasscolour(*colour);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADCOLOUR + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadcolour, "ii");
+
+// the share of the blades that grow the heads of a slot instead of grass, or 0 for the usual share
+void texgrassheadshare(int *slot, float *share)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].share = clamp(*share, 0.0f, 1.0f);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSHARE + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadshare, "if");
+
+// how big the heads of a slot are against their usual size
+void texgrassheadsize(int *slot, float *size)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].size = clamp(*size, 0.1f, 3.0f);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSIZE + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadsize, "if");
+
+// how much bigger or smaller than their size the heads of a slot may be, as a share of it
+void texgrassheadvariance(int *slot, float *variance)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].variance = clamp(*variance, 0.0f, 1.0f);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADVARIANCE + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadvariance, "if");
+
+// how far the heads of a slot resist the wind and trampling, or -1 for their shape's usual stiffness
+void texgrassheadstiffness(int *slot, float *stiffness)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].stiffness = clampgrassmap(*stiffness);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadstiffness, "if");
+
+// how tall the stalks of the heads of a slot grow against their shape's usual stalk, or 0 for the usual
+void texgrassheadstalkheight(int *slot, float *val)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].stalkheight = clampgrassstalk(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadstalkheight, "if");
+
+// how wide the stalks of the heads of a slot are against their shape's usual stalk, or 0 for the usual
+void texgrassheadstalkwidth(int *slot, float *val)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].stalkwidth = clampgrassstalk(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadstalkwidth, "if");
+
+// how far the stalks of the heads of a slot narrow to their tops, 0 not at all and 1 to a point, or -1 for the usual
+void texgrassheadstalktaper(int *slot, float *val)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].stalktaper = clampgrassmap(*val);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadstalktaper, "if");
+
+// the accent of the secondary part of the heads of a slot, such as a flower's centre, or 0 for the shape's
+void texgrassheadaccent(int *slot, int *colour)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].accent = clampgrasscolour(*colour);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADACCENT + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadaccent, "ii");
+
+// the blade shape around the stalks of the heads of a slot, by its place in the list of grassbladeshapedef, or -1 for the head shape's
+void texgrassheadstalkshape(int *slot, int *shape)
+{
+    if(!defslot || *slot < 0 || *slot >= GRASSHEADS) return;
+    Slot &s = *defslot;
+    s.variants->editgrass().heads[*slot].stalkshape = clampgrassstalkshape(*shape);
+    if(s.variants->getgrass().heads[*slot].stalkshape >= 0) checkgrassbladeshape(s.variants->getgrass().heads[*slot].stalkshape);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + *slot));
+}
+COMMAND(IDF_SAFE, texgrassheadstalkshape, "ii");
+
+// the colours of the textures maps before version 58 drew grass with, from root to tip, listed in config/grass.cfg
+struct grassimportcolours
+{
+    char *name;
+    int colours[3];
+};
+static vector<grassimportcolours> grassimports;
+
+ICOMMAND(0, grassimport, "siii", (char *name, int *root, int *middle, int *tip),
+{
+    if(!name[0]) return;
+    grassimportcolours *g = NULL;
+    loopv(grassimports) if(!strcasecmp(grassimports[i].name, name)) { g = &grassimports[i]; break; }
+    if(!g)
+    {
+        g = &grassimports.add();
+        g->name = newstring(name);
+    }
+    g->colours[0] = *root&0xFFFFFF;
+    g->colours[1] = *middle&0xFFFFFF;
+    g->colours[2] = *tip&0xFFFFFF;
+});
+
+// the grass settings maps before version 60 had of their own, each with its texture setting, which is unset at the value given, and its usual value
+struct grassmapvar
+{
+    const char *name;
+    int bit;
+    int VSlotGrass::*intfield;
+    float VSlotGrass::*floatfield;
+    float unset, usual;
+};
+static const grassmapvar grassmapvars[] = {
+    { "grassheight", VSLOT_GRASSHEIGHT, &VSlotGrass::height, NULL, 0, GRASSHEIGHT },
+    { "grassdensity", VSLOT_GRASSDENSITY, NULL, &VSlotGrass::density, 0, GRASSDENSITY },
+    { "grasswidth", VSLOT_GRASSWIDTH, NULL, &VSlotGrass::width, 0, GRASSWIDTH },
+    { "grassblend", VSLOT_GRASSBLEND, NULL, &VSlotGrass::blend, 0, 1 },
+    { "grassspec", VSLOT_GRASSSPEC, NULL, &VSlotGrass::spec, -1, 0 },
+    { "grassnormalblend", VSLOT_GRASSNORMALBLEND, NULL, &VSlotGrass::normalblend, -1, GRASSNORMALBLEND },
+    { "grassstiffness", VSLOT_GRASSSTIFFNESS, NULL, &VSlotGrass::stiffness, -1, 0 },
+    { "grassvariation", VSLOT_GRASSVARIATION, NULL, &VSlotGrass::variation, -1, GRASSVARIATION },
+    { "grassmottle", VSLOT_GRASSMOTTLE, NULL, &VSlotGrass::mottle, -1, GRASSMOTTLE },
+    { "grassmottlesize", VSLOT_GRASSMOTTLESIZE, &VSlotGrass::mottlesize, NULL, 0, GRASSMOTTLESIZE },
+    { "grasstramplerecover", VSLOT_GRASSRECOVER, &VSlotGrass::recover, NULL, 0, GRASSRECOVER },
+    { "grasstramplehold", VSLOT_GRASSTRAMPLEHOLD, NULL, &VSlotGrass::tramplehold, -1, GRASSTRAMPLEHOLD },
+    { "grasscastshadow", VSLOT_GRASSCASTSHADOW, &VSlotGrass::castshadow, NULL, 0, 0 }
+};
+#define NUMGRASSMAPVARS int(sizeof(grassmapvars)/sizeof(grassmapvars[0]))
+
+// while a map from before version 59 loads, the tints its grass was multiplied by, which are folded into the colours once its
+// textures are all set up: the map's own, which tints the textures without a tint of their own, then each texture's and variant's
+struct grassimporter
+{
+    struct slottint { Slot *slot; int tint; };
+    struct vslottint { VSlot *vslot; int tint; };
+
+    int tint;
+    vector<slottint> slots;
+    vector<vslottint> vslots;
+    float mapvars[NUMGRASSMAPVARS];
+
+    grassimporter() { reset(); }
+
+    void reset()
+    {
+        tint = 0;
+        slots.setsize(0);
+        vslots.setsize(0);
+        loopi(NUMGRASSMAPVARS) mapvars[i] = grassmapvars[i].usual;
+    }
+
+    void setslot(Slot *slot, int colour)
+    {
+        loopv(slots) if(slots[i].slot == slot) { slots[i].tint = colour; return; }
+        slottint &t = slots.add();
+        t.slot = slot;
+        t.tint = colour;
+    }
+
+    int getslot(Slot *slot) const { loopv(slots) if(slots[i].slot == slot) return slots[i].tint; return 0; }
+
+    void setvslot(VSlot *vslot, int colour)
+    {
+        loopv(vslots) if(vslots[i].vslot == vslot) { vslots[i].tint = colour; return; }
+        vslottint &t = vslots.add();
+        t.vslot = vslot;
+        t.tint = colour;
+    }
+
+    bool getvslot(VSlot *vslot, int &colour) const { loopv(vslots) if(vslots[i].vslot == vslot) { colour = vslots[i].tint; return true; } return false; }
+};
+static grassimporter grassimporting;
+
+// white was no tint, and black is kept apart from none
+static int grassimporttint(int colour) { return colour == 0xFFFFFF ? 0 : (colour ? clampgrasscolour(colour) : 1); }
+
+void resetgrassimport() { grassimporting.reset(); }
+
+bool isgrassmapvar(const char *name)
+{
+    loopi(NUMGRASSMAPVARS) if(!strcmp(grassmapvars[i].name, name)) return true;
+    return false;
+}
+
+bool importgrassmapvar(const char *name, float val)
+{
+    loopi(NUMGRASSMAPVARS) if(!strcmp(grassmapvars[i].name, name))
+    {
+        grassimporting.mapvars[i] = val;
+        return true;
+    }
+    return false;
+}
+
+// gives a map's grass textures the settings it had of its own, where they don't set them themselves, which their variants then inherit
+static void bakegrassmapvars()
+{
+    loopv(slots)
+    {
+        Slot &s = *slots[i];
+        if(!s.variants) continue;
+        bool hasgrass = false;
+        for(VSlot *vs = s.variants; vs && !hasgrass; vs = vs->next) hasgrass = vs->hasgrass();
+        if(!hasgrass) continue;
+        VSlot &vs = *s.variants;
+        loopj(NUMGRASSMAPVARS)
+        {
+            const grassmapvar &m = grassmapvars[j];
+            float val = grassimporting.mapvars[j];
+            if(val == m.usual) continue;
+            // a map's 0 drew no grass, where a texture's 0 means the usual
+            if(m.unset == 0) val = max(val, 0.001f);
+            if(m.intfield)
+            {
+                if(vs.getgrass().*m.intfield != int(m.unset)) continue;
+                vs.editgrass().*m.intfield = m.unset == 0 ? max(int(val), 1) : int(val);
+            }
+            else
+            {
+                if(vs.getgrass().*m.floatfield != m.unset) continue;
+                vs.editgrass().*m.floatfield = val;
+            }
+            propagatevslot(&vs, VSLOTBIT(m.bit));
+        }
+    }
+}
+void importgrasscolour(int colour) { grassimporting.tint = grassimporttint(colour); }
+void importgrasstint(VSlot &vs, int colour) { grassimporting.setvslot(&vs, clampgrasscolour(colour)); }
+
+// imports the tint a texture's grass had before map version 59
+void texgrasscolour(int *colour)
+{
+    if(!defslot || hdr.version >= 59) return;
+    grassimporting.setslot(defslot, clampgrasscolour(*colour));
+}
+COMMAND(IDF_SAFE, texgrasscolour, "i");
+
+// a colour multiplied by a tint, a channel at a time, or 0 where either is a pulse colour and can't be
+static int grasstinted(int colour, int tint, bool &failed)
+{
+    if(!colour) return 0;
+    if(colour < 0 || tint < 0) { failed = true; return colour; }
+    int result = 0;
+    loopk(3)
+    {
+        int shift = 16 - k*8, c = (colour>>shift)&0xFF, t = (tint>>shift)&0xFF;
+        result |= ((c*t + 127)/255)<<shift;
+    }
+    return result ? result : 1; // black is kept apart from none
+}
+
+// folds an old map's tints into its grass colours, the tint of a variant before its texture's, which they may inherit,
+// and leaves the colours alone where a tint or colour is a pulse, which no single colour can be
+void bakegrassimport()
+{
+    if(hdr.version < 59) loopv(slots)
+    {
+        Slot &s = *slots[i];
+        if(!s.variants) continue;
+        int slottint = grassimporting.getslot(&s);
+        bool warned = false;
+        for(VSlot *vs = s.variants->next; vs; vs = vs->next)
+        {
+            int tint = slottint;
+            bool own = grassimporting.getvslot(vs, tint);
+            if(own) vs->changed &= ~VSLOTBIT(VSLOT_GRASSBLADESHAPE); // where the tint was
+            if(!tint)
+            { // a variant without a tint keeps the colours it inherited untinted
+                if(own && slottint) loopk(3) vs->changed |= VSLOTBIT(VSLOT_GRASSCOLOURROOT + k);
+                continue;
+            }
+            int colours[3];
+            bool failed = false;
+            loopk(3) colours[k] = grasstinted(vs->getgrass().colours[k], tint, failed);
+            if(failed)
+            {
+                if(!warned) scriptconoutf(colouryellow, "Warning: the grass tint of texture %d can't be folded into its pulse colours, so it is dropped", i);
+                warned = true;
+                continue;
+            }
+            // a variant's own tint covered the colours it inherited, which become its own
+            loopk(3) if(own || vs->changed & VSLOTBIT(VSLOT_GRASSCOLOURROOT + k))
+            {
+                vs->editgrass().colours[k] = colours[k];
+                vs->changed |= VSLOTBIT(VSLOT_GRASSCOLOURROOT + k);
+            }
+        }
+        if(!slottint) continue;
+        VSlot &vs = *s.variants;
+        int colours[3];
+        bool failed = false;
+        loopk(3) colours[k] = grasstinted(vs.getgrass().colours[k], slottint, failed);
+        if(failed)
+        {
+            if(!warned) scriptconoutf(colouryellow, "Warning: the grass tint of texture %d can't be folded into its pulse colours, so it is dropped", i);
+            continue;
+        }
+        loopk(3) vs.editgrass().colours[k] = colours[k];
+        propagatevslot(&vs, VSLOTBIT(VSLOT_GRASSCOLOURROOT) | VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE) | VSLOTBIT(VSLOT_GRASSCOLOURTIP));
+    }
+    if(hdr.version < 60) bakegrassmapvars();
+    grassimporting.reset();
+}
+
+// imports an old map's grass texture as the colours it was drawn with
 void texgrass(char *name)
 {
-    if(!defslot) return;
-    Slot &s = *defslot;
-    DELETEA(s.grass);
-    s.grass = name[0] ? newstring(path(name)) : NULL;
+    if(!defslot || hdr.version >= 58) return;
+    if(!name[0])
+    {
+        int none = 0;
+        texgrasscolourroot(&none);
+        return;
+    }
+    string file;
+    const char *base = name;
+    while(*base == '<') { const char *end = strchr(base, '>'); if(!end) break; base = end + 1; }
+    copystring(file, base);
+    for(char *c = file; *c; c++) if(*c == '\\') *c = '/';
+    char *ext = strrchr(file, '.');
+    if(ext && !strchr(ext, '/')) *ext = '\0';
+    static const int defaults[3] = { GRASSCOLOUR, GRASSCOLOUR, GRASSCOLOUR };
+    const int *colours = defaults;
+    loopv(grassimports) if(!strcasecmp(file, grassimports[i].name)) { colours = grassimports[i].colours; break; }
+    if(colours == defaults) scriptconoutf(colouryellow, "Warning: no colours known for the grass texture %s, add it to config/grass.cfg", name);
+    VSlot &vs = *defslot->variants;
+    grassimporting.setslot(defslot, grassimporting.tint);
+    loopi(3) vs.editgrass().colours[i] = colours[i];
+    propagatevslot(&vs, VSLOTBIT(VSLOT_GRASSCOLOURROOT) | VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE) | VSLOTBIT(VSLOT_GRASSCOLOURTIP));
 }
-ICOMMAND(0, texgrass, "s", (char *name), texgrass(name));
-ICOMMAND(0, autograss, "s", (char *name), texgrass(name));
+ICOMMAND(IDF_SAFE, texgrass, "s", (char *name), texgrass(name));
+ICOMMAND(IDF_SAFE, autograss, "s", (char *name), texgrass(name));
 
+// imports an old map's tint of its grass texture, which replaced the map's
 void texgrasscolor(float r, float g, float b)
 {
-    if(!defslot) return;
-    Slot &s = *defslot;
-    s.grasscolor = vec(max(r, 0.f), max(g, 0.f), max(b, 0.f));
+    if(!defslot || hdr.version >= 58 || (r <= 0 && g <= 0 && b <= 0)) return;
+    grassimporting.setslot(defslot, grassimporttint((clamp(int(r*255 + 0.5f), 0, 255)<<16) | (clamp(int(g*255 + 0.5f), 0, 255)<<8) | clamp(int(b*255 + 0.5f), 0, 255)));
 }
-ICOMMAND(0, texgrasscolor, "fff", (float *r, float *g, float *b), texgrasscolor(*r, *g, *b));
+ICOMMAND(IDF_SAFE, texgrasscolor, "fff", (float *r, float *g, float *b), texgrasscolor(*r, *g, *b));
 
-void texgrassblend(float blend)
-{
-    if(!defslot) return;
-    Slot &s = *defslot;
-    s.grassblend = clamp(blend, 0.f, 1.f);
-}
-ICOMMAND(0, texgrassblend, "f", (float *blend), texgrassblend(*blend));
-
+// imports the old texture repeat, where a higher scale drew more and thinner blades
 void texgrassscale(int scale)
 {
-    if(!defslot) return;
-    Slot &s = *defslot;
-    s.grassscale = clamp(scale, 0, 64);
+    if(!defslot || hdr.version >= 58 || scale <= 0) return;
+    scale = min(scale, 64);
+    float density = GRASSDENSITY*scale/2, width = GRASSWIDTH*2/scale;
+    texgrassdensity(&density);
+    texgrasswidth(&width);
 }
-ICOMMAND(0, texgrassscale, "i", (int *scale), texgrassscale(*scale));
-
-void texgrassheight(int height)
-{
-    if(!defslot) return;
-    Slot &s = *defslot;
-    s.grassheight = clamp(height, 0, 64);
-}
-ICOMMAND(0, texgrassheight, "i", (int *height), texgrassheight(*height));
+ICOMMAND(IDF_SAFE, texgrassscale, "i", (int *scale), texgrassscale(*scale));
 
 void texscroll(float *scrollS, float *scrollT)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->scroll = vec2(*scrollS/1000.0f, *scrollT/1000.0f);
-    propagatevslot(s.variants, 1<<VSLOT_SCROLL);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_SCROLL));
 }
-COMMAND(0, texscroll, "ff");
+COMMAND(IDF_SAFE, texscroll, "ff");
 
 void texoffset_(int *xoffset, int *yoffset)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->offset = ivec2(*xoffset, *yoffset).max(0);
-    propagatevslot(s.variants, 1<<VSLOT_OFFSET);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_OFFSET));
 }
-COMMANDN(0, texoffset, texoffset_, "ii");
+COMMANDN(IDF_SAFE, texoffset, texoffset_, "ii");
 
 void texrotate_(int *rot)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->rotation = clamp(*rot, 0, 7);
-    propagatevslot(s.variants, 1<<VSLOT_ROTATION);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_ROTATION));
 }
-COMMANDN(0, texrotate, texrotate_, "i");
+COMMANDN(IDF_SAFE, texrotate, texrotate_, "i");
 
 void texangle_(float *a)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->angle = vec(*a, sinf(RAD**a), cosf(RAD**a));
-    propagatevslot(s.variants, 1<<VSLOT_ANGLE);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_ANGLE));
 }
-COMMANDN(0, texangle, texangle_, "f");
+COMMANDN(IDF_SAFE, texangle, texangle_, "f");
 
 void texscale(float *scale)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->scale = *scale <= 0 ? 1 : *scale;
-    propagatevslot(s.variants, 1<<VSLOT_SCALE);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_SCALE));
 }
-COMMAND(0, texscale, "f");
+COMMAND(IDF_SAFE, texscale, "f");
 
 void texlayer(int *layer)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->layer = *layer < 0 ? max(slots.length()-1+*layer, 0) : *layer;
-    propagatevslot(s.variants, 1<<VSLOT_LAYER);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_LAYER));
 }
-COMMAND(0, texlayer, "i");
+COMMAND(IDF_SAFE, texlayer, "i");
 
 void texdetail(int *detail)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->detail = *detail < 0 ? max(slots.length()-1+*detail, 0) : *detail;
-    propagatevslot(s.variants, 1<<VSLOT_DETAIL);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_DETAIL));
 }
-COMMAND(0, texdetail, "i");
+COMMAND(IDF_SAFE, texdetail, "i");
 
 void texalpha(float *front, float *back)
 {
@@ -2980,27 +4328,27 @@ void texalpha(float *front, float *back)
     Slot &s = *defslot;
     s.variants->alphafront = clamp(*front, 0.0f, 1.0f);
     s.variants->alphaback = clamp(*back, 0.0f, 1.0f);
-    propagatevslot(s.variants, 1<<VSLOT_ALPHA);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_ALPHA));
 }
-COMMAND(0, texalpha, "ff");
+COMMAND(IDF_SAFE, texalpha, "ff");
 
 void texcolour(float *r, float *g, float *b)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->colorscale = vec(clamp(*r, 0.0f, 2.0f), clamp(*g, 0.0f, 2.0f), clamp(*b, 0.0f, 2.0f));
-    propagatevslot(s.variants, 1<<VSLOT_COLOR);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_COLOR));
 }
-COMMAND(0, texcolour, "fff");
+COMMAND(IDF_SAFE, texcolour, "fff");
 
 void texcoastscale(float *value)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->coastscale = clamp(*value, 0.f, 1000.f);
-    propagatevslot(s.variants, 1<<VSLOT_COAST);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_COAST));
 }
-COMMAND(0, texcoastscale, "f");
+COMMAND(IDF_SAFE, texcoastscale, "f");
 
 void texpalette(int *p, int *x)
 {
@@ -3009,18 +4357,18 @@ void texpalette(int *p, int *x)
     s.variants->palette = max(*p, 0);
     s.variants->palindex = max(*x, 0);
     if(maploading) game::fixpalette(s.variants->palette, s.variants->palindex, hdr.gamever);
-    propagatevslot(s.variants, 1<<VSLOT_PALETTE);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_PALETTE));
 }
-COMMAND(0, texpalette, "ii");
+COMMAND(IDF_SAFE, texpalette, "ii");
 
 void texshadow(float *shadow)
 {
     if(!defslot) return;
     Slot &s = *defslot;
     s.variants->shadow = *shadow;
-    propagatevslot(s.variants, 1<<VSLOT_SHADOW);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_SHADOW));
 }
-COMMAND(0, texshadow, "f");
+COMMAND(IDF_SAFE, texshadow, "f");
 
 void texrefract(float *k, float *r, float *g, float *b)
 {
@@ -3031,9 +4379,9 @@ void texrefract(float *k, float *r, float *g, float *b)
         s.variants->refractcolor = vec(clamp(*r, 0.0f, 1.0f), clamp(*g, 0.0f, 1.0f), clamp(*b, 0.0f, 1.0f));
     else
         s.variants->refractcolor = vec(1, 1, 1);
-    propagatevslot(s.variants, 1<<VSLOT_REFRACT);
+    propagatevslot(s.variants, VSLOTBIT(VSLOT_REFRACT));
 }
-COMMAND(0, texrefract, "ffff");
+COMMAND(IDF_SAFE, texrefract, "ffff");
 
 void texsmooth(int *id, int *angle)
 {
@@ -3041,7 +4389,7 @@ void texsmooth(int *id, int *angle)
     Slot &s = *defslot;
     s.smooth = smoothangle(*id, *angle);
 }
-COMMAND(0, texsmooth, "ib");
+COMMAND(IDF_SAFE, texsmooth, "ib");
 
 void textags(char *tags)
 {
@@ -3050,7 +4398,7 @@ void textags(char *tags)
     DELETEA(s.tags);
     s.tags = tags[0] ? newstring(tags) : NULL;
 }
-ICOMMAND(0, textags, "s", (char *tags), textags(tags));
+ICOMMAND(IDF_SAFE, textags, "s", (char *tags), textags(tags));
 
 void decaldepth(float *depth, float *fade)
 {
@@ -3059,7 +4407,7 @@ void decaldepth(float *depth, float *fade)
     s.depth = clamp(*depth, 1e-3f, 1e3f);
     s.fade = clamp(*fade, 0.0f, s.depth);
 }
-COMMAND(0, decaldepth, "ff");
+COMMAND(IDF_SAFE, decaldepth, "ff");
 
 static void addglow(ImageData &c, ImageData &g, const vec &glowcolor)
 {
@@ -3173,11 +4521,217 @@ static void addname(vector<char> &key, Slot &slot, Slot::Tex &t, bool combined =
     for(const char *s = path(tname); *s; key.add(*s++));
 }
 
+static const char *const textureexts[] = { "", ".png", ".tga", ".jpg", ".bmp" }; // as loadsurface probes them
+static const char *const noprefix[] = { "" };
+
+// the name a texture that's gone is saved as instead, its replacement found the way loadsurface finds the file, keeping
+// any commands in front of the file name unless the replacement is a composite; colour is the redirect's tint
+bool porttexture(const char *name, string &out, int *colour)
+{
+    if(!strncmp(name, "<comp", 5)) return false; // whether a composite's UI is gone is only known when it's built
+    const char *file = name;
+    if(file[0] == '<')
+    {
+        file = strrchr(file, '>');
+        if(!file) return false;
+        file++;
+    }
+    redirectprobed found;
+    if(redirectprobe(file, noprefix, 1, textureexts, sizeof(textureexts)/sizeof(textureexts[0]), found) != REDIRECT_REPLACED) return false;
+    if(file == name || !strncmp(found.replacement, "<comp", 5))
+    {
+        if(file != name) scriptconoutf(colouryellow, "Redirect to %s drops the texture commands of %s", found.replacement, name);
+        copystring(out, found.replacement);
+    }
+    else formatstring(out, "%.*s%s", int(file - name), name, found.replacement);
+    if(colour) *colour = found.colour;
+    return true;
+}
+
+// whether a texture that's gone is one a redirect drops, with an empty replacement, rather than one it replaces
+static bool texturedropped(const char *name)
+{
+    if(!strncmp(name, "<comp", 5)) return false;
+    const char *file = name;
+    if(file[0] == '<')
+    {
+        file = strrchr(file, '>');
+        if(!file) return false;
+        file++;
+    }
+    redirectprobed found;
+    return redirectprobe(file, noprefix, 1, textureexts, sizeof(textureexts)/sizeof(textureexts[0]), found) == REDIRECT_DROPPED;
+}
+
+static bool texturepresent(const char *name)
+{
+    redirectprobed found;
+    return redirectprobe(name, noprefix, 1, textureexts, sizeof(textureexts)/sizeof(textureexts[0]), found) == REDIRECT_PRESENT;
+}
+
+static void skyside(const char *base, int side, string &name) // as loadsky names each side
+{
+    copystring(name, base);
+    char *wildcard = strchr(name, '*');
+    if(wildcard)
+    {
+        *wildcard = '\0';
+        concatstring(name, cubemapsides[side].name);
+        concatstring(name, strchr(base, '*') + 1);
+    }
+    else
+    {
+        concatstring(name, "_");
+        concatstring(name, cubemapsides[side].name);
+    }
+}
+
+static bool skypresent(const char *base)
+{
+    string name;
+    loopi(6)
+    {
+        skyside(base, i, name);
+        if(!texturepresent(name)) return false;
+    }
+    return true;
+}
+
+// the name a sky box whose sides are gone is saved as instead: the plain base name of the first side's replacement
+// when every side is there under it, otherwise that replacement with its side name made the wildcard
+bool portsky(const char *base, string &out)
+{
+    string side, replacement;
+    skyside(base, 0, side);
+    if(!porttexture(side, replacement, NULL) || replacement[0] == '<') return false;
+    const char *sidename = cubemapsides[0].name;
+    char *pos = NULL;
+    for(char *s = replacement; (s = strstr(s, sidename)); s++) pos = s;
+    if(!pos) return false;
+    if(pos > replacement && pos[-1] == '_')
+    {
+        const char *rest = pos + strlen(sidename);
+        bool ext = !*rest;
+        loopi(sizeof(textureexts)/sizeof(textureexts[0])) if(textureexts[i][0] && !strcmp(rest, textureexts[i])) ext = true;
+        if(ext)
+        {
+            copystring(out, replacement, pos - replacement);
+            if(skypresent(out)) return true;
+        }
+    }
+    formatstring(out, "%.*s*%s", int(pos - replacement), replacement, pos + strlen(sidename));
+    return skypresent(out);
+}
+
+// the shader a slot uses once a texture type is dropped from it, named for what the shader no longer has: a specmap
+// shader becomes a spec one, and a parallax, bump, glow or alpha one loses that part of its name
+static bool dropshadername(const char *name, int type, string &out)
+{
+    static const struct { int type; const char *find, *replace; } rules[] = {
+        { TEX_SPEC, "specmap", "spec" }, { TEX_DEPTH, "parallax", "" }, { TEX_NORMAL, "bump", "" }, { TEX_NORMAL, "parallax", "" },
+        { TEX_GLOW, "pulseglow", "" }, { TEX_GLOW, "glow", "" }, { TEX_ALPHA, "alpha", "" }
+    };
+    copystring(out, name);
+    bool changed = false;
+    loopi(sizeof(rules)/sizeof(rules[0])) if(rules[i].type == type)
+    {
+        char *pos = strstr(out, rules[i].find);
+        if(!pos) continue;
+        string rest;
+        copystring(rest, pos + strlen(rules[i].find));
+        *pos = '\0';
+        concatstring(out, rules[i].replace);
+        concatstring(out, rest);
+        changed = true;
+        if(type == TEX_GLOW) break; // pulseglow already took the glow with it
+    }
+    if(changed && (!strcmp(out, "world") || !strcmp(out, "decal"))) // the plain shaders are stdworld and stddecal
+    {
+        string plain;
+        formatstring(plain, "std%s", out);
+        copystring(out, plain);
+    }
+    return changed;
+}
+
+// takes a dropped texture type out of a slot and moves the slot to the shader without it, keeping the shader when
+// there's no such shader; a normal map takes the height map with it, since the height is kept in the normal's alpha
+static void dropslottexture(Slot &s, int type, const char *name)
+{
+    loopvrev(s.sts) if(s.sts[i].type == type) s.removetex(i);
+    s.texmask &= ~(1<<type);
+    string shadername;
+    if(type != TEX_ENVMAP && s.shader)
+    {
+        if(!dropshadername(s.shader->name, type, shadername))
+            scriptconoutf(colouryellow, "Dropped slot texture %s, but shader %s has nothing to drop for it", name, s.shader->name);
+        else
+        {
+            Shader *sh = findshaderbyname(shadername);
+            if(!sh) scriptconoutf(colouryellow, "Dropped slot texture %s, but there's no shader %s to replace %s", name, shadername, s.shader->name);
+            else
+            {
+                conoutf(colourwhite, "Dropped slot texture %s, shader %s to %s", name, s.shader->name, sh->name);
+                s.shader = sh;
+            }
+        }
+    }
+    else conoutf(colourwhite, "Dropped slot texture %s", name);
+    if(type == TEX_NORMAL) loopvrev(s.sts) if(s.sts[i].type == TEX_DEPTH)
+    {
+        conoutf(colourwhite, "Dropped slot texture %s with its normal map", s.sts[i].name);
+        s.removetex(i);
+        s.texmask &= ~(1<<TEX_DEPTH);
+    }
+}
+
+// a slot texture that's gone is saved as its replacement, and the redirect's colour tints every variant of a diffuse
+// texture, which is saved with it too; one a redirect drops is left out, except the diffuse, which is the slot
+static void portslot(Slot &s)
+{
+    for(int i = 0; i < s.sts.length();)
+    {
+        Slot::Tex &t = s.sts[i];
+        if(t.type == TEX_DIFFUSE || !texturedropped(t.name)) { i++; continue; }
+        string name;
+        copystring(name, t.name);
+        dropslottexture(s, t.type, name);
+        i = 0; // the textures after it moved, and a normal map takes the height map too
+    }
+    loopv(s.sts)
+    {
+        Slot::Tex &t = s.sts[i];
+        if(t.type == TEX_DIFFUSE && texturedropped(t.name))
+        {
+            scriptconoutf(colouryellow, "Redirect drops %s, but it's a slot's diffuse texture", t.name);
+            continue;
+        }
+        string name;
+        int colour = 0xFFFFFF;
+        if(!porttexture(t.name, name, &colour)) continue;
+        conoutf(colourwhite, "Ported slot texture %s to %s", t.name, name);
+        t.setname(name);
+        if(t.type == TEX_DIFFUSE && colour != 0xFFFFFF)
+        {
+            vec tint = bvec::hexcolor(colour).tocolor();
+            for(VSlot *vs = s.variants; vs; vs = vs->next) vs->colorscale.mul(tint);
+        }
+    }
+}
+
+void portslots()
+{
+    loopv(slots) portslot(*slots[i]);
+    loopv(decalslots) portslot(*decalslots[i]);
+    loopi((MATF_VOLUME|MATF_INDEX)+1) portslot(materialslots[i]);
+}
+
 void Slot::load(int index, Slot::Tex &t)
 {
     if(!strncmp(t.name, "<comp", 5))
     {
         t.t = UI::composite(t.name, 0, true, true, false);
+        if(t.t != notexture) t.t->mapdef = true; // slots belong to the map, so their composite arguments are Map script
         return;
     }
     vector<char> key;
@@ -3203,7 +4757,13 @@ void Slot::load(int index, Slot::Tex &t)
     int compress = 0, tclamp = 0;
     ImageData ts;
     TextureAnim anim;
-    if(!texturedata(ts, *this, t, true, &compress, &tclamp, &anim)) { t.t = notexture; return; }
+    if(!texturedata(ts, *this, t, true, &compress, &tclamp, &anim))
+    {
+        t.t = textureredirect(t.name, 0, true, true, false, false);
+        if(t.t) t.t->mapdef = true; // as below, the slot belongs to the map
+        else t.t = notexture;
+        return;
+    }
     if(!ts.compressed) switch(t.type)
     {
         case TEX_SPEC:
@@ -3521,12 +5081,6 @@ Texture *cubemaploadwildcard(Texture *t, const char *name, bool mipit, bool msg,
     {
         t->format = texformat(surface[0].bpp, true);
         t->bpp = surface[0].bpp;
-        if(hasTRG && !hasTSW && swizzlemask(t->format))
-        {
-            loopi(6) swizzleimage(surface[i]);
-            t->format = texformat(surface[0].bpp, true);
-            t->bpp = surface[0].bpp;
-        }
     }
     if(alphaformat(t->format)) t->type |= Texture::ALPHA;
     t->mipmap = mipit;
@@ -3681,35 +5235,15 @@ GLuint genenvmap(const vec &o, int esize, int aasize, int blur, bool onlysky)
         }
         for(int level = 0, lsize = texsize;; level++)
         {
-            if(hasFBB)
-            {
-                glBindFramebuffer_(GL_READ_FRAMEBUFFER, emfbo[0]);
-                glBindFramebuffer_(GL_DRAW_FRAMEBUFFER, emfbo[2]);
-                glFramebufferTexture2D_(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, side.target, tex, level);
-                glBlitFramebuffer_(0, 0, lsize, lsize, 0, 0, lsize, lsize, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            }
-            else
-            {
-                glBindFramebuffer_(GL_FRAMEBUFFER, emfbo[0]);
-                glBindTexture(GL_TEXTURE_CUBE_MAP, tex);
-                glCopyTexSubImage2D(side.target, level, 0, 0, 0, 0, lsize, lsize);
-            }
+            glBindFramebuffer_(GL_READ_FRAMEBUFFER, emfbo[0]);
+            glBindFramebuffer_(GL_DRAW_FRAMEBUFFER, emfbo[2]);
+            glFramebufferTexture2D_(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, side.target, tex, level);
+            glBlitFramebuffer_(0, 0, lsize, lsize, 0, 0, lsize, lsize, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             if(lsize <= 1) break;
             int dsize = lsize/2;
-            if(hasFBB)
-            {
-                glBindFramebuffer_(GL_READ_FRAMEBUFFER, emfbo[0]);
-                glBindFramebuffer_(GL_DRAW_FRAMEBUFFER, emfbo[1]);
-                glBlitFramebuffer_(0, 0, lsize, lsize, 0, 0, dsize, dsize, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            }
-            else
-            {
-                glBindFramebuffer_(GL_FRAMEBUFFER, emfbo[1]);
-                glBindTexture(GL_TEXTURE_RECTANGLE, emtex[0]);
-                glViewport(0, 0, dsize, dsize);
-                SETSHADER(scalelinear);
-                screenquad(lsize, lsize);
-            }
+            glBindFramebuffer_(GL_READ_FRAMEBUFFER, emfbo[0]);
+            glBindFramebuffer_(GL_DRAW_FRAMEBUFFER, emfbo[1]);
+            glBlitFramebuffer_(0, 0, lsize, lsize, 0, 0, dsize, dsize, GL_COLOR_BUFFER_BIT, GL_LINEAR);
             lsize = dsize;
             swap(emfbo[0], emfbo[1]);
             swap(emtex[0], emtex[1]);
@@ -3906,6 +5440,8 @@ void cleanuptexture(Texture *t)
     if(t->type&Texture::TRANSIENT || t->type&Texture::GC)
     {
         if(verbose) conoutf(colourwhite, "Removing texture: %s", t->name);
+        if(t->type&Texture::COMPOSITE) UI::removecomposite(t);
+        animtextures.removeobj(t);
         textures.remove(t->name);
     }
 }
@@ -3981,6 +5517,13 @@ void reloadtex(char *name)
         *t = oldtex;
         conoutf(colourred, "Failed to reload texture %s", name);
     }
+    else if(oldtex.frames.empty()) { if(oldtex.id) glDeleteTextures(1, &oldtex.id); }
+    else loopv(oldtex.frames) if(oldtex.frames[i]) glDeleteTextures(1, &oldtex.frames[i]);
+
+    // the copy shares its names and GL objects with the texture, so its destructor must not free them
+    oldtex.comp = oldtex.args = NULL;
+    oldtex.frames.shrink(0);
+    oldtex.id = oldtex.fbo = 0;
 }
 COMMAND(0, reloadtex, "s");
 
@@ -4227,12 +5770,12 @@ bool loaddds(const char *filename, ImageData &image, int force)
                 if((supported = hasS3TC) || force) format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
                 break;
             case FOURCC_ATI1:
-                if((supported = hasRGTC) || force) format = GL_COMPRESSED_RED_RGTC1;
-                else if((supported = hasLATC)) format = GL_COMPRESSED_LUMINANCE_LATC1_EXT;
+                supported = true;
+                format = GL_COMPRESSED_RED_RGTC1;
                 break;
             case FOURCC_ATI2:
-                if((supported = hasRGTC) || force) format = GL_COMPRESSED_RG_RGTC2;
-                else if((supported = hasLATC)) format = GL_COMPRESSED_LUMINANCE_ALPHA_LATC2_EXT;
+                supported = true;
+                format = GL_COMPRESSED_RG_RGTC2;
                 break;
         }
     }
@@ -4619,36 +6162,49 @@ bool loadimage(const char *filename, ImageData &image)
     return true;
 }
 
+static SDL_Surface *loadzipsurface(const char *file, const char *name)
+{
+    stream *z = openzipfile(file, "rb");
+    if(!z) return NULL;
+    SDL_Surface *s = NULL;
+    SDL_RWops *rw = z->rwops();
+    if(rw)
+    {
+        char *ext = (char *)strrchr(name, '.');
+        if(ext) ++ext;
+        s = IMG_LoadTyped_RW(rw, 0, ext);
+        SDL_FreeRW(rw);
+    }
+    delete z;
+    return s;
+}
+
 SDL_Surface *loadsurface(const char *name, bool noload)
 {
     const char *exts[] = { "", ".png", ".tga", ".jpg", ".bmp" }; // bmp is a last resort!
-    loopi(sizeof(exts)/sizeof(exts[0]))
+    int passes = redirectpasses();
+    loopj(passes) loopi(sizeof(exts)/sizeof(exts[0]))
     {
         defformatstring(buf, "%s%s", name, exts[i]);
         if(noload)
         {
+            int prevpass = startredirectpass(j, passes);
             stream *f = openfile(buf, "rb");
+            endredirectpass(prevpass);
             if(f) { delete f; return (SDL_Surface *)-1; }
             continue;
         }
-        SDL_Surface *s = NULL;
-        stream *z = openzipfile(buf, "rb");
-        if(z)
-        {
-            SDL_RWops *rw = z->rwops();
-            if(rw)
-            {
-                char *ext = (char *)strrchr(name, '.');
-                if(ext) ++ext;
-                s = IMG_LoadTyped_RW(rw, 0, ext);
-                SDL_FreeRW(rw);
-            }
-            delete z;
-        }
+        SDL_Surface *s = j ? NULL : loadzipsurface(buf, name);
         if(!s)
         {
+            int prevpass = startredirectpass(j, passes);
             const char *fname = findfile(buf, "rb");
-            if(fname && *fname) s = IMG_Load(fname);
+            endredirectpass(prevpass);
+            if(fname && *fname)
+            {
+                s = IMG_Load(fname);
+                if(!s && strcmp(fname, buf)) s = loadzipsurface(fname, fname); // a redirect's replacement can be in a zip
+            }
         }
         if(s) return fixsurfaceformat(s);
     }

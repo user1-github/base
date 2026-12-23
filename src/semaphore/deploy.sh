@@ -10,6 +10,11 @@ SEMUPDATE_APPIMAGE="https://github.com/redeclipse/appimage-builder.git"
 SEMUPDATE_APPIMAGE_GH_DEST="redeclipse/deploy"
 
 SEMUPDATE_MODULES=`cat "${SEMUPDATE_GIT}/.gitmodules" | grep '\[submodule "[^.]' | sed -e 's/^.submodule..//;s/..$//' | tr "\n" " " | sed -e 's/ $//'`
+
+# where a submodule is checked out, from its path in .gitmodules (most are data/<name>, the docs are docs/)
+semupdate_modpath() {
+    git config --file "${SEMUPDATE_GIT}/.gitmodules" --get "submodule.${1}.path"
+}
 SEMUPDATE_ALLMODS="base ${SEMUPDATE_MODULES}"
 
 SEMUPDATE_VERSION_MAJOR=`sed -n 's/.define VERSION_MAJOR \([0-9]*\)/\1/p' src/engine/version.h`
@@ -38,7 +43,7 @@ semupdate_setup() {
 
     for i in ${SEMUPDATE_ALLMODS}; do
         if [ "${i}" != "base" ]; then
-            git submodule update --init --depth 2 "data/${i}" || return 1
+            git submodule update --init --depth 2 "$(semupdate_modpath "${i}")" || return 1
         fi
     done
 
@@ -105,6 +110,35 @@ semupdate_steamdbg() {
     return 0
 }
 
+semupdate_steamguard() {
+    # Steam Guard code from the authenticator's shared secret at time $1
+    STEAM_GUARDTIME="$1" python3 -c '
+import base64, hashlib, hmac, os, struct
+key = base64.b64decode(os.environ["STEAM_SHARED_SECRET"])
+mac = hmac.new(key, struct.pack(">Q", int(os.environ["STEAM_GUARDTIME"]) // 30), hashlib.sha1).digest()
+off = mac[19] & 0x0f
+num = struct.unpack(">I", mac[off:off + 4])[0] & 0x7fffffff
+code = ""
+for i in range(5):
+    code += "23456789BCDFGHJKMNPQRTVWXY"[num % 26]
+    num //= 26
+print(code)
+'
+}
+
+semupdate_steamcmd() {
+    STEAM_GUARDARGS=""
+    if [ -n "${STEAM_SHARED_SECRET}" ]; then
+        # Steam refuses a code that has already been used, so wait for the next window on retries
+        while [ $(( $(date +%s) / 30 )) -le ${STEAM_GUARDWIN} ]; do sleep 1; done
+        STEAM_GUARDTIME=`date +%s`
+        STEAM_GUARDWIN=$(( STEAM_GUARDTIME / 30 ))
+        STEAM_GUARDCODE=`semupdate_steamguard ${STEAM_GUARDTIME}` || return 1
+        STEAM_GUARDARGS="+set_steam_guard_code ${STEAM_GUARDCODE}"
+    fi
+    ./linux32/steamcmd ${STEAM_GUARDARGS} +login redeclipsenet ${STEAM_TOKEN} +run_app_build_http app_build.vdf +quit
+}
+
 semupdate_steam() {
     echo "########## BUILDING STEAM DEPOT ##########"
 
@@ -137,9 +171,9 @@ semupdate_steam() {
             SEMUPDATE_GITDIR="${SEMUPDATE_GIT}"
             SEMUPDATE_ARCHBR="${SEMAPHORE_GIT_BRANCH}"
         else
-            SEMUPDATE_MODDIR="${SEMUPDATE_DEPOT}/content/data/${i}"
-            SEMUPDATE_GITDIR="${SEMUPDATE_GIT}/data/${i}"
-            git submodule update --init --depth 5 "data/${i}" || return 1
+            SEMUPDATE_MODDIR="${SEMUPDATE_DEPOT}/content/$(semupdate_modpath "${i}")"
+            SEMUPDATE_GITDIR="${SEMUPDATE_GIT}/$(semupdate_modpath "${i}")"
+            git submodule update --init --depth 5 "$(semupdate_modpath "${i}")" || return 1
             pushd "${SEMUPDATE_GITDIR}" || return 1
             SEMUPDATE_ARCHBR=`git rev-parse HEAD`
             popd || return 1
@@ -148,9 +182,9 @@ semupdate_steam() {
         pushd "${SEMUPDATE_GITDIR}" || return 1
         (git archive ${SEMUPDATE_ARCHBR} | tar -x -C "${SEMUPDATE_MODDIR}") || return 1
         if [ "${i}" = "base" ]; then
-            # Steam build on Windows HATES SYMLINKS
-            rm -rfv "${SEMUPDATE_MODDIR}/readme.md" "${SEMUPDATE_MODDIR}/doc/commands.txt" || return 1
-            cp -RLfv "${SEMUPDATE_GITDIR}/config/usage.cfg" "${SEMUPDATE_MODDIR}/doc/commands.txt" || return 1
+            # the descriptions of every command, as a file for players to read
+            rm -rfv "${SEMUPDATE_MODDIR}/src/doc/commands.txt" || return 1
+            cp -RLfv "${SEMUPDATE_GITDIR}/config/usage.cfg" "${SEMUPDATE_MODDIR}/src/doc/commands.txt" || return 1
         fi
         popd || return 1
     done
@@ -167,31 +201,42 @@ semupdate_steam() {
     curl -sqL "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz" | tar zxvf -
     chmod --verbose +x "linux32/steamcmd" || return 1
     export LD_LIBRARY_PATH="${SEMUPDATE_DEPOT}/linux32:${LD_LIBRARY_PATH}"
-    STEAM_ARGS="+login redeclipsenet ${STEAM_TOKEN} +run_app_build_http app_build.vdf +quit"
-    if [ -n "${STEAM_GUARD}" ] && [ "${STEAM_GUARD}" != "0" ]; then STEAM_ARGS="+set_steam_guard_code ${STEAM_GUARD} ${STEAM_ARGS}"; fi
+    STEAM_GUARDWIN=0
     echo "--------------------------------------------------------------------------------"
 
     semupdate_steamdbg 0 || return 1
 
     echo "########## RUNNING STEAMCMD ##########"
     STEAM_EXECS=0
-    ./linux32/steamcmd ${STEAM_ARGS}
-    while [ $? -eq 42 ] && [ ${STEAM_EXECS} -lt 2 ]; do
+    semupdate_steamcmd
+    STEAM_RESULT=$?
+    # 42 means steamcmd updated itself and needs to run again, which can take several rounds when its cached install is stale
+    while [ ${STEAM_RESULT} -eq 42 ] && [ ${STEAM_EXECS} -lt 5 ]; do
         echo "--------------------------------------------------------------------------------"
         semupdate_steamdbg 1 || return 1
 
         STEAM_EXECS=$(( STEAM_EXECS + 1 ))
         echo "########## RUNNING STEAMCMD [RETRY: ${STEAM_EXECS}] ##########"
-        ./linux32/steamcmd ${STEAM_ARGS}
+        semupdate_steamcmd
+        STEAM_RESULT=$?
     done
     echo "--------------------------------------------------------------------------------"
 
     semupdate_steamdbg 1 || return 1
 
+    if [ ${STEAM_RESULT} -ne 0 ]; then
+        echo "########## STEAMCMD FAILED [EXIT: ${STEAM_RESULT}] ##########"
+        return 1
+    fi
+
     echo "########## SAVING CACHE ##########"
+    # cache store skips keys that already exist, so drop the old copies first (steamcmd's saved login is in Steam/config)
+    cache delete .steam
     cache store .steam "${HOME}/.steam" || return 1
+    cache delete Steam
     cache store Steam "${HOME}/Steam" || return 1
     for i in output package public; do
+        cache delete "${i}"
         cache store "${i}" "${SEMUPDATE_DEPOT}/${i}" || return 1
     done
     echo "--------------------------------------------------------------------------------"

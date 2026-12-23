@@ -41,24 +41,35 @@ VAR(IDF_PERSIST, autosavemapshot, 0, 1, 1);
 VAR(IDF_PERSIST, autosaveconfigs, 0, 1, 1);
 VAR(IDF_PERSIST, autosavetexts, 0, 1, 1);
 
+// split "Title by Author" in a map with no author, as maps once gave their author in the title
+static bool splitmaptitle()
+{
+    if(*mapauthor) return false;
+    // split at the last " by ", so the title itself may contain one
+    const char *title = maptitle, *author = NULL;
+    for(const char *by = strstr(title, " by "); by; by = strstr(by+1, " by ")) author = by;
+    if(!author) return false;
+    // the spaces around " by " are left off both halves
+    string t, a;
+    char *n = newstring(title, author-title);
+    filterstring(t, n, true, true, true, true);
+    delete[] n;
+    filterstring(a, author+4, true, true, true, true);
+    if(!*t || !*a) return false;
+    setsvar("mapauthor", a, true);
+    setsvar("maptitle", t, false);
+    return true;
+}
+
 void fixmaptitle()
 {
     string s; // remove colour from these things in RE
     if(filterstring(s, maptitle)) setsvar("maptitle", s, false);
-    const char *title = maptitle, *author = strstr(title, " by ");
-    if(author && *author)
+    // a map being loaded has its title split once all of its variables are in, see load_world
+    if(!(identflags&IDF_MAP) && splitmaptitle())
     {
-        char *t = newstring(title, author-title);
-        if(t)
-        {
-            if(*t)
-            {
-                loopi(4) if(*author) author++;
-                if(*author) setsvar("mapauthor", author, true);
-                setsvar("maptitle", t, false);
-            }
-            delete[] t;
-        }
+        // only the split title follows this in an edit, so send the author with it
+        client::editvar(getident("mapauthor"), true);
     }
 }
 
@@ -66,26 +77,60 @@ SVARF(IDF_MAP, maptitle, "", fixmaptitle());
 SVARF(IDF_MAP, mapauthor, "", { string s; if(filterstring(s, mapauthor)) setsvar("mapauthor", s, false); });
 SVARF(IDF_MAP, mapdesc, "", { string s; if(filterstring(s, mapdesc)) setsvar("mapdesc", s, false); });
 
-void validmapname(char *dst, const char *src, const char *prefix = NULL, const char *alt = "untitled", size_t maxlen = 200)
+// a file name below maps/ made from the one asked for, cut short where it stops being one, or alt for none
+void fixmapname(char *dst, const char *src, const char *prefix = NULL, const char *alt = "untitled", size_t maxlen = 200)
 {
     if(prefix) while(*prefix) *dst++ = *prefix++;
     const char *start = dst;
-    if(src) loopi(maxlen)
+    if(src)
     {
-        char c = *src++;
-        if(iscubealnum(c) || c == '_' || c == '-' || c == '/' || c == '\\') *dst++ = c;
-        else break;
+        // a leading separator would make the name an absolute path
+        while(*src == '/' || *src == '\\') src++;
+        const char *name = src;
+        loopi(maxlen)
+        {
+            char c = *src;
+            if(iscubealnum(c) || c == '_' || c == '-' || c == '/' || c == '\\') *dst++ = c;
+            else break;
+            src++;
+        }
+        // a file extension is expected after the name, but anything else is lost
+        if(*src && (*src != '.' || strpbrk(src+1, "./\\")))
+            scriptconoutf(colouryellow, "Warning: map name \"%s\" was cut short to \"%.*s\"", name, int(src-name), name);
     }
     if(dst > start) *dst = '\0';
-    else if(dst != alt) copystring(dst, alt, maxlen);
+    else copystring(dst, alt, maxlen);
+}
+
+// a map's name past the temp/ it is kept in, if it is
+const char *striptempname(const char *name)
+{
+    return !strncasecmp(name, "temp/", 5) || !strncasecmp(name, "temp\\", 5) ? name + 5 : name;
+}
+
+// the "_0x" and hex digits a crc adds to the end of a map's name, if it has them
+char *findmapcrc(char *name)
+{
+    char *crc = NULL;
+    for(char *c = name; *c; c++)
+    {
+        if(*c == '/' || *c == '\\') crc = NULL;
+        else if(!strncmp(c, "_0x", 3)) crc = c;
+    }
+    if(!crc) return NULL;
+    size_t digits = strspn(crc+3, "0123456789abcdefABCDEF");
+    return digits >= 1 && digits <= 8 && !crc[3+digits] ? crc : NULL;
 }
 
 void setnames(const char *fname, int crc)
 {
     string fn, mn, mf;
-    validmapname(fn, fname);
-    char *fcrc = strstr(fn, "_0x");
+    fixmapname(fn, fname);
+    char *fcrc = findmapcrc(fn);
     if(fcrc) *fcrc = '\0';
+    // a name that was only a folder or a crc is untitled, as an empty one is
+    size_t fnlen = strlen(fn);
+    if(!fnlen || fn[fnlen-1] == '/' || fn[fnlen-1] == '\\') concatstring(fn, "untitled");
     if(crc > 0) concformatstring(fn, "_0x%.8x", crc);
     else if(crc < 0) concatstring(fn, "_0x0");
 
@@ -93,9 +138,20 @@ void setnames(const char *fname, int crc)
     else formatstring(mn, "maps/%s", fn);
 
     // Any map with a CRC must be placed in temp/, so we add the prefix if it does not already exist.
-    if(crc != 0 && strstr(mn, "temp/") != mn && strstr(mn, "temp\\") != mn) prependstring(mn, "temp/");
-    // Set the mapname variable. If there is no CRC, we need to remove the temp/ prefix.
-    setsvar("mapname", (crc == 0 && (strstr(mn, "temp/") == mn || strstr(mn, "temp\\") == mn)) ? (mn + 5) : mn);
+    if(crc != 0 && striptempname(mn) == mn) prependstring(mn, "temp/");
+    // Set the mapname variable. If there is no CRC, we need to remove the temp/ prefix, unless the name had no CRC to remove either.
+    if(crc == 0 && fcrc && striptempname(mn) != mn)
+    {
+        // a name left without a folder is in maps/, as it would be without temp/
+        const char *name = striptempname(mn);
+        if(strpbrk(name, "/\\")) setsvar("mapname", name);
+        else
+        {
+            defformatstring(dn, "maps/%s", name);
+            setsvar("mapname", dn);
+        }
+    }
+    else setsvar("mapname", mn);
 
     formatstring(mf, "%s.mpz", mapname);
     setsvar("mapfile", mf);
@@ -244,6 +300,11 @@ void loadc(stream *f, cube &c, const ivec &co, int size, bool &failed)
     switch(octsav&0x7)
     {
         case OCTSAV_CHILDREN:
+            if(size <= 1)
+            { // a cube of the smallest size can't be split
+                failed = true;
+                return;
+            }
             c.children = loadchildren(f, co, size>>1, failed);
             return;
         case OCTSAV_EMPTY:  emptyfaces(c);          break;
@@ -277,6 +338,13 @@ void loadc(stream *f, cube &c, const ivec &co, int size, bool &failed)
             else f->read(&surf, sizeof(surf));
             int vertmask = surf.verts, numverts = surf.totalverts();
             if(!numverts) { surf.verts = 0; continue; }
+            // the surfaces share the verts allocated for the cube, and one without positions makes three or four from its corners
+            if(offset + numverts > totalverts || (!(vertmask&0x04) && numverts < 3))
+            {
+                memset(c.ext->surfaces, 0, sizeof(c.ext->surfaces));
+                failed = true;
+                return;
+            }
             surf.verts = offset;
             vertinfo *verts = c.ext->verts() + offset;
             offset += numverts;
@@ -357,11 +425,16 @@ cube *loadchildren(stream *f, const ivec &co, int size, bool &failed)
     return c;
 }
 
+// a negative int counts unchanged slots, and from map version 58 a 0 is followed by the changed bits of a slot,
+// which before were the int itself, in one word until map version 59 and two from it
 void savevslot(stream *f, VSlot &vs, int prev)
 {
-    f->putlil<int>(vs.changed);
+    const VSlotGrass &g = vs.getgrass();
+    f->putlil<int>(0);
+    f->putlil<ullong>(vs.changed.bits[0]);
+    f->putlil<ullong>(vs.changed.bits[1]);
     f->putlil<int>(prev);
-    if(vs.changed & (1<<VSLOT_SHPARAM))
+    if(vs.changed & VSLOTBIT(VSLOT_SHPARAM))
     {
         ushort flags = vs.params.length();
         loopv(vs.params) if(vs.params[i].palette || vs.params[i].palindex) flags |= 0x8000;
@@ -375,45 +448,90 @@ void savevslot(stream *f, VSlot &vs, int prev)
             if(flags&0x8000) { f->putlil<int>(vs.palette); f->putlil<int>(vs.palindex); }
         }
     }
-    if(vs.changed & (1<<VSLOT_SCALE)) f->putlil<float>(vs.scale);
-    if(vs.changed & (1<<VSLOT_ROTATION)) f->putlil<int>(vs.rotation);
-    if(vs.changed & (1<<VSLOT_ANGLE))
+    if(vs.changed & VSLOTBIT(VSLOT_SCALE)) f->putlil<float>(vs.scale);
+    if(vs.changed & VSLOTBIT(VSLOT_ROTATION)) f->putlil<int>(vs.rotation);
+    if(vs.changed & VSLOTBIT(VSLOT_ANGLE))
     {
         f->putlil<float>(vs.angle.x);
         f->putlil<float>(vs.angle.y);
         f->putlil<float>(vs.angle.z);
     }
-    if(vs.changed & (1<<VSLOT_OFFSET))
+    if(vs.changed & VSLOTBIT(VSLOT_OFFSET))
     {
         loopk(2) f->putlil<int>(vs.offset[k]);
     }
-    if(vs.changed & (1<<VSLOT_SCROLL))
+    if(vs.changed & VSLOTBIT(VSLOT_SCROLL))
     {
         loopk(2) f->putlil<float>(vs.scroll[k]);
     }
-    if(vs.changed & (1<<VSLOT_LAYER)) f->putlil<int>(vs.layer);
-    if(vs.changed & (1<<VSLOT_ALPHA))
+    if(vs.changed & VSLOTBIT(VSLOT_LAYER)) f->putlil<int>(vs.layer);
+    if(vs.changed & VSLOTBIT(VSLOT_ALPHA))
     {
         f->putlil<float>(vs.alphafront);
         f->putlil<float>(vs.alphaback);
     }
-    if(vs.changed & (1<<VSLOT_COLOR))
+    if(vs.changed & VSLOTBIT(VSLOT_COLOR))
     {
         loopk(3) f->putlil<float>(vs.colorscale[k]);
     }
-    if(vs.changed & (1<<VSLOT_PALETTE))
+    if(vs.changed & VSLOTBIT(VSLOT_PALETTE))
     {
         f->putlil<int>(vs.palette);
         f->putlil<int>(vs.palindex);
     }
-    if(vs.changed & (1<<VSLOT_COAST)) f->putlil<float>(vs.coastscale);
-    if(vs.changed & (1<<VSLOT_REFRACT))
+    if(vs.changed & VSLOTBIT(VSLOT_COAST)) f->putlil<float>(vs.coastscale);
+    if(vs.changed & VSLOTBIT(VSLOT_REFRACT))
     {
         f->putlil<float>(vs.refractscale);
         loopk(3) f->putlil<float>(vs.refractcolor[k]);
     }
-    if(vs.changed & (1<<VSLOT_DETAIL)) f->putlil<int>(vs.detail);
-    if(vs.changed & (1<<VSLOT_SHADOW)) f->putlil<float>(vs.shadow);
+    if(vs.changed & VSLOTBIT(VSLOT_DETAIL)) f->putlil<int>(vs.detail);
+    if(vs.changed & VSLOTBIT(VSLOT_SHADOW)) f->putlil<float>(vs.shadow);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCOLOURROOT)) f->putlil<int>(g.colours[0]);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE)) f->putlil<int>(g.colours[1]);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCOLOURTIP)) f->putlil<int>(g.colours[2]);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLEND)) f->putlil<float>(g.blend);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSDENSITY)) f->putlil<float>(g.density);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSWIDTH)) f->putlil<float>(g.width);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSHEIGHT)) f->putlil<int>(g.height);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSPEC)) f->putlil<float>(g.spec);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSNORMALBLEND)) f->putlil<float>(g.normalblend);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSRECOVER)) f->putlil<int>(g.recover);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD)) f->putlil<float>(g.tramplehold);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCASTSHADOW)) f->putlil<int>(g.castshadow);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSTIFFNESS)) f->putlil<float>(g.stiffness);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSANIMMILLIS)) f->putlil<int>(g.animmillis);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSANIMSCALE)) f->putlil<float>(g.animscale);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSVARIATION)) f->putlil<float>(g.variation);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSMOTTLE)) f->putlil<float>(g.mottle);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSMOTTLESIZE)) f->putlil<int>(g.mottlesize);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLADETAPER)) f->putlil<float>(g.bladetaper);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLADESHAPE)) f->putlil<int>(g.bladeshape);
+    loopi(GRASSHEADS)
+    {
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSHAPE + i)) f->putlil<int>(g.heads[i].shape);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADCOLOUR + i)) f->putlil<int>(g.heads[i].colour);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSHARE + i)) f->putlil<float>(g.heads[i].share);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSIZE + i)) f->putlil<float>(g.heads[i].size);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADVARIANCE + i)) f->putlil<float>(g.heads[i].variance);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + i)) f->putlil<float>(g.heads[i].stiffness);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + i)) f->putlil<float>(g.heads[i].stalkheight);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + i)) f->putlil<float>(g.heads[i].stalkwidth);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + i)) f->putlil<float>(g.heads[i].stalktaper);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADACCENT + i)) f->putlil<int>(g.heads[i].accent);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + i)) f->putlil<int>(g.heads[i].stalkshape);
+    }
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDRIBBONS)) f->putlil<int>(g.frondribbons);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDWAVES)) f->putlil<float>(g.frondwaves);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDSWING)) f->putlil<float>(g.frondswing);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDRUFFLE)) f->putlil<float>(g.frondruffle);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDRIPPLE)) f->putlil<float>(g.frondripple);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSELEMENTS)) f->putlil<int>(g.elements);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSCORCHHOLD)) f->putlil<int>(g.scorchhold);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSCORCHREGROW)) f->putlil<int>(g.scorchregrow);
+    if(vs.changed & VSLOTBIT(VSLOT_TOUCHTEXFADE)) f->putlil<int>(vs.touchtexfade);
+    if(vs.changed & VSLOTBIT(VSLOT_TOUCHTEXBY)) f->putlil<int>(vs.touchtexby);
+    if(vs.changed & VSLOTBIT(VSLOT_TOUCHTEX)) f->putlil<int>(vs.touchtex);
 }
 
 void savevslots(stream *f, int numvslots)
@@ -446,10 +564,10 @@ void savevslots(stream *f, int numvslots)
     delete[] prev;
 }
 
-void loadvslot(stream *f, VSlot &vs, int changed)
+void loadvslot(stream *f, VSlot &vs, vslotmask changed)
 {
     vs.changed = changed;
-    if(vs.changed & (1<<VSLOT_SHPARAM))
+    if(vs.changed & VSLOTBIT(VSLOT_SHPARAM))
     {
         int flags = f->getlil<ushort>(), numparams = flags&0x7FFF;
         string name;
@@ -468,67 +586,134 @@ void loadvslot(stream *f, VSlot &vs, int changed)
             game::fixpalette(p.palette, p.palindex, hdr.gamever);
         }
     }
-    if(vs.changed & (1<<VSLOT_SCALE)) vs.scale = f->getlil<float>();
-    if(vs.changed & (1<<VSLOT_ROTATION)) vs.rotation = clamp(f->getlil<int>(), 0, 7);
-    if(vs.changed & (1<<VSLOT_ANGLE))
+    if(vs.changed & VSLOTBIT(VSLOT_SCALE)) vs.scale = f->getlil<float>();
+    if(vs.changed & VSLOTBIT(VSLOT_ROTATION)) vs.rotation = clamp(f->getlil<int>(), 0, 7);
+    if(vs.changed & VSLOTBIT(VSLOT_ANGLE))
     {
         loopk(3) vs.angle[k] = f->getlil<float>();
     }
-    if(vs.changed & (1<<VSLOT_OFFSET))
+    if(vs.changed & VSLOTBIT(VSLOT_OFFSET))
     {
         loopk(2) vs.offset[k] = f->getlil<int>();
     }
-    if(vs.changed & (1<<VSLOT_SCROLL))
+    if(vs.changed & VSLOTBIT(VSLOT_SCROLL))
     {
         loopk(2) vs.scroll[k] = f->getlil<float>();
     }
-    if(vs.changed & (1<<VSLOT_LAYER)) vs.layer = f->getlil<int>();
-    if(vs.changed & (1<<VSLOT_ALPHA))
+    if(vs.changed & VSLOTBIT(VSLOT_LAYER)) vs.layer = f->getlil<int>();
+    if(vs.changed & VSLOTBIT(VSLOT_ALPHA))
     {
         vs.alphafront = f->getlil<float>();
         vs.alphaback = f->getlil<float>();
     }
-    if(vs.changed & (1<<VSLOT_COLOR))
+    if(vs.changed & VSLOTBIT(VSLOT_COLOR))
     {
         loopk(3) vs.colorscale[k] = f->getlil<float>();
     }
-    if(vs.changed & (1<<VSLOT_PALETTE))
+    if(vs.changed & VSLOTBIT(VSLOT_PALETTE))
     {
         vs.palette = f->getlil<int>();
         vs.palindex = f->getlil<int>();
         game::fixpalette(vs.palette, vs.palindex, hdr.gamever);
     }
-    if(vs.changed & (1<<VSLOT_COAST)) vs.coastscale = f->getlil<float>();
-    if(vs.changed & (1<<VSLOT_REFRACT))
+    if(vs.changed & VSLOTBIT(VSLOT_COAST)) vs.coastscale = f->getlil<float>();
+    if(vs.changed & VSLOTBIT(VSLOT_REFRACT))
     {
         vs.refractscale = f->getlil<float>();
         loopk(3) vs.refractcolor[k] = f->getlil<float>();
     }
-    if(vs.changed & (1<<VSLOT_DETAIL)) vs.detail = f->getlil<int>();
-    if(vs.changed & (1<<VSLOT_SHADOW)) vs.shadow = f->getlil<float>();
+    if(vs.changed & VSLOTBIT(VSLOT_DETAIL)) vs.detail = f->getlil<int>();
+    if(vs.changed & VSLOTBIT(VSLOT_SHADOW)) vs.shadow = f->getlil<float>();
+    // grass settings are clamped as the commands that set them are
+    // before map version 59 the blade shape's place held a tint, which is folded into the colours once the map's textures are set up
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLADESHAPE) && hdr.version < 59) importgrasstint(vs, f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCOLOURROOT)) vs.editgrass().colours[0] = clampgrasscolour(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE)) vs.editgrass().colours[1] = clampgrasscolour(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCOLOURTIP)) vs.editgrass().colours[2] = clampgrasscolour(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLEND)) vs.editgrass().blend = clamp(f->getlil<float>(), 0.0f, 1.0f);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSDENSITY)) vs.editgrass().density = clamp(f->getlil<float>(), 0.0f, 16.0f);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSWIDTH)) vs.editgrass().width = clamp(f->getlil<float>(), 0.0f, 8.0f);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSHEIGHT)) vs.editgrass().height = clamp(f->getlil<int>(), 0, 64);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSPEC)) vs.editgrass().spec = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSNORMALBLEND)) vs.editgrass().normalblend = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSRECOVER)) vs.editgrass().recover = clamp(f->getlil<int>(), 0, 60000);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD)) vs.editgrass().tramplehold = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSCASTSHADOW)) vs.editgrass().castshadow = clamp(f->getlil<int>(), -1, 2);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSTIFFNESS)) vs.editgrass().stiffness = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSANIMMILLIS)) vs.editgrass().animmillis = clamp(f->getlil<int>(), 0, 60000);
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSANIMSCALE)) vs.editgrass().animscale = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSVARIATION)) vs.editgrass().variation = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSMOTTLE)) vs.editgrass().mottle = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSMOTTLESIZE)) vs.editgrass().mottlesize = clampgrassmottlesize(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLADETAPER)) vs.editgrass().bladetaper = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSBLADESHAPE) && hdr.version >= 59)
+    {
+        vs.editgrass().bladeshape = clampgrassbladeshape(f->getlil<int>());
+        checkgrassbladeshape(vs.getgrass().bladeshape);
+    }
+    loopi(GRASSHEADS)
+    {
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSHAPE + i))
+        {
+            vs.editgrass().heads[i].shape = clampgrassheadshape(f->getlil<int>());
+            checkgrassheadshape(vs.getgrass().heads[i].shape);
+        }
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADCOLOUR + i)) vs.editgrass().heads[i].colour = clampgrasscolour(f->getlil<int>());
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSHARE + i)) vs.editgrass().heads[i].share = clamp(f->getlil<float>(), 0.0f, 1.0f);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSIZE + i)) vs.editgrass().heads[i].size = clamp(f->getlil<float>(), 0.1f, 3.0f);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADVARIANCE + i)) vs.editgrass().heads[i].variance = clamp(f->getlil<float>(), 0.0f, 1.0f);
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + i)) vs.editgrass().heads[i].stiffness = clampgrassmap(f->getlil<float>());
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + i)) vs.editgrass().heads[i].stalkheight = clampgrassstalk(f->getlil<float>());
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + i)) vs.editgrass().heads[i].stalkwidth = clampgrassstalk(f->getlil<float>());
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + i)) vs.editgrass().heads[i].stalktaper = clampgrassmap(f->getlil<float>());
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADACCENT + i)) vs.editgrass().heads[i].accent = clampgrasscolour(f->getlil<int>());
+        if(vs.changed & VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + i))
+        {
+            vs.editgrass().heads[i].stalkshape = clampgrassstalkshape(f->getlil<int>());
+            if(vs.getgrass().heads[i].stalkshape >= 0) checkgrassbladeshape(vs.getgrass().heads[i].stalkshape);
+        }
+    }
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDRIBBONS)) vs.editgrass().frondribbons = clampgrassfrondribbons(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDWAVES)) vs.editgrass().frondwaves = clampgrassfrondrate(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDSWING)) vs.editgrass().frondswing = clampgrassfrondswing(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDRUFFLE)) vs.editgrass().frondruffle = clampgrassmap(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSFRONDRIPPLE)) vs.editgrass().frondripple = clampgrassfrondrate(f->getlil<float>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSELEMENTS)) vs.editgrass().elements = clampgrasselements(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSCORCHHOLD)) vs.editgrass().scorchhold = clampgrassscorchhold(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_GRASSSCORCHREGROW)) vs.editgrass().scorchregrow = clampgrassscorchregrow(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_TOUCHTEXFADE)) vs.touchtexfade = clamptouchtexfade(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_TOUCHTEXBY)) vs.touchtexby = clamptouchtexby(f->getlil<int>());
+    if(vs.changed & VSLOTBIT(VSLOT_TOUCHTEX)) vs.touchtex = f->getlil<int>();
 }
 
 void loadvslots(stream *f, int numvslots)
 {
-    int *prev = new (false) int[numvslots];
+    if(numvslots <= 0) return;
+    int total = numvslots, *prev = new (false) int[total];
     if(!prev) return;
-    memset(prev, -1, numvslots*sizeof(int));
-    while(numvslots > 0)
+    memset(prev, -1, total*sizeof(int));
+    // the file says how many and how they run, so no run goes past the count it gave, and the file ending ends it
+    while(numvslots > 0 && !f->end())
     {
         int changed = f->getlil<int>();
         if(changed < 0)
         {
-            loopi(-changed) vslots.add(new VSlot(NULL, vslots.length()));
-            numvslots += changed;
+            int unchanged = changed < -numvslots ? numvslots : -changed;
+            loopi(unchanged) vslots.add(new VSlot(NULL, vslots.length()));
+            numvslots -= unchanged;
         }
         else
         {
-            prev[vslots.length()] = f->getlil<int>();
-            loadvslot(f, *vslots.add(new VSlot(NULL, vslots.length())), changed);
+            vslotmask bits(ullong(changed), 0);
+            if(hdr.version >= 58) bits.bits[0] = f->getlil<ullong>();
+            if(hdr.version >= 59) bits.bits[1] = f->getlil<ullong>();
+            int p = f->getlil<int>();
+            if(vslots.length() < total) prev[vslots.length()] = p;
+            loadvslot(f, *vslots.add(new VSlot(NULL, vslots.length())), bits);
             numvslots--;
         }
     }
-    loopv(vslots) if(vslots.inrange(prev[i])) vslots[prev[i]]->next = vslots[i];
+    loopv(vslots) if(i < total && vslots.inrange(prev[i])) vslots[prev[i]]->next = vslots[i];
     delete[] prev;
 }
 
@@ -559,7 +744,7 @@ void saveslotconfig(stream *h, Slot &s, int index, bool decal)
         else if(index >= 0) h->printf(" %s", findtexturetypename(s.sts[j].type));
         else if(!j) h->printf(" %s", findmaterialname(-index));
         else h->printf(" 1");
-        h->printf(" %s", escapestring(s.sts[j].name));
+        h->printf(" %s", escapestring(savepath(s.sts[j].name))); // the same on every platform, so a map diffs cleanly
         if(!j && index >= 0) h->printf(" // %d", index);
         h->printf("\n");
     }
@@ -591,15 +776,59 @@ void saveslotconfig(stream *h, Slot &s, int index, bool decal)
         if(s.variants->alphafront != DEFAULT_ALPHA_FRONT || s.variants->alphaback != DEFAULT_ALPHA_BACK)
             h->printf("texalpha %f %f\n", s.variants->alphafront, s.variants->alphaback);
 
-        if(s.grass && s.grass[0])
+        // the grass settings are kept without grass too, for the variants that add it
+        const VSlotGrass &gs = s.variants->getgrass();
+        static const char *const names[3] = { "texgrasscolourroot", "texgrasscolourmiddle", "texgrasscolourtip" };
+        loopk(3)
         {
-            h->printf("texgrass %s\n", escapestring(s.grass));
-            if(s.grasscolor != vec(0, 0, 0))
-                h->printf("texgrasscolor %f %f %f\n", s.grasscolor.x, s.grasscolor.y, s.grasscolor.z);
-            if(s.grassblend > 0) h->printf("texgrassblend %f\n", s.grassblend);
-            if(s.grassscale > 0) h->printf("texgrassscale %d\n", s.grassscale);
-            if(s.grassheight > 0) h->printf("texgrassheight %d\n", s.grassheight);
+            int colour = gs.colours[k];
+            if(colour < 0) h->printf("%s %d\n", names[k], colour);
+            else if(colour) h->printf("%s 0x%.6X\n", names[k], colour);
         }
+        if(gs.blend > 0) h->printf("texgrassblend %f\n", gs.blend);
+        if(gs.density > 0) h->printf("texgrassdensity %f\n", gs.density);
+        if(gs.width > 0) h->printf("texgrasswidth %f\n", gs.width);
+        if(gs.height > 0) h->printf("texgrassheight %d\n", gs.height);
+        if(gs.spec >= 0) h->printf("texgrassspec %f\n", gs.spec);
+        if(gs.normalblend >= 0) h->printf("texgrassnormalblend %f\n", gs.normalblend);
+        if(gs.recover > 0) h->printf("texgrassrecover %d\n", gs.recover);
+        if(gs.tramplehold >= 0) h->printf("texgrasstramplehold %f\n", gs.tramplehold);
+        if(gs.castshadow > 0) h->printf("texgrasscastshadow %d\n", gs.castshadow);
+        if(gs.stiffness >= 0) h->printf("texgrassstiffness %f\n", gs.stiffness);
+        if(gs.animmillis > 0) h->printf("texgrassanimmillis %d\n", gs.animmillis);
+        if(gs.animscale >= 0) h->printf("texgrassanimscale %f\n", gs.animscale);
+        if(gs.variation >= 0) h->printf("texgrassvariation %f\n", gs.variation);
+        if(gs.mottle >= 0) h->printf("texgrassmottle %f\n", gs.mottle);
+        if(gs.mottlesize > 0) h->printf("texgrassmottlesize %d\n", gs.mottlesize);
+        if(gs.bladeshape > 0) h->printf("texgrassbladeshape %d\n", gs.bladeshape);
+        if(gs.bladetaper >= 0) h->printf("texgrassbladetaper %f\n", gs.bladetaper);
+        loopi(GRASSHEADS)
+        {
+            if(gs.heads[i].shape) h->printf("texgrassheadshape %d %d\n", i, gs.heads[i].shape);
+            if(gs.heads[i].colour < 0) h->printf("texgrassheadcolour %d %d\n", i, gs.heads[i].colour);
+            else if(gs.heads[i].colour) h->printf("texgrassheadcolour %d 0x%.6X\n", i, gs.heads[i].colour);
+            if(gs.heads[i].share > 0) h->printf("texgrassheadshare %d %f\n", i, gs.heads[i].share);
+            if(gs.heads[i].size != 1) h->printf("texgrassheadsize %d %f\n", i, gs.heads[i].size);
+            if(gs.heads[i].variance != GRASSHEADVARIANCE) h->printf("texgrassheadvariance %d %f\n", i, gs.heads[i].variance);
+            if(gs.heads[i].stiffness >= 0) h->printf("texgrassheadstiffness %d %f\n", i, gs.heads[i].stiffness);
+            if(gs.heads[i].stalkheight > 0) h->printf("texgrassheadstalkheight %d %f\n", i, gs.heads[i].stalkheight);
+            if(gs.heads[i].stalkwidth > 0) h->printf("texgrassheadstalkwidth %d %f\n", i, gs.heads[i].stalkwidth);
+            if(gs.heads[i].stalktaper >= 0) h->printf("texgrassheadstalktaper %d %f\n", i, gs.heads[i].stalktaper);
+            if(gs.heads[i].accent < 0) h->printf("texgrassheadaccent %d %d\n", i, gs.heads[i].accent);
+            else if(gs.heads[i].accent) h->printf("texgrassheadaccent %d 0x%.6X\n", i, gs.heads[i].accent);
+            if(gs.heads[i].stalkshape >= 0) h->printf("texgrassheadstalkshape %d %d\n", i, gs.heads[i].stalkshape);
+        }
+        if(gs.frondribbons > 0) h->printf("texgrassfrondribbons %d\n", gs.frondribbons);
+        if(gs.frondwaves >= 0) h->printf("texgrassfrondwaves %f\n", gs.frondwaves);
+        if(gs.frondswing >= 0) h->printf("texgrassfrondswing %f\n", gs.frondswing);
+        if(gs.frondruffle >= 0) h->printf("texgrassfrondruffle %f\n", gs.frondruffle);
+        if(gs.frondripple >= 0) h->printf("texgrassfrondripple %f\n", gs.frondripple);
+        if(gs.elements >= 0) h->printf("texgrasselements %d\n", gs.elements);
+        if(gs.scorchhold > 0) h->printf("texgrassscorchhold %d\n", gs.scorchhold);
+        if(gs.scorchregrow > 0) h->printf("texgrassscorchregrow %d\n", gs.scorchregrow);
+        if(s.variants->touchtexfade > 0) h->printf("textouchtexfade %d\n", s.variants->touchtexfade);
+        if(s.variants->touchtexby >= 0) h->printf("textouchtexby %d\n", s.variants->touchtexby);
+        if(s.variants->touchtex != 0) h->printf("textouchtex %d\n", s.variants->touchtex);
         if(s.variants->coastscale != 1) h->printf("texcoastscale %f\n", s.variants->coastscale);
 
         if(s.tags && s.tags[0]) h->printf("textags %s\n", escapestring(s.tags));
@@ -607,29 +836,31 @@ void saveslotconfig(stream *h, Slot &s, int index, bool decal)
     h->printf("\n");
 }
 
-void save_config(char *mname, bool forcesave = false, int backuprev = -1)
+static void writeconfig(stream *h, bool header)
 {
-    if(autosavebackups && !forcesave) backup(mname, ".cfg", backuprev >= 0 ? backuprev : hdr.revision, autosavebackups > 2, !(autosavebackups%2));
-    defformatstring(fname, "%s.cfg", mname);
-    stream *h = openutf8file(fname, "w");
-    if(!h) { conoutf(colourred, "Could not write config to %s", fname); return; }
-
-    string title, author, desc;
-    if(*maptitle) filterstring(title, maptitle);
-    else copystring(title, maptitle);
-    if(*mapauthor) filterstring(author, mapauthor);
-    else copystring(author, mapauthor);
-    if(*mapdesc) filterstring(desc, mapdesc);
-    else copystring(desc, mapdesc);
-    // config
-    h->printf("// %s by %s (%s [r%d])\n", title, author, mapname, hdr.revision);
-    if(*desc) h->printf("// %s\n", desc);
-    h->printf("\n");
+    if(header)
+    {
+        string title, author, desc;
+        if(*maptitle) filterstring(title, maptitle);
+        else copystring(title, maptitle);
+        if(*mapauthor) filterstring(author, mapauthor);
+        else copystring(author, mapauthor);
+        if(*mapdesc) filterstring(desc, mapdesc);
+        else copystring(desc, mapdesc);
+        // config
+        h->printf("// %s by %s (%s [r%d])\n", title, author, mapname, hdr.revision);
+        if(*desc) h->printf("// %s\n", desc);
+        h->printf("\n");
+    }
 
     progress(0, "Saving map config..");
     int aliases = 0;
-    enumerate(idents, ident, id,
+    vector<ident *> ids;
+    enumerate(idents, ident, id, ids.add(&id));
+    ids.sortname();
+    loopv(ids)
     {
+        ident &id = *ids[i];
         if(id.type == ID_ALIAS && id.flags&IDF_MAP && !(id.flags&IDF_SERVER) && strlen(id.name))
         {
             const char *str = id.getstr();
@@ -645,7 +876,7 @@ void save_config(char *mname, bool forcesave = false, int backuprev = -1)
                 else h->printf("mapalias %s %s\n", escapeid(id), escapestring(str));
             }
         }
-    });
+    }
     if(aliases) h->printf("\n");
     if(verbose) conoutf(colourwhite, "Saved %d map aliases", aliases);
 
@@ -704,7 +935,7 @@ void save_config(char *mname, bool forcesave = false, int backuprev = -1)
     progress(-numslots, "Saving mapmodel slots..");
     loopv(mapmodels)
     {
-        h->printf("mapmodel %s\n", escapestring(mapmodels[i].name));
+        h->printf("mapmodel %s\n", escapestring(savepath(mapmodels[i].name)));
         PROGRESS(i);
     }
     if(mapmodels.length()) h->printf("\n");
@@ -715,13 +946,14 @@ void save_config(char *mname, bool forcesave = false, int backuprev = -1)
     progress(-numslots, "Saving mapsound slots..");
     loopv(mapsounds)
     {
-        h->printf("mapsound %s", escapestring(mapsounds[i].name));
+        h->printf("mapsound %s", escapestring(savepath(mapsounds[i].name)));
         h->printf(" %s", floatstr(mapsounds[i].gain));
         h->printf(" %s", floatstr(mapsounds[i].pitch));
         h->printf(" %s", floatstr(mapsounds[i].rolloff));
         h->printf(" %s", floatstr(mapsounds[i].refdist));
         h->printf(" %s", floatstr(mapsounds[i].maxdist));
         h->printf(" %d", mapsounds[i].variants);
+        if(mapsounds[i].streamed) h->printf(" 1");
         h->printf("\n");
         PROGRESS(i);
     }
@@ -731,11 +963,19 @@ void save_config(char *mname, bool forcesave = false, int backuprev = -1)
 
     progress(0, "Saving mapsoundenvs..");
     dumpsoundenvs(h);
+}
 
+void save_config(char *mname, bool forcesave = false, int backuprev = -1)
+{
+    if(autosavebackups && !forcesave) backup(mname, ".cfg", backuprev >= 0 ? backuprev : hdr.revision, autosavebackups > 2, !(autosavebackups%2));
+    defformatstring(fname, "%s.cfg", mname);
+    stream *h = openutf8file(fname, "wb"); // binary, so Windows writes \n like everywhere else and a map diffs cleanly
+    if(!h) { conoutf(colourred, "Could not write config to %s", fname); return; }
+    writeconfig(h, true);
     delete h;
     if(verbose) conoutf(colourwhite, "Saved config %s", fname);
 }
-ICOMMAND(0, savemapconfig, "s", (char *mname), if(!(identflags&IDF_MAP)) save_config(*mname ? mname : mapname));
+ICOMMAND(0, savemapconfig, "s", (char *mname), save_config(*mname ? mname : mapname));
 
 VARF(IDF_PERSIST, mapshotsize, 2, 512, INT_MAX-1, mapshotsize -= mapshotsize%2);
 
@@ -764,49 +1004,26 @@ void save_mapshot(char *mname, bool forcesave = false, int backuprev = -1)
 
     changemapvariant(oldmapvariant);
 }
-ICOMMAND(0, savemapshot, "s", (char *mname), if(!(identflags&IDF_MAP)) save_mapshot(*mname ? mname : mapname));
+ICOMMAND(0, savemapshot, "s", (char *mname), save_mapshot(*mname ? mname : mapname));
 
-void save_world(const char *mname, bool nodata, bool forcesave)
+static void writemap(stream *f, mapz &h, int numvslots, bool nodata, bool forcesave)
 {
-    int savingstart = getclockticks(), backuprev = hdr.revision;
-
-    mapsaving = 1;
-    setnames(mname, forcesave ? -1 : 0);
-
-    if(autosavebackups && !forcesave) backup(mapname, ".mpz", backuprev, autosavebackups > 2, !(autosavebackups%2));
-    conoutf(colourwhite, "Saving: %s (%s)", mapname, forcesave ? "forced" : "normal");
-
-    stream *f = opengzfile(mapfile, "wb");
-    if(!f) { conoutf(colourred, "Error saving %s to %s: file error", mapname, mapfile); mapsaving = 0; return; }
-
-    game::savemap(forcesave, mapname);
-
-    int numvslots = vslots.length();
-    if(!nodata && !multiplayer(false))
-    {
-        numvslots = compactvslots();
-        allchanged();
-    }
-
-    savemapprogress = 0;
-    progress(0, "Saving map..");
-    memcpy(hdr.head, "MAPZ", 4);
-    hdr.version = MAPVERSION;
-    hdr.headersize = sizeof(mapz);
-    hdr.worldsize = worldsize;
-    hdr.gamever = server::getver(1);
-    hdr.numents = 0;
+    memcpy(h.head, "MAPZ", 4);
+    h.version = MAPVERSION;
+    h.headersize = sizeof(mapz);
+    h.worldsize = worldsize;
+    h.gamever = server::getver(1);
+    h.numents = 0;
     const vector<extentity *> &ents = entities::getents();
-    loopv(ents) if(!(ents[i]->flags&EF_VIRTUAL) && (ents[i]->type!=ET_EMPTY || forcesave)) hdr.numents++;
-    hdr.numpvs = nodata ? 0 : getnumviewcells();
-    hdr.blendmap = shouldsaveblendmap();
-    hdr.numvslots = numvslots;
-    hdr.revision++;
+    loopv(ents) if(!(ents[i]->flags&EF_VIRTUAL) && (ents[i]->type!=ET_EMPTY || forcesave)) h.numents++;
+    h.numpvs = nodata ? 0 : getnumviewcells();
+    h.blendmap = blendmapformat();
+    h.numvslots = numvslots;
     string gameid;
     copystring(gameid, server::gameid());
-    memcpy(hdr.gameid, gameid, 4);
+    memcpy(h.gameid, gameid, 4);
 
-    mapz tmp = hdr;
+    mapz tmp = h;
     lilswap(&tmp.version, 10);
     f->write(&tmp, sizeof(mapz));
 
@@ -909,12 +1126,42 @@ void save_world(const char *mname, bool nodata, bool forcesave)
             if(verbose) conoutf(colourwhite, "Saved %d PVS view cells", getnumviewcells());
         }
     }
-    if(shouldsaveblendmap())
+    if(h.blendmap)
     {
         progress(0, "Saving blendmap..");
         saveblendmap(f);
         if(verbose) conoutf(colourwhite, "Saved blendmap");
     }
+}
+
+void save_world(const char *mname, bool nodata, bool forcesave)
+{
+    int savingstart = getclockticks(), backuprev = hdr.revision;
+
+    mapsaving = 1;
+    setnames(mname, forcesave ? -1 : 0);
+
+    if(autosavebackups && !forcesave) backup(mapname, ".mpz", backuprev, autosavebackups > 2, !(autosavebackups%2));
+    conoutf(colourwhite, "Saving: %s (%s)", mapname, forcesave ? "forced" : "normal");
+
+    stream *f = opengzfile(mapfile, "wb");
+    if(!f) { conoutf(colourred, "Error saving %s to %s: file error", mapname, mapfile); mapsaving = 0; return; }
+
+    game::savemap(forcesave, mapname);
+
+    int numvslots = vslots.length();
+    if(!nodata && !multiplayer(false))
+    {
+        numvslots = compactvslots();
+        allchanged();
+    }
+
+    savemapprogress = 0;
+    progress(0, "Saving map..");
+    // other players keep their unpruned paint, as does a player joining with this file, so prune only when alone
+    if(!multiplayer(false)) pruneblendmap(false);
+    hdr.revision++;
+    writemap(f, hdr, numvslots, nodata, forcesave);
     delete f;
     mapcrc = crcfile(mapfile);
 
@@ -924,7 +1171,7 @@ void save_world(const char *mname, bool nodata, bool forcesave)
     {
         defformatstring(fname, "%s.txt", mapname);
         if(autosavebackups && !forcesave) backup(mapname, ".txt", backuprev, autosavebackups > 2, !(autosavebackups%2));
-        stream *h = openutf8file(fname, "w");
+        stream *h = openutf8file(fname, "wb"); // binary, as the map config
         if(!h) conoutf(colourred, "Could not write text to %s", fname);
         else
         {
@@ -938,7 +1185,51 @@ void save_world(const char *mname, bool nodata, bool forcesave)
     mapsaving = 0;
 }
 
-ICOMMAND(0, savemap, "s", (char *mname), if(!(identflags&IDF_MAP)) save_world(*mname ? mname : mapname));
+ICOMMAND(0, savemap, "s", (char *mname), save_world(*mname ? mname : mapname));
+
+void savemapsnapshot(stream *map, stream *cfg)
+{
+    // written between frames like an edit, so progress updates don't draw loading screens
+    bool oldframes = inbetweenframes;
+    inbetweenframes = false;
+    mapz h = hdr;
+    savemapprogress = 0;
+    writemap(map, h, vslots.length(), false, true);
+    writeconfig(cfg, false);
+    inbetweenframes = oldframes;
+}
+
+#define MAPSTRING_MAXLEN (1<<20)
+
+// a variable stored in the map has its name and any string value as a length, then that many characters and a terminator
+static bool readmapname(stream *f, int len, char *name)
+{
+    if(len < 0 || len >= MAXSTRLEN || f->read(name, len+1) != size_t(len+1)) return false;
+    name[len] = '\0';
+    return true;
+}
+
+static char *readmapstring(stream *f)
+{
+    int len = f->getlil<int>();
+    if(len < 0 || len > MAPSTRING_MAXLEN) return NULL;
+    char *s = newstring(len);
+    if(f->read(s, len+1) != size_t(len+1))
+    {
+        delete[] s;
+        return NULL;
+    }
+    s[len] = '\0';
+    return s;
+}
+
+// the loader trusts these to size the world and to count what follows
+static bool validmaphdr(const mapz &h)
+{
+    if(h.worldsize < 1<<10 || h.worldsize > 1<<16 || h.worldsize&(h.worldsize-1)) return false;
+    if(h.numents < 0 || h.numents > MAXENTS || h.numvslots < 0 || h.numvslots > 0x10000 || h.numpvs < 0) return false;
+    return true;
+}
 
 static void sanevars()
 {
@@ -946,59 +1237,106 @@ static void sanevars()
     setvar("blankgeom", 0, false);
 }
 
-const char *variantvars[] = {
-    "ambient", "ambientscale", "skylight", "skylightscale", "fog", "fogcolour", "skybgcolour", "skybox", "skycolour", "skyblend", "skyoverbright", "skyoverbrightmin",
-    "skyoverbrightthreshold", "spinsky", "spinskypitch", "spinskyroll", "yawsky", "pitchsky", "rollsky", "cloudbox", "cloudcolour", "cloudblend",
-    "spinclouds", "spincloudspitch", "spincloudsroll", "yawclouds", "pitchclouds", "rollclouds", "cloudclip", "cloudlayer", "cloudlayercolour",
-    "cloudlayerblend", "cloudoffsetx", "cloudoffsety", "cloudscrollx", "cloudscrolly", "cloudscale", "spincloudlayer", "yawcloudlayer", "cloudheight", "cloudfade", "cloudfarplane", "cloudshadow", "cloudshadowblend",
-    "cloudsubdiv", "envlayer", "envlayercolour", "envlayerblend", "envoffsetx", "envoffsety", "envscrollx", "envscrolly", "envscale", "spinenvlayer", "yawenvlayer", "envfarplane", "envshadow", "envshadowblend",
-    "spinskypitch", "spinskyroll", "pitchsky", "rollsky", "spincloudspitch", "spincloudsroll", "pitchclouds", "rollclouds",
-    "envheight", "envfade", "envsubdiv", "atmo", "atmoplanetsize", "atmoheight", "atmobright", "atmolight", "atmolightscale", "atmodisk", "atmodisksize", "atmodiskcorona", "atmodiskbright", "atmohaze", "atmodensity", "atmoozone", "atmoblend",
-    "fogdomeheight", "fogdomemin", "fogdomemax", "fogdomecap", "fogdomeclip", "fogdomecolour", "fogdomeclouds", "skytexture", "skyshadow", "sunlight", "sunlightscale", "sunlightyaw", "sunlightpitch", "",
-    "aoradius", "aodark", "aomin", "aosun", "aosunmin", "aosharp", "gidist", "giscale", "giaoscale", "volcolour", "volscale", "rhnearplane", "rhfarplane", "csmnearplane", "csmfarplane",
-    "watercolour", "waterdeepcolour", "waterdeepfade", "waterrefractcolour", "waterfog", "waterdeep", "waterspec", "waterrefract", "waterfallcolour", "waterfallrefractcolour", "waterfallspec", "waterfallrefract", "waterreflectstep",
-    "water2colour", "water2deepcolour", "water2deepfade", "water2refractcolour", "water2fog", "water2deep", "water2spec", "water2refract", "water2fallcolour", "water2fallrefractcolour", "water2fallspec", "water2fallrefract", "water2reflectstep",
-    "water3colour", "water3deepcolour", "water3deepfade", "water3refractcolour", "water3fog", "water3deep", "water3spec", "water3refract", "water3fallcolour", "water3fallrefractcolour", "water3fallspec", "water3fallrefract", "water3reflectstep",
-    "water4colour", "water4deepcolour", "water4deepfade", "water4refractcolour", "water4fog", "water4deep", "water4spec", "water4refract", "water4fallcolour", "water4fallrefractcolour", "water4fallspec", "water4fallrefract", "water4reflectstep",
-    "lavacolour", "lavafog", "lavaglowmin", "lavaglowmax", "lavaspec", "lava2colour", "lava2fog", "lava2glowmin", "lava2glowmax", "lava2spec",
-    "lava3colour", "lava3fog", "lava3glowmin", "lava3glowmax", "lava3spec", "lava4colour", "lava4fog", "lava4glowmin", "lava4glowmax", "lava4spec",
-    "lavascrollx", "lavascrolly", "lavafallscrollx", "lavafallscrolly", "lava2scrollx", "lava2scrolly", "lava2fallscrollx",  "lava2fallscrolly",
-    "lava3scrollx", "lava3scrolly", "lava3fallscrollx", "lava3fallscrolly", "lava4scrollx", "lava4scrolly", "lava4fallscrollx", "lava24allscrolly",
-    "glasscolour", "glassrefract", "glassspec", "glass2colour", "glass2refract", "glass2spec", "glass3colour", "glass3refract", "glass3spec", "glass4colour", "glass4refract", "glass4spec",
-    "volfogcolour", "volfogdeepcolour", "volfogdeepfade", "volfogdist", "volfogdeep", "volfogtexture", "volfogtexcolour", "volfogtexblend", "volfogscrollx", "volfogscrolly",
-    "volfog2colour", "volfog2deepcolour", "volfog2deepfade", "volfog2dist", "volfog2deep", "volfog2texture", "volfog2texcolour", "volfog2texblend", "volfog2scrollx", "volfog2scrolly",
-    "volfog3colour", "volfog3deepcolour", "volfog3deepfade", "volfog3dist", "volfog3deep", "volfog3texture", "volfog3texcolour", "volfog3texblend", "volfog3scrollx", "volfog3scrolly",
-    "volfog4colour", "volfog4deepcolour", "volfog4deepfade", "volfog4dist", "volfog4deep", "volfog4texture", "volfog4texcolour", "volfog4texblend", "volfog4scrollx", "volfog4scrolly",
-    "haze", "hazecolour", "hazecolourmix", "hazeblend", "hazetex", "hazemindist", "hazemaxdist", "hazemargin", "hazescalex", "hazescaley", "hazerefract", "hazerefract2", "hazerefract3", "hazescroll",
-    "flashlightcolour", "flashlightlevel", "flashlightradius", "flashlightspot",
-    NULL
-};
+static vector<ident *> loadedalts; // the Alternate values of Variant variables the map being loaded stores
 
-void copyvariants(bool rev = false, bool all = false, int skip = 0)
+static bool isvardefault(ident *id)
 {
-    for(int v = 0, s = 0; variantvars[v]; v++)
+    switch(id->type)
     {
-        if(!variantvars[v][0])
-        {
-            s++;
-            continue;
-        }
-        if(s < skip) continue;
-        defformatstring(newvar, "%salt", variantvars[v]);
-        ident *id = idents.access(rev ? newvar : variantvars[v]);
-        if(id) switch(id->type)
-        {
-            case ID_VAR: if(all || *id->storage.i != id->def.i) setvar(rev ? variantvars[v] : newvar, *id->storage.i, true, false, true); break;
-            case ID_FVAR: if(all || *id->storage.f != id->def.f) setfvar(rev ? variantvars[v] : newvar, *id->storage.f, true, false, true); break;
-            case ID_SVAR: if(all || strcmp(*id->storage.s, id->bin.s)) setsvar(rev ? variantvars[v] : newvar, *id->storage.s, true, false); break;
-            default: break;
-        }
+        case ID_VAR: return *id->storage.i == id->def.i;
+        case ID_FVAR: return *id->storage.f == id->def.f;
+        case ID_SVAR: return !strcmp(*id->storage.s, id->def.s ? id->def.s : "");
+        default: return false;
     }
+}
+
+static void copyvariantvar(ident *src, ident *dst)
+{
+    switch(src->type)
+    {
+        case ID_VAR: setvar(dst->name, *src->storage.i, true, false, true); break;
+        case ID_FVAR: setfvar(dst->name, *src->storage.f, true, false, true); break;
+        case ID_SVAR: setsvar(dst->name, *src->storage.s, true, false); break;
+        default: break;
+    }
+}
+
+static bool samevarvalue(ident *a, ident *b)
+{
+    switch(a->type)
+    {
+        case ID_VAR: return *a->storage.i == *b->storage.i;
+        case ID_FVAR: return *a->storage.f == *b->storage.f;
+        case ID_SVAR: return !strcmp(*a->storage.s, *b->storage.s);
+        default: return true;
+    }
+}
+
+// copies every Variant variable from Default to Alternate, or back with rev; with fill, only into those still at their default
+// each value that changes is sent as an edit, as one typed would be, so an online editing session gets it too; the world is
+// rebuilt once at the end rather than for each variable that would, and the server's own idents are left to it
+void copyvariants(bool rev, bool fill)
+{
+    deferallchanged(true);
+    enumerate(idents, ident, id,
+    {
+        if(!(id.flags&IDF_VARIANT) || id.flags&IDF_SERVER) continue;
+        ident *alt = variantsibling(&id);
+        if(!alt) continue;
+        ident *src = rev ? alt : &id;
+        ident *dst = rev ? &id : alt;
+        if((fill && !isvardefault(dst)) || samevarvalue(src, dst)) continue;
+        copyvariantvar(src, dst);
+        client::editvar(dst, true);
+    });
+    deferallchanged(false);
     conoutf(colouryellow, rev ? "Alternate variables copied to Default." : "Default variables copied to Alternate.");
 }
-ICOMMAND(0, copyvariantvars, "iii", (int *n, int *a, int *v), if(editmode) copyvariants(*n != 0, *a != 0, *v));
+ICOMMAND(0, copyvariantvars, "ii", (int *n, int *f), if(editmode) copyvariants(*n != 0, *f != 0));
 
-bool load_world(const char *mname, int crc, int variant)
+#define PORT_TEXTURE 0
+#define PORT_SKY 1
+#define PORT_MUSIC 2
+
+// what the map loads that's gone is saved as its replacement: slot textures, map models, map sounds, and the map
+// variables naming a texture, a sky box or music, each found the way its loader finds it
+static void portmap()
+{
+    static const struct { const char *prefix; int type; } vars[] = {
+        { "skybox", PORT_SKY }, { "cloudbox", PORT_SKY }, { "cloudlayer", PORT_TEXTURE }, { "envlayer", PORT_TEXTURE },
+        { "cloudcylinderlayer", PORT_TEXTURE }, { "envcylinderlayer", PORT_TEXTURE }, { "hazetex", PORT_TEXTURE }, { "mapmusic", PORT_MUSIC }
+    };
+    if(!hasredirects()) return;
+    portslots();
+    portmapmodels();
+    portmapsounds();
+    vector<ident *> ids;
+    enumerate(idents, ident, id, if(id.type == ID_SVAR && id.flags&IDF_MAP && **id.storage.s) ids.add(&id));
+    loopv(ids)
+    {
+        ident &id = *ids[i];
+        loopj(sizeof(vars)/sizeof(vars[0])) if(!strncmp(id.name, vars[j].prefix, strlen(vars[j].prefix)))
+        {
+            string name;
+            const char *val = *id.storage.s;
+            bool ported = false;
+            switch(vars[j].type)
+            {
+                case PORT_TEXTURE: ported = porttexture(val, name, NULL); break;
+                case PORT_SKY: ported = portsky(val, name); break;
+                case PORT_MUSIC: ported = portsound(val, true, 1, name); break;
+            }
+            if(ported)
+            {
+                conoutf(colourwhite, "Ported map variable %s from %s to %s", id.name, val, name);
+                setsvar(id.name, name, true);
+            }
+            break;
+        }
+    }
+}
+
+bool load_world(const char *mname, int crc, int variant, stream *snapmap, const char *snapcfg, const char *snaptxt)
 {
     int loadingstart = getclockticks();
     mapcrc = 0;
@@ -1007,10 +1345,10 @@ bool load_world(const char *mname, int crc, int variant)
     {
         setnames(mname, tempfile && crc > 0 ? crc : 0);
 
-        int filecrc = crcfile(mapfile);
+        int filecrc = snapmap ? 0 : crcfile(mapfile);
         if(crc > 0) conoutf(colourwhite, "Checking map: %s [0x%.8x] (need: 0x%.8x)", mapfile, filecrc, crc);
         if(!tempfile && crc > 0 && crc != filecrc) continue; // skipped iteration
-        stream *f = opengzfile(mapfile, "rb");
+        stream *f = snapmap ? snapmap : opengzfile(mapfile, "rb");
         if(!f)
         {
             conoutf(colourred, "Not found: %s", mapfile);
@@ -1020,30 +1358,29 @@ bool load_world(const char *mname, int crc, int variant)
         bool samegame = true;
         int lightmaps = 0;
         mapz newhdr;
+        memset(&newhdr, 0, sizeof(newhdr));
         if(f->read(&newhdr, sizeof(binary))!=(int)sizeof(binary))
         {
             conoutf(colourred, "Error loading %s: malformatted universal header", mapname);
-            delete f;
+            if(f != snapmap) delete f;
             return false;
         }
         lilswap(&newhdr.version, 2);
 
         clearmapvars();
-        setvar("mapscale", 0, true, false, true);
-        setvar("mapsize", 0, true, false, true);
-        setvar("emptymap", 0, true, false, true);
+        worldscale = worldsize = _emptymap = 0;
         if(memcmp(newhdr.head, "MAPZ", 4) == 0)
         {
             if(newhdr.version > MAPVERSION)
             {
                 conoutf(colourred, "Error loading %s: requires a newer version of %s (with map format version %d)", mapname, versionname, newhdr.version);
-                delete f;
+                if(f != snapmap) delete f;
                 return false;
             }
             else if(newhdr.version <= 42)
             {
                 conoutf(colourred, "Error loading %s: requires an older version of %s (with map format version %d)", mapname, versionname, newhdr.version);
-                delete f;
+                if(f != snapmap) delete f;
                 return false;
             }
 
@@ -1053,7 +1390,7 @@ bool load_world(const char *mname, int crc, int variant)
                 if(f->read(&chdr.worldsize, sizeof(chdr)-sizeof(binary))!=sizeof(chdr)-sizeof(binary)) \
                 { \
                     conoutf(colourred, "error loading %s: malformatted mapz v%d[%d] header", mapname, newhdr.version, ver); \
-                    delete f; \
+                    if(f != snapmap) delete f; \
                     maploading = 0; \
                     return false; \
                 }
@@ -1068,15 +1405,23 @@ bool load_world(const char *mname, int crc, int variant)
             }
             else
             {
-                if(size_t(newhdr.headersize) > sizeof(newhdr) || f->read(&newhdr.worldsize, newhdr.headersize-sizeof(binary))!=size_t(newhdr.headersize)-sizeof(binary))
+                if(size_t(newhdr.headersize) < sizeof(binary) || size_t(newhdr.headersize) > sizeof(newhdr) || f->read(&newhdr.worldsize, newhdr.headersize-sizeof(binary))!=size_t(newhdr.headersize)-sizeof(binary))
                 {
                     conoutf(colourred, "Error loading %s: malformatted mapz v%d header", mapname, newhdr.version);
-                    delete f;
+                    if(f != snapmap) delete f;
                     return false;
                 }
                 lilswap(&newhdr.worldsize, 7);
             }
             #undef MAPZCOMPAT
+
+            newhdr.gameid[sizeof(newhdr.gameid)-1] = '\0';
+            if(!validmaphdr(newhdr))
+            {
+                conoutf(colourred, "Error loading %s: malformatted mapz v%d header", mapname, newhdr.version);
+                if(f != snapmap) delete f;
+                return false;
+            }
 
             progress(0, "Loading map..");
 
@@ -1087,17 +1432,58 @@ bool load_world(const char *mname, int crc, int variant)
 
             if(verbose) conoutf(colourwhite, "Loading v%d map from %s game v%d [%d]", hdr.version, hdr.gameid, hdr.gamever, hdr.worldsize);
 
-            int numvars = f->getlil<int>(), vars = 0;
+            int numvars = f->getlil<int>(), vars = 0, oldflags = identflags;
+            bool corrupt = false;
+            loadedalts.setsize(0);
             identflags |= IDF_MAP;
+            resetgrassimport();
+            resetgrassshapewarnings();
             progress(0, "Loading variables..");
             loopi(numvars)
             {
+                if(f->end()) { corrupt = true; break; } // the count is the file's word, so the file ending is what stops it
                 int len = f->getlil<int>();
                 if(len)
                 {
                     string name;
-                    f->read(name, len+1);
+                    if(!readmapname(f, len, name))
+                    {
+                        corrupt = true;
+                        break;
+                    }
                     ident *id = idents.access(name);
+                    if(!id && hdr.version < 60 && isgrassmapvar(name))
+                    { // the grass settings maps had of their own are moved to each grass texture
+                        int type = f->getlil<int>();
+                        importgrassmapvar(name, type == ID_FVAR ? f->getlil<float>() : float(f->getlil<int>()));
+                        vars++;
+                        progress((i+1)/float(numvars), "Loading variables..");
+                        continue;
+                    }
+                    if(!id && hdr.version < 58 && !strcmp(name, "grasstest"))
+                    { // the old grass rows' alpha test has no use for blades
+                        int type = f->getlil<int>();
+                        if(type == ID_FVAR) f->getlil<float>(); else f->getlil<int>();
+                        vars++;
+                        progress((i+1)/float(numvars), "Loading variables..");
+                        continue;
+                    }
+                    if(!id && hdr.version < 58 && !strcmp(name, "grasscolour"))
+                    { // the old map tint of grass is folded into the colours of each grass texture
+                        int type = f->getlil<int>();
+                        importgrasscolour(type == ID_FVAR ? int(f->getlil<float>()) : f->getlil<int>());
+                        vars++;
+                        progress((i+1)/float(numvars), "Loading variables..");
+                        continue;
+                    }
+                    if(!id && hdr.version < 58 && !strcmp(name, "grassscale"))
+                    { // the old texture repeat became the density and width of blades
+                        int type = f->getlil<int>();
+                        importgrassscale(type == ID_FVAR ? f->getlil<float>() : float(f->getlil<int>()));
+                        vars++;
+                        progress((i+1)/float(numvars), "Loading variables..");
+                        continue;
+                    }
                     if(!id)
                     {
                         string temp = "";
@@ -1167,14 +1553,14 @@ bool load_world(const char *mname, int crc, int variant)
                         }
                         case ID_SVAR:
                         {
-                            int slen = f->getlil<int>();
-                            if(slen >= 0)
+                            char *val = readmapstring(f);
+                            if(!val)
                             {
-                                char *val = newstring(slen);
-                                f->read(val, slen+1);
-                                if(proceed && slen) setsvar(name, val, true);
-                                delete[] val;
+                                corrupt = true;
+                                break;
                             }
+                            if(proceed && *val) setsvar(name, val, true);
+                            delete[] val;
                             break;
                         }
                         default:
@@ -1183,12 +1569,24 @@ bool load_world(const char *mname, int crc, int variant)
                             break;
                         }
                     }
+                    if(corrupt) break;
                     if(!proceed) conoutf(colourorange, "WARNING: ignoring variable %s stored in map", name);
-                    else vars++;
+                    else
+                    {
+                        if(id->flags&IDF_VARIANTALT) loadedalts.add(id);
+                        vars++;
+                    }
                 }
                 progress((i+1)/float(numvars), "Loading variables..");
             }
-            identflags &= ~IDF_MAP;
+            identflags = oldflags;
+            if(corrupt)
+            {
+                conoutf(colourred, "Error loading %s: malformatted variables", mapname);
+                if(f != snapmap) delete f;
+                maploading = mapcrc = 0;
+                return false;
+            }
             if(verbose) conoutf(colourwhite, "Loaded %d/%d variables", vars, numvars);
             sanevars();
 
@@ -1200,8 +1598,8 @@ bool load_world(const char *mname, int crc, int variant)
         }
         else
         {
-            conoutf(colourred, "Error loading %s: Invalid header (%s)", mapname, newhdr.head);
-            delete f;
+            conoutf(colourred, "Error loading %s: Invalid header (%.4s)", mapname, newhdr.head);
+            if(f != snapmap) delete f;
             return false;
         }
 
@@ -1216,8 +1614,8 @@ bool load_world(const char *mname, int crc, int variant)
 
         int ws = 0;
         while(1<<ws < hdr.worldsize) ws++;
-        setvar("mapsize", 1<<ws, true, false, true);
-        setvar("mapscale", ws, true, false, true);
+        worldscale = ws;
+        worldsize = 1<<ws;
 
         progress(0, "Loading entities..");
         vector<extentity *> &ents = entities::getents();
@@ -1233,6 +1631,7 @@ bool load_world(const char *mname, int crc, int variant)
             e.attrs.add(0, clamp(numattr, entities::numattrs(e.type), MAXENTATTRS));
             loopk(numattr)
             {
+                if(f->end()) break;
                 int val = f->getlil<int>();
                 if(e.attrs.inrange(k)) e.attrs[k] = val;
             }
@@ -1257,7 +1656,11 @@ bool load_world(const char *mname, int crc, int variant)
             else if(oldsun)
             {
                 int links = f->getlil<int>();
-                loopk(links) f->getlil<int>(); //f->seek(sizeof(int)*links, SEEK_CUR);
+                loopk(links)
+                {
+                    if(f->end()) break;
+                    f->getlil<int>(); //f->seek(sizeof(int)*links, SEEK_CUR);
+                }
                 importedsuns++;
                 importedsunyaw += e.attrs[1];
                 importedsunpitch += e.attrs[2];
@@ -1267,9 +1670,13 @@ bool load_world(const char *mname, int crc, int variant)
             }
             if(entities::maylink(e.type, hdr.gamever))
             {
-                int links = f->getlil<int>();
-                e.links.add(0, links);
-                loopk(links) e.links[k] = f->getlil<int>();
+                // links are only as many as the file holds, however many it claims
+                int links = min(f->getlil<int>(), MAXENTS);
+                loopk(links)
+                {
+                    if(f->end()) break;
+                    e.links.add(f->getlil<int>());
+                }
                 if(verbose >= 2) conoutf(colourwhite, "Entity %s (%d) loaded %d link(s)", entities::findname(e.type), i, links);
             }
             if(hdr.version <= 43 && e.type == ET_MAPMODEL)
@@ -1293,6 +1700,13 @@ bool load_world(const char *mname, int crc, int variant)
             {
                 loopi(7) e.attrs[18-i] = e.attrs[17-i];
                 e.attrs[11] = 0;
+            }
+            if(hdr.version <= 60 && e.type == ET_WORLDCOL)
+            { // the palettes move from flags bits 15-30 to the new select attr, inserted after value
+                int flags = e.attrs[1], palettes = (flags>>15)&0xFFFF;
+                loopi(3) e.attrs[6-i] = e.attrs[5-i];
+                e.attrs[3] = palettes;
+                e.attrs[1] = (flags&0x7FFF)|(palettes ? 1<<15 : 0);
             }
             if(!insideworld(e.o) && e.type != ET_LIGHT && e.type != ET_LIGHTFX)
                 conoutf(colourred, "WARNING: ent outside of map: enttype[%d](%s) index %d (%f, %f, %f) [%d, %d]", e.type, entities::findname(e.type), i, e.o.x, e.o.y, e.o.z, worldsize, worldscale);
@@ -1340,7 +1754,14 @@ bool load_world(const char *mname, int crc, int variant)
                 }
             }
         }
-        if(hdr.version <= 45) copyvariants(false, hdr.version <= 44, hdr.version <= 44 ? 0 : 1);
+        // an Alternate value the map doesn't store (it predates the variable, or Map variants) starts as the map's Default
+        // set as the map's own values, as the stored ones were, so callbacks that rebuild the world wait for it to load
+        WITHMAP(enumerate(idents, ident, id,
+        {
+            if(!(id.flags&IDF_VARIANT) || id.flags&IDF_SERVER) continue;
+            ident *alt = variantsibling(&id);
+            if(alt && loadedalts.find(alt) < 0) copyvariantvar(&id, alt);
+        }));
 
         if(verbose) conoutf(colourwhite, "Loaded %d entities", hdr.numents);
 
@@ -1366,36 +1787,42 @@ bool load_world(const char *mname, int crc, int variant)
                 f->seek(bpp*LM_PACKW*LM_PACKH, SEEK_CUR);
             }
 
-            if(hdr.numpvs > 0) loadpvs(f, hdr.numpvs);
-            if(hdr.blendmap) loadblendmap(f, hdr.blendmap);
+            if(hdr.numpvs > 0 && !loadpvs(f, hdr.numpvs)) conoutf(colourred, "Could not load the PVS");
+            else if(hdr.blendmap && !loadblendmap(f, hdr.blendmap)) conoutf(colourred, "Could not load all of the blendmap");
         }
 
         progress(0, "Initialising entities..");
         entities::initents(hdr.version, hdr.gameid, hdr.gamever);
-        delete f;
+        if(f != snapmap) delete f;
         defformatstring(fname, "%s.txt", mapname);
-        char *buf = loadfile(fname, NULL);
-        if(buf)
+        char *buf = snaptxt ? NULL : loadfile(fname, NULL);
+        if(snaptxt) setsvar("maptext", snaptxt, false);
+        else if(buf)
         {
             if(buf[0]) setsvar("maptext", buf, false);
             delete[] buf;
         }
 
         progress(0, "Initialising map config..");
+        int oldflags = identflags;
         identflags |= IDF_MAP;
         defformatstring(cfgname, "%s.cfg", mapname);
-        if(!execfile(cfgname, false)) execfile("config/map/default.cfg");
+        if(snapcfg) execute(snapcfg);
+        else if(!execfile(cfgname, false)) LIFTMAP(execfile("config/map/default.cfg"));
+        bakegrassimport();
 
         progress(0, "Initialising materials..");
         if(hdr.version <= 43)
         {
             resetmaterials();
-            execfile("config/map/material.cfg");
+            LIFTMAP(execfile("config/map/material.cfg"));
             resetdecals();
-            execfile("config/map/decals.cfg");
+            LIFTMAP(execfile("config/map/decals.cfg"));
         }
-        else checkmaterials("config/map/material.cfg");
-        identflags &= ~IDF_MAP;
+        else LIFTMAP(checkmaterials("config/map/material.cfg"));
+        identflags = oldflags;
+        portmap(); // what's gone becomes its replacement, which the map then saves
+        splitmaptitle();
 
         progress(0, "Preloading map models..");
         preloadusedmapmodels(true);
@@ -1403,7 +1830,12 @@ bool load_world(const char *mname, int crc, int variant)
 
         progress(0, "Checking map..");
 
+        convertblendmap();
+        // bring the blend layers up to date, as a map saved without its lighting has none and one saved after a preview
+        // or an older build may have them wrong, so every player has the same layers whatever they do in blend paint mode
+        calcblendsurfaces(ivec(0, 0, 0), ivec(worldsize, worldsize, worldsize));
         entitiesinoctanodes();
+        updateworldcols();
         initlights();
         allchanged(true);
 
@@ -1515,7 +1947,7 @@ void writeobj(char *name)
     conoutf(colourwhite, "Generated model: %s", fname);
 }
 
-ICOMMAND(0, writeobj, "s", (char *s), if(!(identflags&IDF_MAP)) writeobj(s));
+ICOMMAND(0, writeobj, "s", (char *s), writeobj(s));
 
 void writecollideobj(char *name)
 {
@@ -1642,7 +2074,8 @@ ICOMMAND(0, getmapfile, "s", (char *s),
 struct mapcinfo
 {
     string file, fileext, title, author, desc;
-    bool samegame;
+    bool samegame, hascrc;
+    int crc; // of the map's file, as servers give it, read the first time it's asked for
     mapz maphdr;
 
     mapcinfo() { reset(); }
@@ -1650,7 +2083,9 @@ struct mapcinfo
     void reset()
     {
         file[0] = fileext[0] = author[0] = title[0] = desc[0] = 0;
-        samegame = false;
+        samegame = hascrc = false;
+        crc = 0;
+        memset(&maphdr, 0, sizeof(maphdr));
     }
 
     static int compare(mapcinfo &a, mapcinfo &b)
@@ -1732,7 +2167,7 @@ int scanmapc(const char *fname)
         }
         else
         {
-            if(size_t(d.maphdr.headersize) > sizeof(d.maphdr) || f->read(&d.maphdr.worldsize, d.maphdr.headersize-sizeof(binary))!=size_t(d.maphdr.headersize)-sizeof(binary))
+            if(size_t(d.maphdr.headersize) < sizeof(binary) || size_t(d.maphdr.headersize) > sizeof(d.maphdr) || f->read(&d.maphdr.worldsize, d.maphdr.headersize-sizeof(binary))!=size_t(d.maphdr.headersize)-sizeof(binary))
             {
                 conoutf(colourred, "Error loading %s: malformatted mapz v%d header", d.fileext, d.maphdr.version);
                 delete f;
@@ -1743,15 +2178,22 @@ int scanmapc(const char *fname)
             lilswap(&d.maphdr.worldsize, 7);
         }
         #undef MAPZCOMPAT
+        d.maphdr.gameid[sizeof(d.maphdr.gameid)-1] = '\0';
 
         int numvars = f->getlil<int>();
+        bool corrupt = false;
         loopi(numvars)
         {
+            if(f->end()) { corrupt = true; break; }
             int len = f->getlil<int>();
             if(len)
             {
                 string name;
-                f->read(name, len+1);
+                if(!readmapname(f, len, name))
+                {
+                    corrupt = true;
+                    break;
+                }
                 int type = f->getlil<int>();
                 switch(type)
                 {
@@ -1767,30 +2209,39 @@ int scanmapc(const char *fname)
                     }
                     case ID_SVAR:
                     {
-                        int slen = f->getlil<int>();
-                        if(slen >= 0)
+                        char *val = readmapstring(f);
+                        if(!val)
                         {
-                            char *val = newstring(slen);
-                            f->read(val, slen+1);
-                            if(slen)
-                            {
-                                if(!strcmp(name, "maptitle")) copystring(d.title, val);
-                                else if(!strcmp(name, "mapauthor")) copystring(d.author, val);
-                                else if(!strcmp(name, "mapdesc")) copystring(d.desc, val);
-                            }
-                            delete[] val;
+                            corrupt = true;
+                            break;
                         }
+                        if(*val)
+                        {
+                            if(!strcmp(name, "maptitle")) copystring(d.title, val);
+                            else if(!strcmp(name, "mapauthor")) copystring(d.author, val);
+                            else if(!strcmp(name, "mapdesc")) copystring(d.desc, val);
+                        }
+                        delete[] val;
                         break;
                     }
                     default: break;
                 }
+                if(corrupt) break;
             }
+        }
+        if(corrupt)
+        {
+            conoutf(colourred, "Error loading %s: malformatted variables", d.fileext);
+            delete f;
+            mapcinfos.pop();
+            failmapcs.add(newstring(fname));
+            return -1;
         }
         if(!server::canload(d.maphdr.gameid)) d.samegame = false;
     }
     else
     {
-        conoutf(colourred, "Error loading %s: Invalid header (%s)", d.fileext, d.maphdr.head);
+        conoutf(colourred, "Error loading %s: Invalid header (%.4s)", d.fileext, d.maphdr.head);
         delete f;
         mapcinfos.pop();
         failmapcs.add(newstring(fname));
@@ -1892,6 +2343,16 @@ char *mapctitle(const char *s)
     return mapctitlestr;
 }
 ICOMMAND(0, getmaptitle, "s", (char *s), result(mapctitle(s)));
+
+// 0 when we don't have the map
+int mapccrc(const char *s)
+{
+    int num = scanmapc(s);
+    if(!mapcinfos.inrange(num)) return 0;
+    mapcinfo &d = mapcinfos[num];
+    if(!d.hascrc) { d.crc = crcfile(d.fileext); d.hascrc = true; }
+    return d.crc;
+}
 
 char *mapcauthor(const char *s)
 {

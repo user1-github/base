@@ -1,3 +1,5 @@
+struct mdlrecord;
+
 enum { MDL_MD2 = 0, MDL_MD3, MDL_MD5, MDL_OBJ, MDL_SMD, MDL_IQM, NUMMODELTYPES };
 enum { MDL_BLEND_TEST = 0, MDL_BLEND_ALPHA };
 
@@ -14,18 +16,24 @@ struct model
 {
     char *name;
     float spinyaw, spinpitch, spinroll, offsetyaw, offsetpitch, offsetroll;
-    bool shadow, alphashadow, depthoffset;
+    bool shadow, alphashadow;
     float wind, scale;
-    vec translate;
+    vec translate, windback;
     BIH *bih;
     vec bbcenter, bbradius, bbextend, collidecenter, collideradius;
     float rejectradius, height, collidexyradius, collideheight;
     char *collidemodel;
     int collide, batch;
+    int shadowgroup, shadowgroupgen; // where a light's shadow lists its instances, while shadowgroupgen is current
+    int shadowinfo; // what lights' gathering asks of it, worked out the first time, or -1
     vector<parenttag> parenttags;
     model *parentlod;
 
-    model(const char *name) : name(name ? newstring(name) : NULL), spinyaw(0), spinpitch(0), spinroll(0), offsetyaw(0), offsetpitch(0), offsetroll(0), shadow(true), alphashadow(true), depthoffset(false), wind(0.0f), scale(1.0f), translate(0, 0, 0), bih(0), bbcenter(0, 0, 0), bbradius(-1, -1, -1), bbextend(0, 0, 0), collidecenter(0, 0, 0), collideradius(-1, -1, -1), rejectradius(-1), height(0.9f), collidexyradius(0), collideheight(0), collidemodel(NULL), collide(COLLIDE_OBB), batch(-1), parentlod(NULL) {}
+    model(const char *name) : name(name ? newstring(name) : NULL), spinyaw(0), spinpitch(0), spinroll(0), offsetyaw(0), offsetpitch(0), offsetroll(0),
+        shadow(true), alphashadow(true),
+        wind(0.0f), scale(1.0f), translate(0, 0, 0), windback(0, 0, 0), bih(0),
+            bbcenter(0, 0, 0), bbradius(-1, -1, -1), bbextend(0, 0, 0), collidecenter(0, 0, 0), collideradius(-1, -1, -1), rejectradius(-1),
+                height(0.9f), collidexyradius(0), collideheight(0), collidemodel(NULL), collide(COLLIDE_OBB), batch(-1), shadowgroup(-1), shadowgroupgen(-1), shadowinfo(-1), parentlod(NULL) {}
     virtual ~model() { DELETEA(name); DELETEP(bih); }
     virtual void calcbb(vec &center, vec &radius) = 0;
     virtual void calctransform(matrix4x3 &m) = 0;
@@ -36,11 +44,16 @@ struct model
     virtual BIH *setBIH() { return NULL; }
     virtual bool envmapped() const { return false; }
     virtual bool skeletal() const { return false; }
+    virtual bool instanceable() const { return false; } // its instances differ only in what their records hold, so they can share draws
     virtual bool animated() const
     {
         if(spinyaw || spinpitch || spinroll || wind) return true;
         return false;
     }
+    virtual bool windonly() const { return wind && !spinyaw && !spinpitch && !spinroll; } // the wind is all that moves it
+    bool spins() const { return spinyaw || spinpitch || spinroll; } // it turns with the time by itself
+    virtual void *animkey() { return this; } // what a dynent's animation blending belongs to, shared by detail levels with one skeleton
+    virtual int animlength(int anim, dynent *d = NULL, int basetime = 0) const { return 0; }
     virtual bool pitched() const { return true; }
     virtual bool alphatested() const { return false; }
     virtual bool alphablended() const { return false; }
@@ -57,7 +70,7 @@ struct model
     virtual void setblendmode(int mode) {}
     virtual void setfullbright(float fullbright) {}
     virtual void setcullface(int cullface) {}
-    virtual void setcullhalo(bool cullhalo) {}
+    virtual void setcullaura(bool cullaura) {}
     virtual void setcolor(const vec &color) {}
     virtual void setmaterial(int material1, int material2, int material3, float split) {}
     virtual void setmixer(int) {}
@@ -70,6 +83,9 @@ struct model
 
     virtual void startrender() {}
     virtual void endrender() {}
+    virtual void collectinstance(int anim, modelstate *state, dynent *d) {}
+    virtual void drawinstances(int anim, modelstate *state, dynent *d, int n, GLuint envmap) {}
+    virtual void patchwind(mdlrecord &r, const entmodelstate *state, dynent *d) {}
 
     void boundbox(vec &center, vec &radius)
     {
@@ -117,9 +133,10 @@ struct model
         return center.z+radius.z;
     }
 
-    virtual void addlod(const char *str, float dist) {}
-    virtual const char *bestlod(float sqdist = 0, float sqoff = 0) { return NULL; }
-    virtual const char *lowestlod() { return NULL; }
+    virtual void addlod(const char *str, float pixels, float dist) {}
+    virtual model *bestlod(float sqpixels, int shift) { return NULL; }
+    virtual void loadlods(bool msg) {}
+    virtual void forgetlod(model *m) {}
     virtual bool haslod() const { return false; }
 };
 

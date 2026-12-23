@@ -64,11 +64,12 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
+find_package(Threads REQUIRED)
 
 add_subdirectory(enet EXCLUDE_FROM_ALL)
 
 set(VERSION_DEFINES VERSION_BUILD=${PLATFORM_BUILD} VERSION_BRANCH="${PLATFORM_BRANCH}" VERSION_REVISION="${PLATFORM_REVISION}")
-set(GAME_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} shared engine game enet/include support)
+set(GAME_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} shared engine master game enet/include support)
 
 if(WANT_STEAM)
     find_library(STEAM_API steam_api PATHS ${BINDIR} NO_DEFAULT_PATH REQUIRED)
@@ -76,10 +77,15 @@ if(WANT_STEAM)
     list(APPEND GAME_INCLUDES steam)
 endif()
 
-add_library(jsmn OBJECT support/jsmn.c)
-target_compile_options(jsmn PRIVATE -w)
+set(GAME_LIBS enet PkgConfig::ZLIB Threads::Threads)
+# the Makefile builds these at -O2 without -ffast-math
+file(GLOB TLS_SOURCES CONFIGURE_DEPENDS support/mbedtls/library/*.c)
+add_library(mbedtls STATIC ${TLS_SOURCES})
+target_compile_options(mbedtls PRIVATE -O2)
+target_include_directories(mbedtls PUBLIC support/mbedtls/include PRIVATE support/mbedtls/library)
+list(APPEND GAME_LIBS mbedtls)
 
-file(GLOB CLIENT_SOURCES CONFIGURE_DEPENDS engine/*.cpp game/*.cpp shared/*.cpp)
+file(GLOB CLIENT_SOURCES CONFIGURE_DEPENDS engine/*.cpp master/*.cpp game/*.cpp shared/*.cpp)
 list(REMOVE_ITEM CLIENT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/shared/genkey.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/shared/pch.cpp
@@ -96,25 +102,43 @@ set(SERVER_SOURCES
     engine/cdpi.cpp
     engine/command.cpp
     engine/http.cpp
+    engine/htmlpage.cpp
+    engine/httpnet.cpp
+    engine/json.cpp
     engine/irc.cpp
-    engine/master.cpp
     engine/server.cpp
+    master/accounts.cpp
+    master/admin.cpp
+    master/files.cpp
+    master/link.cpp
+    master/mail.cpp
+    master/master.cpp
+    master/queue.cpp
+    master/relay.cpp
+    master/shield.cpp
+    master/signin.cpp
     game/server.cpp
 )
 
 set(TARGETS redeclipse_server genkey tessfont)
 
 if(BUILD_CLIENT)
+    # the movie codecs (opus, libvpx, SVT-AV1) aren't linked, engine/movie.cpp loads them when recording with the headers in support/
     if(APPLE)
         pkg_check_modules(CLIENT_DEPS REQUIRED IMPORTED_TARGET sdl2 SDL2_image openal sndfile)
     else()
-        pkg_check_modules(CLIENT_DEPS REQUIRED IMPORTED_TARGET x11 sdl2 SDL2_image openal sndfile gl)
+        pkg_check_modules(CLIENT_DEPS REQUIRED IMPORTED_TARGET sdl2 SDL2_image openal sndfile gl)
     endif()
 
-    add_executable(redeclipse ${CLIENT_SOURCES} $<TARGET_OBJECTS:jsmn> $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/tests/slotmanager.cpp>)
+    # always compiled since Xcode can't vary sources by config, only called from main.cpp in debug builds
+    # md4c parses the docs' Markdown, the Makefile builds it at -O2 without -ffast-math
+    add_library(md4c STATIC support/md4c/md4c.c support/md4c/entity.c)
+    target_compile_options(md4c PRIVATE -O2)
+
+    add_executable(redeclipse ${CLIENT_SOURCES} tests/slotmanager.cpp)
     target_compile_definitions(redeclipse PRIVATE ${VERSION_DEFINES})
     target_include_directories(redeclipse PRIVATE ${GAME_INCLUDES})
-    target_link_libraries(redeclipse PRIVATE enet PkgConfig::CLIENT_DEPS PkgConfig::ZLIB)
+    target_link_libraries(redeclipse PRIVATE ${GAME_LIBS} md4c PkgConfig::CLIENT_DEPS)
 
     if(APPLE)
         target_compile_definitions(redeclipse PRIVATE GL_SILENCE_DEPRECATION)
@@ -135,10 +159,10 @@ if(BUILD_CLIENT)
     list(PREPEND TARGETS redeclipse)
 endif()
 
-add_executable(redeclipse_server ${SERVER_SOURCES} $<TARGET_OBJECTS:jsmn>)
+add_executable(redeclipse_server ${SERVER_SOURCES})
 target_compile_definitions(redeclipse_server PRIVATE STANDALONE ${VERSION_DEFINES})
 target_include_directories(redeclipse_server PRIVATE ${GAME_INCLUDES})
-target_link_libraries(redeclipse_server PRIVATE enet PkgConfig::ZLIB)
+target_link_libraries(redeclipse_server PRIVATE ${GAME_LIBS})
 if(WANT_STEAM)
     target_link_libraries(redeclipse_server PRIVATE ${STEAM_API})
 endif()

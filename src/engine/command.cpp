@@ -5,10 +5,14 @@
 #define ENUM_DEFINE
 #include "engine.h"
 
-hashnameset<ident> idents; // contains ALL vars/commands/aliases
+hashnameset<ident> idents(1<<16); // contains ALL vars/commands/aliases, sized so chains stay short
 vector<ident *> identmap;
 ident *dummyident = NULL;
 int identflags = 0;
+
+#ifdef CSPERF
+csperfstate csperf;
+#endif
 
 #ifdef STANDALONE // macro workaround
 bool consolerun = false;
@@ -109,6 +113,7 @@ static inline void cleancode(ident &id)
 {
     if(id.code)
     {
+        CSPERFINC(aliasdiscard);
         id.code[0] -= 0x100;
         if(int(id.code[0]) < 0x100) delete[] id.code;
         id.code = NULL;
@@ -133,7 +138,7 @@ struct lockstr
 
 static inline void freeidentstr(const char *s)
 {
-    for(lockstr *cur = lockedstrings; cur; cur = cur->next) if(cur->s == s)
+    for(lockstr *cur = lockedstrings; cur; cur = cur->next) if(CSPERFINC(lockwalk), cur->s == s)
     {
         cur->deleted = true;
         return;
@@ -177,7 +182,7 @@ void clearoverride(ident &i)
             }
             cleancode(i);
             i.valtype = VAL_STR;
-            i.val.s = newstring(i.def.s);
+            i.val.s = newstring(""); // aliases have no default, def belongs to variables
             break;
         case ID_VAR:
             *i.storage.i = i.def.i;
@@ -189,7 +194,7 @@ void clearoverride(ident &i)
             break;
         case ID_SVAR:
             freeidentstr(*i.storage.s);
-            *i.storage.s = i.def.s;
+            *i.storage.s = newstring(i.def.s);
             i.changed();
             break;
     }
@@ -211,6 +216,8 @@ static inline ident *addident(const ident &id)
         identinits->add(id);
         return NULL;
     }
+    // a second builtin of a name would be silently dropped, leaving whichever came first in static init order
+    if(idents.access(id.name)) fatal("Ident %s registered twice", id.name);
     ident &def = idents.access(id.name, id);
     def.index = identmap.length();
     return identmap.add(&def);
@@ -234,32 +241,153 @@ static bool initidents()
 }
 UNUSED static bool forceinitidents = initidents();
 
-static const char *sourcefile = NULL, *sourcestr = NULL;
+// positions for the script trace: compiled code from a known file keeps a table of where each statement came from after
+// its final CODE_EXIT, read only when an error is printed, so running code never looks at it
+#define LINETABLE_MAGIC 0x4C494E45U // "LINE"
+#define CODE_LINES RET_INT // marks a CODE_START whose code has a table
 
-static const char *debugline(const char *p, const char *fmt)
+static vector<char *> scriptsources; // file names positions refer to, by index
+static hashtable<const char *, int> scriptsourceids;
+
+static int scriptsource(const char *name)
 {
-    if(!sourcestr) return fmt;
-    int num = 1;
-    const char *line = sourcestr;
-    for(;;)
-    {
-        const char *end = strchr(line, '\n');
-        if(!end) end = line + strlen(line);
-        if(p >= line && p <= end)
-        {
-            static bigstring buf;
-            char color[] = { '\0', '\0', '\0' };
-            if(fmt[0] == '\f') { memcpy(color, fmt, 2); fmt += strlen(color); }
-            if(sourcefile) formatstring(buf, "%s%s:%d: %s", color, sourcefile, num, fmt);
-            else formatstring(buf, "%s%d: %s", color, num, fmt);
-            return buf;
-        }
-        if(!*end) break;
-        line = end + 1;
-        num++;
-    }
-    return fmt;
+    int *found = scriptsourceids.access(name);
+    if(found) return *found;
+    char *s = newstring(name);
+    scriptsourceids[s] = scriptsources.length();
+    scriptsources.add(s);
+    return scriptsources.length()-1;
 }
+
+// the text being compiled when it came from a known place: lines are counted from its start
+static struct compilesource
+{
+    const char *str, *end, *cur;
+    int src, line, curline;
+} *compilesrc = NULL;
+
+static int sourceline(const char *p)
+{
+    compilesource &cs = *compilesrc;
+    if(p < cs.cur) { cs.cur = cs.str; cs.curline = cs.line; }
+    while(cs.cur < p)
+    {
+        const char *nl = (const char *)memchr(cs.cur, '\n', p - cs.cur);
+        if(!nl) { cs.cur = p; break; }
+        cs.curline++;
+        cs.cur = nl + 1;
+    }
+    return cs.curline;
+}
+
+static inline bool insource(const char *p) { return compilesrc && p >= compilesrc->str && p <= compilesrc->end; }
+
+struct linerec { uint start, end, line; };
+static vector<linerec> linerecs; // collected while compiling, appended to the code at the end
+
+static inline void addlinerec(int start, int end, int line)
+{
+    linerec &r = linerecs.add();
+    r.start = start;
+    r.end = end;
+    r.line = line;
+}
+
+// the code running at each level of runcode, and the last command or assignment it reached
+struct runframe
+{
+    const uint *entry, *pc;
+    runframe *prev;
+};
+static runframe *curframe = NULL;
+
+// the start of the compiled code a frame runs, found from how it was entered
+static const uint *framechunk(const runframe *f)
+{
+    for(; f; f = f->prev)
+    {
+        const uint *e = f->entry;
+        if((*e&CODE_OP_MASK) == CODE_START) return e;
+        switch(e[-1]&CODE_OP_MASK)
+        {
+            case CODE_START: return e-1;
+            case CODE_OFFSET: return e - int(e[-1]>>8);
+        }
+        // entered from inside its own code (CODE_ENTER, CODE_LOCAL and the like), so it is in its caller's
+    }
+    return NULL;
+}
+
+static const uint *skipcode(const uint *code, tagval &result);
+
+static const uint *linetable(const uint *chunk)
+{
+    if(!chunk || (chunk[0]&0xFF) != (CODE_START|CODE_LINES)) return NULL;
+    const uint *table = skipcode(chunk+1, noret);
+    return table[0] == LINETABLE_MAGIC ? table : NULL;
+}
+
+// the innermost statement or block holding an offset into the code: records are sorted by start, outer ones first;
+// hint, when given, is where the last search ended, as a file loading defines things in order
+static int findline(const uint *table, uint offset, int *hint = NULL)
+{
+    const linerec *recs = (const linerec *)&table[3];
+    int num = int(table[2]), lo = 0, hi = num; // before lo starts at or before offset, from hi on starts after it
+    if(hint && *hint >= 0 && *hint < num && recs[*hint].start <= offset)
+    {   // a few records on from the last search, before halving what is left
+        lo = *hint + 1;
+        for(int steps = 0; steps < 8 && lo < num && recs[lo].start <= offset; steps++) lo++;
+        if(lo >= num || recs[lo].start > offset) hi = lo;
+    }
+    while(lo < hi)
+    {
+        int mid = (lo + hi)/2;
+        if(recs[mid].start <= offset) lo = mid + 1;
+        else hi = mid;
+    }
+    if(hint) *hint = lo - 1;
+    for(int i = lo-1; i >= 0; i--) if(recs[i].end > offset) return recs[i].line;
+    return 0;
+}
+
+// the nearest position known for the code running now, walking out to whoever called it
+static bool runposition(int &src, int &line)
+{
+    for(const runframe *f = curframe; f; f = f->prev)
+    {
+        const uint *chunk = framechunk(f), *table = linetable(chunk);
+        if(!table) continue;
+        line = findline(table, uint(f->pc - 1 - chunk));
+        if(!line) continue;
+        src = int(table[1]);
+        return true;
+    }
+    return false;
+}
+
+// the file being loaded, whose definitions remember where they were made
+static struct loadsource
+{
+    const uint *chunk, *table;
+    int hint; // where the last definition's search ended
+} *curload = NULL;
+
+static bool loaddefinition(const char *str, int &src, int &line)
+{
+    if(!curload->table || framechunk(curframe) != curload->chunk) return false;
+    const uint *chunk = curload->chunk, *table = curload->table;
+    uint offset;
+    // a block the file gave as a string argument is still inside its compiled code, so it is found exactly
+    const uchar *bytes = (const uchar *)str, *base = (const uchar *)chunk;
+    if(bytes && bytes > base && bytes < (const uchar *)table) offset = uint((bytes - base)/sizeof(uint)) - 1;
+    else offset = uint(curframe->pc - 1 - chunk);
+    line = findline(table, offset, &curload->hint);
+    if(!line) return false;
+    src = int(table[1]);
+    return true;
+}
+
+static inline bool definedat(const char *str, int &src, int &line) { return curload && loaddefinition(str, src, line); }
 
 static struct identlink
 {
@@ -285,7 +413,153 @@ static void debugalias()
     }
 }
 
+const scriptorigin *curscriptorigin = NULL;
+
+VAR(IDF_PERSIST, dbgscript, 0, 1, 2); // the script trace after an error: 0 off, 1 on one line, 2 with the aliases on their own lines
+
+static void describeorigin(bigstring &buf, const scriptorigin *o)
+{
+    switch(o->type)
+    {
+        case SCRIPT_FILE: concformatstring(buf, "loading %s", o->name); break;
+        case SCRIPT_UI: concformatstring(buf, "%s%s%s", o->name ? o->name : "ui", o->action ? " " : "", o->action ? o->action : ""); break;
+        case SCRIPT_BIND: concformatstring(buf, "bind %s", o->name); break;
+        case SCRIPT_TIMER:
+            concatstring(buf, "timer");
+            if(o->from) { concatstring(buf, ", from "); describeorigin(buf, o->from); }
+            break;
+        case SCRIPT_CONSOLE: concatstring(buf, "console"); break;
+        case SCRIPT_EVENT: concformatstring(buf, "event %s", o->name); break;
+        case SCRIPT_MAP: concformatstring(buf, "map %s", o->name); break;
+        case SCRIPT_WEB: concformatstring(buf, "web %s%s%s", o->action, o->name ? " " : "", o->name ? o->name : ""); break;
+        case SCRIPT_REMOTE: concformatstring(buf, "server command %s%s%s", o->name, o->action ? " from " : "", o->action ? o->action : ""); break;
+        case SCRIPT_STARTUP: concatstring(buf, "command line"); break;
+    }
+}
+
+// pos: where the error is when that is known already, as it is for parse errors
+static void buildtrace(bigstring &buf, int possrc = -1, int posline = 0)
+{
+    buf[0] = '\0';
+    bigstring origin = "", chain = "", pos = "";
+    if(curscriptorigin) describeorigin(origin, curscriptorigin);
+    int src = possrc, line = posline;
+    if((line > 0 || runposition(src, line)) && scriptsources.inrange(src)) formatstring(pos, "%s:%d", scriptsources[src], line);
+    else for(identlink *l = aliasstack; l != &noalias; l = l->next) if(l->id->defline > 0 && !l->id->stack && scriptsources.inrange(l->id->defsrc))
+    { // without dbgscriptlines, the innermost alias a file defined says where
+        formatstring(pos, "defined at %s:%d", scriptsources[l->id->defsrc], l->id->defline);
+        src = -1;
+        break;
+    }
+    if(dbgscript == 1 && dbgalias)
+    {
+        // innermost first in the list, printed outermost first; past dbgalias keep the outermost and the innermost ones
+        static vector<ident *> links;
+        links.setsize(0);
+        for(identlink *l = aliasstack; l != &noalias; l = l->next) links.add(l->id);
+        int total = links.length();
+        loopvrev(links)
+        {
+            if(total > dbgalias && i != total-1 && i > dbgalias-2)
+            {
+                if(i == total-2) concatstring(chain, " > ..");
+                continue;
+            }
+            if(chain[0]) concatstring(chain, " > ");
+            concatstring(chain, links[i]->name);
+        }
+    }
+    if(chain[0])
+    {
+        concatstring(buf, "  in ");
+        if(origin[0]) concformatstring(buf, "%s > ", origin);
+        concatstring(buf, chain);
+        if(pos[0]) concformatstring(buf, " (%s)", pos);
+    }
+    else if(pos[0] && src < 0)
+    {
+        concformatstring(buf, "  %s%s", origin[0] ? "in " : "", origin);
+        concformatstring(buf, origin[0] ? " (%s)" : "%s", pos);
+    }
+    else if(pos[0])
+    {
+        concformatstring(buf, "  at %s", pos);
+        // loading the file the position is in says nothing more
+        bool samefile = curscriptorigin && curscriptorigin->type == SCRIPT_FILE && curscriptorigin->name && !strcmp(curscriptorigin->name, scriptsources[src]);
+        if(origin[0] && !samefile) concformatstring(buf, " (%s)", origin);
+    }
+    else if(origin[0]) concformatstring(buf, "  in %s", origin);
+}
+
+static int rundepth = 0;
+
+// a script error and its trace are printed once while they keep repeating, watching several at once so errors that take
+// turns are caught too; a second after it was printed, an error's count follows and it is forgotten, to print in full again
+#define SCRIPTREPEATMILLIS 1000
+#define SCRIPTREPEATS 16
+struct scriptrepeat
+{
+    char *key; // the error, a newline and its trace
+    uint hash;
+    int msglen, repeats, millis;
+};
+static struct scripterrors
+{
+    vector<scriptrepeat> recent;
+    bigstring lasttrace;
+    bool printing;
+} scripterrs;
+
+static void flushrepeat(int i)
+{
+    scriptrepeat &r = scripterrs.recent[i];
+    if(r.repeats)
+    {
+        conoutf(colourgrey, "%.*s (repeated %d %s)", r.msglen, r.key, r.repeats, r.repeats != 1 ? "times" : "time");
+        scripterrs.lasttrace[0] = '\0'; // what comes next is printed in full again
+    }
+    delete[] r.key;
+    scripterrs.recent.remove(i);
+}
+
+void flushscripterrors()
+{
+    loopv(scripterrs.recent) if(totalmillis - scripterrs.recent[i].millis >= SCRIPTREPEATMILLIS) flushrepeat(i--);
+}
+
 static int nodebug = 0;
+
+// a command printing several errors in a row gets its trace once: same: leave out a trace the last error already had
+static void scripterror(const char *msg, bool same = false, int colour = -1, int possrc = -1, int posline = 0)
+{
+    if(colour < 0) colour = colourred;
+    bigstring tracebuf = "";
+    if(dbgscript) buildtrace(tracebuf, possrc, posline);
+    bigstring key; // repeats are matched by the whole trace, before it is left out as the same as the last one
+    formatstring(key, "%s\n%s", msg, tracebuf);
+    uint hash = hthash(key);
+    loopv(scripterrs.recent) if(scripterrs.recent[i].hash == hash && !strcmp(scripterrs.recent[i].key, key))
+    {
+        scripterrs.recent[i].repeats++;
+        return;
+    }
+    bool trace = !same || strcmp(tracebuf, scripterrs.lasttrace);
+    if(!trace) tracebuf[0] = '\0';
+    scripterrs.printing = true;
+    if(scripterrs.recent.length() >= SCRIPTREPEATS) flushrepeat(0);
+    scriptrepeat &r = scripterrs.recent.add();
+    r.key = newstring(key);
+    r.hash = hash;
+    r.msglen = int(strlen(msg));
+    r.repeats = 0;
+    r.millis = totalmillis;
+    conoutf(colour, "%s", msg);
+    if(tracebuf[0]) conoutf(colour, "%s", tracebuf);
+    if(trace && dbgscript >= 2) debugalias();
+    if(trace) copystring(scripterrs.lasttrace, tracebuf);
+    scripterrs.printing = false;
+}
+
 
 static void debugcode(const char *fmt, ...) PRINTFARGS(1, 2);
 
@@ -294,9 +568,7 @@ static void debugcode(const char *fmt, ...)
     if(nodebug) return;
 
     defvformatbigstring(msg, fmt, fmt);
-    conoutf(colourred, "%s", msg);
-
-    debugalias();
+    scripterror(msg);
 }
 
 static void debugcodeline(const char *p, const char *fmt, ...) PRINTFARGS(2, 3);
@@ -305,13 +577,14 @@ static void debugcodeline(const char *p, const char *fmt, ...)
 {
     if(nodebug) return;
 
-    defvformatbigstring(msg, fmt, debugline(p, fmt));
-    conoutf(colourred, "%s", msg);
-
-    debugalias();
+    defvformatbigstring(msg, fmt, fmt);
+    // the trace names the file and line, as it does for every other error
+    int src = -1, line = 0;
+    if(insource(p) && compilesrc->src >= 0) { src = compilesrc->src; line = sourceline(p); }
+    scripterror(msg, false, -1, src, line);
 }
 
-ICOMMAND(0, nodebug, "e", (uint *body), { nodebug++; executeret(body, *commandret); nodebug--; });
+ICOMMAND(IDF_SAFE, nodebug, "e", (uint *body), { nodebug++; executeret(body, *commandret); nodebug--; });
 
 void addident(ident *id)
 {
@@ -391,7 +664,7 @@ static inline void redoarg(ident &id, const identstack &stack)
             redoarg(*identmap[i], argstack[i]); \
     }
 
-ICOMMAND(0, push, "rTe", (ident *id, tagval *v, uint *code),
+ICOMMAND(IDF_SAFE, push, "rTe", (ident *id, tagval *v, uint *code),
 {
     if(id->type != ID_ALIAS || id->index < MAXARGS) return;
     identstack stack;
@@ -416,7 +689,7 @@ static inline void popalias(ident &id)
     if(id.type == ID_ALIAS && id.index >= MAXARGS) poparg(id);
 }
 
-KEYWORD(0, local, ID_LOCAL);
+KEYWORD(IDF_SAFE, local, ID_LOCAL);
 
 static inline bool checknumber(const char *s)
 {
@@ -536,21 +809,26 @@ static inline void setarg(ident &id, tagval &v)
 
 static inline void setalias(ident &id, tagval &v, bool mapdef, bool quiet = false)
 {
-    if(mapdef && !(id.flags&IDF_LOCAL) && !(id.flags&IDF_MAP) && !(id.flags&IDF_UNKNOWN))
+    // a local is whatever a local statement is hiding now, as well as a name first seen in one (IDF_LOCAL)
+    bool local = id.stack || id.flags&IDF_LOCAL;
+    if(mapdef && !local && !(id.flags&IDF_MAP) && !(id.flags&IDF_UNKNOWN))
     {
         debugcode("Cannot redefine %s as a map alias (%d [%d])", id.name, id.type, id.flags);
         return;
     }
 #ifndef STANDALONE
-    if(!quiet && !(id.flags&IDF_LOCAL) && !(identflags&IDF_MAP) && !editmode && (mapdef || (id.flags&IDF_MAP && !(id.flags&IDF_REWRITE))))
+    if(!quiet && !local && !(identflags&IDF_MAP) && !editmode && (mapdef || (id.flags&IDF_MAP && !(id.flags&IDF_REWRITE))))
     {
         printeditonly(&id);
         return;
     }
 #endif
+    // a local's value has no definition of its own: the one kept is the hidden alias's, for when the local is popped
+    if(!id.stack && !definedat(v.type == VAL_MACRO || v.type == VAL_CSTR ? v.s : NULL, id.defsrc, id.defline)) { id.defsrc = -1; id.defline = 0; }
     if(id.valtype == VAL_STR) freeidentstr(id.val.s);
     id.setval(v);
     cleancode(id);
+    if(id.stack) return; // the flags are the hidden alias's, so Map script setting a local doesn't make it a map alias
 
     int oldflags = id.flags;
     id.flags = 0;
@@ -562,7 +840,8 @@ static inline void setalias(ident &id, tagval &v, bool mapdef, bool quiet = fals
         if(mapdef || oldflags&IDF_MAP) id.flags |= IDF_MAP;
         id.flags |= oldflags&IDF_PERSIST;
 #ifndef STANDALONE
-        client::editvar(&id, !(identflags&IDF_MAP));
+        // map meta is this player's own, such as the editor's version, and never sent, even to an alias the map made plain
+        if(!quiet) client::editvar(&id, !(identflags&IDF_MAP));
 #endif
         if(consolevars >= (consolerun ? 1 : 2)) printvar(&id);
     }
@@ -620,7 +899,11 @@ static void setalias(const char *name, tagval &v, bool mapdef, bool quiet = fals
         if(mapdef) extraflags |= IDF_MAP;
         if(quiet) extraflags |= IDF_META;
 
+        int src = -1, line = 0;
+        if(!definedat(v.type == VAL_MACRO || v.type == VAL_CSTR ? v.s : NULL, src, line)) { src = -1; line = 0; }
         id = addident(ident(ID_ALIAS, newstring(name), v, identflags|extraflags, 0));
+        id->defsrc = src;
+        id->defline = line;
 #ifndef STANDALONE
         client::editvar(id, !(identflags&IDF_MAP));
 #endif
@@ -639,7 +922,7 @@ void alias(const char *name, tagval &v, bool mapdef, bool quiet)
     setalias(name, v, mapdef, quiet);
 }
 
-ICOMMAND(0, alias, "sT", (const char *name, tagval *v),
+ICOMMAND(IDF_SAFE, alias, "sT", (const char *name, tagval *v),
 {
     setalias(name, *v, (identflags&IDF_MAP)!=0);
     v->type = VAL_NULL;
@@ -649,23 +932,24 @@ void mapalias(const char *name, const char *action)
 {
     alias(name, action, true);
 }
-COMMAND(0, mapalias, "ss");
-ICOMMAND(0, worldalias, "ss", (char *name, char *action), mapalias(name, action)); // backwards-comaptibility
+COMMAND(IDF_SAFE, mapalias, "ss");
+ICOMMAND(IDF_SAFE, worldalias, "ss", (char *name, char *action), mapalias(name, action)); // backwards-comaptibility
 
 void mapmeta(const char *name, const char *action)
 {
     alias(name, action, true, true);
 }
-COMMAND(0, mapmeta, "ss");
-ICOMMAND(0, worldmeta, "ss", (char *name, char *action), mapmeta(name, action)); // backwards-comaptibility
+COMMAND(IDF_SAFE, mapmeta, "ss");
+ICOMMAND(IDF_SAFE, worldmeta, "ss", (char *name, char *action), mapmeta(name, action)); // backwards-comaptibility
 
 void remmapmeta(const char *name)
 {
+    if(identflags&IDF_MAP) return; // Map script may not make its own alias the user's, as that would run it outside the Sandbox
     ident *id = idents.access(name);
     if(id && (id->flags & (IDF_META | IDF_MAP)) == (IDF_META | IDF_MAP))
         id->flags &= ~(IDF_META | IDF_MAP);
 }
-COMMAND(0, remmapmeta, "s");
+COMMAND(IDF_SAFE, remmapmeta, "s");
 
 void loadalias(const char *name, const char *fname, int *mapdef)
 {
@@ -705,7 +989,11 @@ char *svariable(const char *name, const char *cur, char **storage, identfun fun,
 
 #define GETVAR(id, vartype, name, retval) \
     ident *id = idents.access(name); \
-    if(!id || id->type!=vartype) return retval;
+    if(!id || id->type!=vartype) \
+    { \
+        conoutf(colourred, "Cannot set %s: %s %s variable", name, id ? "not" : "no such", vartype == ID_VAR ? "integer" : (vartype == ID_FVAR ? "float" : "string")); \
+        return retval; \
+    }
 
 int clampvar(ident *id, int val, int minval, int maxval, bool msg)
 {
@@ -894,6 +1182,83 @@ void setvarflag(const char *s, const char *v, int flag, const char *msg, bool al
 ICOMMAND(0, setcomplete, "ss", (char *s, char *t), setvarflag(s, t, IDF_COMPLETE, "complete", false));
 ICOMMAND(0, setpersist, "ss", (char *s, char *t), setvarflag(s, t, IDF_PERSIST, "persist", true));
 
+// the order descriptions are set in, and the sections of the variables pages they go under:
+// a level 0 section is a page, and a level 1 section a heading on the page it was first named under
+struct descstate
+{
+    vector<char *> sections, abouts;
+    vector<int> levels, parents, order, ordersections;
+    int cursection, curpage;
+
+    descstate() : cursection(-1), curpage(-1) {}
+} descs;
+
+void descsection(const char *name, int level, const char *about)
+{
+    loopv(descs.sections) if(!strcmp(descs.sections[i], name))
+    {
+        descs.cursection = i;
+        if(!descs.levels[i]) descs.curpage = i;
+        if(about && *about && !*descs.abouts[i]) { delete[] descs.abouts[i]; descs.abouts[i] = newstring(about); }
+        return;
+    }
+    level = descs.curpage >= 0 ? clamp(level, 0, 1) : 0;
+    descs.sections.add(newstring(name));
+    descs.abouts.add(newstring(about ? about : ""));
+    descs.levels.add(level);
+    descs.parents.add(level ? descs.curpage : -1);
+    descs.cursection = descs.sections.length()-1;
+    if(!level) descs.curpage = descs.cursection;
+}
+ICOMMAND(0, descsection, "sis", (char *s, int *l, char *a), descsection(s, *l, a));
+
+int numdescsections() { return descs.sections.length(); }
+const char *getdescsection(int n, int &level, int &parent, const char *&about)
+{
+    if(!descs.sections.inrange(n)) { level = 0; parent = -1; about = ""; return ""; }
+    level = descs.levels[n];
+    parent = descs.parents[n];
+    about = descs.abouts[n];
+    return descs.sections[n];
+}
+
+int numdescs() { return descs.order.length(); }
+ident *getdesc(int n, int &section)
+{
+    if(!descs.order.inrange(n)) { section = -1; return NULL; }
+    section = descs.ordersections[n];
+    return identmap.inrange(descs.order[n]) ? identmap[descs.order[n]] : NULL;
+}
+
+// the other ident of a Variant variable: name##alt for the Default one, the name without "alt" for the Alternate one
+ident *variantsibling(ident *id)
+{
+    if(!id || !(id->flags&(IDF_VARIANT|IDF_VARIANTALT))) return NULL;
+    string name;
+    if(id->flags&IDF_VARIANTALT)
+    {
+        int len = strlen(id->name) - 3;
+        if(len <= 0) return NULL;
+        copystring(name, id->name, len+1);
+    }
+    else formatstring(name, "%salt", id->name);
+    ident *sib = idents.access(name);
+    return sib && sib->type == id->type && sib->flags&(id->flags&IDF_VARIANT ? IDF_VARIANTALT : IDF_VARIANT) ? sib : NULL;
+}
+
+static void setidentdesc(ident *id, const char *v, const char *f)
+{
+    if(!id->desc && v && *v)
+    {
+        descs.order.add(id->index);
+        descs.ordersections.add(descs.cursection);
+    }
+    DELETEA(id->desc);
+    if(v && *v) id->desc = newstring(v);
+    id->fields.deletearrays();
+    if(f && *f) explodelist(f, id->fields);
+}
+
 void setvardesc(const char *s, const char *v, const char *f)
 {
     ident *id = idents.access(s);
@@ -902,10 +1267,22 @@ void setvardesc(const char *s, const char *v, const char *f)
         if(verbose) conoutf(colourred, "Adding description of %s failed as it is not available", s);
         return;
     }
-    DELETEA(id->desc);
-    if(v && *v) id->desc = newstring(v);
-    id->fields.deletearrays();
-    if(f && *f) explodelist(f, id->fields);
+    setidentdesc(id, v, f);
+    // a Variant variable is described once, on its Default name, and its Alternate shares it
+    if(id->flags&IDF_VARIANT) if(ident *alt = variantsibling(id))
+    {
+        if(!v || !*v) setidentdesc(alt, v, f);
+        else
+        {
+            static const char suffix[] = " (Alternate)";
+            size_t len = strlen(v);
+            char *altdesc = newstring(len + sizeof(suffix) - 1);
+            memcpy(altdesc, v, len);
+            memcpy(&altdesc[len], suffix, sizeof(suffix));
+            setidentdesc(alt, altdesc, f);
+            delete[] altdesc;
+        }
+    }
 }
 ICOMMAND(0, setdesc, "sss", (char *s, char *t, char *f), setvardesc(s, t, f));
 
@@ -1096,27 +1473,27 @@ const char *getvarargs(const char *name)
     return id->args;
 }
 
-ICOMMAND(0, getvar, "s", (char *n), intret(getvar(n)));
-ICOMMAND(0, getvartype, "s", (char *n), intret(getvartype(n)));
-ICOMMAND(0, getvarflags, "s", (char *n), intret(getvarflags(n)));
-ICOMMAND(0, getvarlevel, "s", (char *n), intret(getvarlevel(n)));
-ICOMMAND(0, getvarmin, "s", (char *n), intret(getvarmin(n)));
-ICOMMAND(0, getvarmax, "s", (char *n), intret(getvarmax(n)));
-ICOMMAND(0, getfvarmin, "s", (char *s), floatret(getfvarmin(s)));
-ICOMMAND(0, getfvarmax, "s", (char *s), floatret(getfvarmax(s)));
-ICOMMAND(0, getvardef, "si", (char *n, int *b), intret(getvardef(n, *b!=0)));
-ICOMMAND(0, getfvardef, "si", (char *n, int *b), floatret(getfvardef(n, *b!=0)));
-ICOMMAND(0, getsvardef, "si", (char *n, int *b), result(getsvardef(n, *b!=0)));
-ICOMMAND(0, getvardesc, "s", (char *n), result(getvardesc(n)));
-ICOMMAND(0, getvarfields, "sb", (char *n, int *p), getvarfields(n, *p));
-ICOMMAND(0, getvarargs, "s", (char *n), result(getvarargs(n)));
+ICOMMAND(IDF_SAFE, getvar, "s", (char *n), intret(getvar(n)));
+ICOMMAND(IDF_SAFE, getvartype, "s", (char *n), intret(getvartype(n)));
+ICOMMAND(IDF_SAFE, getvarflags, "s", (char *n), intret(getvarflags(n)));
+ICOMMAND(IDF_SAFE, getvarlevel, "s", (char *n), intret(getvarlevel(n)));
+ICOMMAND(IDF_SAFE, getvarmin, "s", (char *n), intret(getvarmin(n)));
+ICOMMAND(IDF_SAFE, getvarmax, "s", (char *n), intret(getvarmax(n)));
+ICOMMAND(IDF_SAFE, getfvarmin, "s", (char *s), floatret(getfvarmin(s)));
+ICOMMAND(IDF_SAFE, getfvarmax, "s", (char *s), floatret(getfvarmax(s)));
+ICOMMAND(IDF_SAFE, getvardef, "si", (char *n, int *b), intret(getvardef(n, *b!=0)));
+ICOMMAND(IDF_SAFE, getfvardef, "si", (char *n, int *b), floatret(getfvardef(n, *b!=0)));
+ICOMMAND(IDF_SAFE, getsvardef, "si", (char *n, int *b), result(getsvardef(n, *b!=0)));
+ICOMMAND(IDF_SAFE, getvardesc, "s", (char *n), result(getvardesc(n)));
+ICOMMAND(IDF_SAFE, getvarfields, "sb", (char *n, int *p), getvarfields(n, *p));
+ICOMMAND(IDF_SAFE, getvarargs, "s", (char *n), result(getvarargs(n)));
 
 VARR(intmin, INT_MIN);
 VARR(intmax, INT_MAX);
 FVARR(pi, PI);
 
 bool identexists(const char *name) { return idents.access(name)!=NULL; }
-ICOMMAND(0, identexists, "s", (char *s), intret(identexists(s) ? 1 : 0));
+ICOMMAND(IDF_SAFE, identexists, "s", (char *s), intret(identexists(s) ? 1 : 0));
 
 ident *getident(const char *name) { return idents.access(name); }
 
@@ -1139,9 +1516,9 @@ const char *getalias(const char *name)
     return i && i->type==ID_ALIAS && (i->index >= MAXARGS || aliasstack->usedargs&(1<<i->index)) ? i->getstr() : "";
 }
 
-ICOMMAND(0, getalias, "s", (char *s), result(getalias(s)));
+ICOMMAND(IDF_SAFE, getalias, "s", (char *s), result(getalias(s)));
 
-ICOMMAND(0, get, "s", (char *name),
+ICOMMAND(IDF_SAFE, get, "s", (char *name),
 {
     ident *i = idents.access(name);
     if(!i) return;
@@ -1169,6 +1546,47 @@ ICOMMAND(0, get, "s", (char *name),
     result("");
 });
 
+// the Sandbox: Map script may only call Safe commands and set World variables or Safe ones, unless the engine lifted it
+#define SANDBOXED(id, safe) ((identflags&(IDF_MAP|IDF_LIFTED)) == IDF_MAP && !((id)->flags&(safe)))
+
+static vector<char *> sandboxdenials;
+
+// what Map script is denied is skipped with an empty result, and said once per name for each map
+void sandboxdeny(const char *name, const char *what)
+{
+    loopv(sandboxdenials) if(!strcmp(sandboxdenials[i], name)) return;
+    sandboxdenials.add(newstring(name));
+    defformatbigstring(msg, "Sandbox: Map script may not %s %s", what, name);
+    scripterror(msg, false, colourorange);
+}
+
+void clearsandboxdenials()
+{
+    sandboxdenials.deletearrays();
+}
+
+sandboxbudget sandboxsteps = { SANDBOX_STEPS, 0, 0, false };
+
+bool sandboxspent() { return sandboxsteps.spent && (identflags&(IDF_MAP|IDF_LIFTED)) == IDF_MAP; }
+
+// as on_update runs every frame, one that never ends would use up its steps every frame, so it is emptied until the map loads again
+void sandboxstop(ident *id)
+{
+    if(!id || id->type != ID_ALIAS || !(id->flags&IDF_MAP)) return;
+    defformatbigstring(msg, "Sandbox: Map script %s used up its steps and won't run again until the map loads", id->name);
+    conoutf(colourorange, "%s", msg);
+    WITHMAP(alias(id->name, "", true, true));
+}
+
+static void sandboxspend()
+{
+    sandboxsteps.used = sandboxsteps.limit;
+    if(sandboxsteps.spent) return;
+    sandboxsteps.spent = true;
+    defformatbigstring(msg, "Sandbox: Map script ran more than %d steps and was stopped", sandboxsteps.limit);
+    scripterror(msg, false, colourorange);
+}
+
 #ifndef STANDALONE
 #define CHECKVAR(argstr) \
     if(!versioning) \
@@ -1178,15 +1596,28 @@ ICOMMAND(0, get, "s", (char *name),
             printeditonly(id); \
             return; \
         } \
+        if(SANDBOXED(id, IDF_MAP|IDF_SAFE)) \
+        { \
+            sandboxdeny(id->name, "set"); \
+            return; \
+        } \
         if(id->flags&IDF_CLIENT) \
         { \
             if((identflags&IDF_MAP) && !(id->flags&IDF_MAP)) \
             { \
-                debugcode("Cannot set variable %s from map config (%d [%d])", id->name, id->type, id->flags); \
+                sandboxdeny(id->name, "set"); \
                 return; \
             } \
             if(client::sendcmd(2, id->name, argstr)) return; \
         } \
+    }
+#else
+// a server has no World variables or editing, but anything it runs in the Sandbox is held to it all the same
+#define CHECKVAR(argstr) \
+    if(SANDBOXED(id, IDF_MAP|IDF_SAFE)) \
+    { \
+        sandboxdeny(id->name, "set"); \
+        return; \
     }
 #endif
 
@@ -1195,9 +1626,7 @@ void setvarchecked(ident *id, int val)
     if(id->flags&IDF_READONLY) printreadonly(id);
     else
     {
-#ifndef STANDALONE
         CHECKVAR(intstr(val))
-#endif
         val = clampvar(id, val, id->minval, id->maxval);
         *id->storage.i = val;
         if(versioning)
@@ -1230,9 +1659,7 @@ void setfvarchecked(ident *id, float val)
     if(id->flags&IDF_READONLY) printreadonly(id);
     else
     {
-#ifndef STANDALONE
         CHECKVAR(floatstr(val))
-#endif
         val = clampfvar(id, val, id->minvalf, id->maxvalf);
         *id->storage.f = val;
         if(versioning)
@@ -1254,9 +1681,7 @@ void setsvarchecked(ident *id, const char *val)
     if(id->flags&IDF_READONLY) printreadonly(id);
     else
     {
-#ifndef STANDALONE
         CHECKVAR(val)
-#endif
         freeidentstr(*id->storage.s);
         *id->storage.s = newstring(val);
         if(versioning)
@@ -1278,7 +1703,7 @@ void setsvarchecked(ident *id, const char *val)
     }
 }
 
-ICOMMAND(0, set, "rT", (ident *id, tagval *v),
+ICOMMAND(IDF_SAFE, set, "rT", (ident *id, tagval *v),
 {
     switch(id->type)
     {
@@ -1357,6 +1782,7 @@ int unescapestring(char *dst, const char *src, const char *end)
             switch(e)
             {
                 case 'n': *dst++ = '\n'; break;
+                case 'r': *dst++ = '\r'; break;
                 case 't': *dst++ = '\t'; break;
                 case 'f': *dst++ = '\f'; break;
                 default: *dst++ = e; break;
@@ -1398,6 +1824,7 @@ static char *conc(vector<char> &buf, tagval *v, int n, bool space, const char *p
 
 char *conc(tagval *v, int n, bool space, const char *prefix, int prefixlen)
 {
+    CSPERFINC(conc);
     static int vlen[MAXARGS*2];
     static char numbuf[3*MAXSTRLEN];
     int len = prefixlen, numlen = 0, i = 0;
@@ -1491,14 +1918,12 @@ static inline char *cutstring(const char *&p)
 
 char *parsetext(const char *&p)
 {
-    p += strspn(p, " \t\r");
+    p += strspn(p, " \t\r\n");
+    if(!*p) return NULL;
     if(*p == '"') return cutstring(p);
-    else
-    {
-        const char *start = p;
-        p += strcspn(p, " ;\t\r\n\0");
-        return newstring(start, p-start);
-    }
+    const char *start = p;
+    p += strcspn(p, " \t\r\n");
+    return newstring(start, p-start);
 }
 
 static inline const char *parseword(const char *p)
@@ -1865,7 +2290,7 @@ invalid:
 
 static bool compileblockstr(vector<uint> &code, const char *str, const char *end, bool macro)
 {
-    int start = code.length();
+    int start = code.length(), line = insource(str) ? sourceline(str) : 0;
     code.add(macro ? CODE_MACRO : CODE_VAL|RET_STR);
     char *buf = (char *)code.reserve((end-str)/sizeof(uint)+1).buf;
     int len = 0;
@@ -1910,6 +2335,7 @@ done:
     memset(&buf[len], '\0', sizeof(uint)-len%sizeof(uint));
     code.advance(len/sizeof(uint)+1);
     code[start] |= len<<8;
+    if(line && code.length() > start) addlinerec(start, code.length(), line);
     return true;
 }
 
@@ -2171,10 +2597,14 @@ static void compilestatements(vector<uint> &code, const char *&p, int rettype, i
 {
     const char *line = p;
     stringslice idname;
-    int numargs;
+    int numargs, stmtstart, stmtrec;
     for(;;)
     {
         skipcomments(p);
+        stmtstart = code.length();
+        // the record is made now and finished at the end, so it comes before those of the blocks inside it
+        stmtrec = insource(p) ? linerecs.length() : -1;
+        if(stmtrec >= 0) addlinerec(stmtstart, stmtstart+1, sourceline(p));
         idname.str = NULL;
         bool more = compilearg(code, p, VAL_WORD, prevargs, idname);
         if(!more) goto endstatement;
@@ -2445,6 +2875,7 @@ static void compilestatements(vector<uint> &code, const char *&p, int rettype, i
         }
     endstatement:
         if(more) while(compilearg(code, p, VAL_POP));
+        if(stmtrec >= 0) linerecs[stmtrec].end = code.length();
         p += strcspn(p, ")];/\n\0");
         int c = *p++;
         switch(c)
@@ -2457,7 +2888,7 @@ static void compilestatements(vector<uint> &code, const char *&p, int rettype, i
             case ')':
             case ']':
                 if(c == brak) return;
-                debugcodeline(line, "Unexpected \"%c\"", c);
+                debugcodeline(p-1, "Unexpected \"%c\"", c); // where the character is, not where its statements began
                 break;
 
             case '/':
@@ -2467,28 +2898,123 @@ static void compilestatements(vector<uint> &code, const char *&p, int rettype, i
     }
 }
 
-static void compilemain(vector<uint> &code, const char *p, int rettype = VAL_ANY)
+static void compilemain(vector<uint> &code, const char *p, int rettype = VAL_ANY);
+
+// code built from strings at run time (blocks with @ substitutions, code held in variables) is usually the same text every time,
+// so keep what it compiled to rather than compiling it again; map scripts compile some identifiers differently, so they get their own
+static hashtable<const char *, uint *> compilecache[2];
+static bool compilecacheflush = false;
+VAR(0, compilecachesize, 0, 4096, VAR_MAX); // entries kept in each before it is flushed, 0 disables
+
+static void clearcompilecache()
 {
+    loopi(2)
+    {
+        enumeratekt(compilecache[i], const char *, key, uint *, code, { freecode(code); delete[] (char *)key; });
+        compilecache[i].clear();
+    }
+    compilecacheflush = false;
+}
+
+static uint *compilecached(const char *str)
+{
+    hashtable<const char *, uint *> &cache = compilecache[identflags&IDF_MAP ? 1 : 0];
+    if(compilecachesize)
+    {
+        uint **found = cache.access(str);
+        if(found)
+        {
+            CSPERFINC(cachehit);
+            return *found;
+        }
+    }
+
+    CSPERFINC(cachemiss);
+    vector<uint> buf;
+    buf.reserve(64);
+    compilemain(buf, str);
+    uint *code = buf.disown();
+    if(!compilecachesize) return code;
+
+    if(cache.numelems >= compilecachesize)
+    { // running code may be using cached code, so only flush once nothing is running
+        compilecacheflush = true;
+        return code;
+    }
+    code[0] += 0x100; // the cache holds a reference, so arguments given the code never free it
+    cache[newstring(str)] = code;
+    return code;
+}
+
+static void compilemain(vector<uint> &code, const char *p, int rettype)
+{
+#ifdef CSPERF
+    Uint64 starttime = SDL_GetPerformanceCounter();
+    csperf.compiles++;
+#endif
+    int start = code.length(), firstrec = linerecs.length();
     code.add(CODE_START);
     compilestatements(code, p, VAL_ANY);
     code.add(CODE_EXIT|(rettype < VAL_ANY ? rettype<<CODE_RET : 0));
+    if(linerecs.length() > firstrec)
+    {
+        int numrecs = 0;
+        bool sorted = true;
+        for(int i = firstrec; i < linerecs.length(); i++)
+        {
+            linerec &r = linerecs[i];
+            if(r.end <= r.start || r.end > uint(code.length())) continue; // made no code, or dropped while compiling
+            r.start -= start;
+            r.end -= start;
+            if(numrecs && r.start < linerecs[firstrec + numrecs - 1].start) sorted = false;
+            linerecs[firstrec + numrecs++] = r;
+        }
+        linerecs.setsize(firstrec + numrecs);
+        if(numrecs)
+        {
+            linerec *recs = &linerecs[firstrec];
+            // by start, and the outer of two that start together first, which is the order they're made in
+            if(!sorted) quicksort(recs, numrecs, [](const linerec &a, const linerec &b) { return a.start < b.start || (a.start == b.start && a.end > b.end); });
+            code[start] |= CODE_LINES;
+            code.add(LINETABLE_MAGIC);
+            code.add(uint(compilesrc ? compilesrc->src : -1));
+            code.add(uint(numrecs));
+            code.put((const uint *)recs, numrecs*3);
+        }
+        linerecs.setsize(firstrec);
+    }
+#ifdef CSPERF
+    csperf.compileticks += SDL_GetPerformanceCounter() - starttime;
+#endif
 }
 
-uint *compilecode(const char *p)
+// code a file defines (an alias body, a UI) keeps the file and line it was defined at, counting its lines from there
+static uint *compilecodeat(const char *p, int src, int line)
 {
+    compilesource cs = { p, p + strlen(p), p, src, line, line }, *oldsrc = compilesrc;
+    if(line > 0) compilesrc = &cs;
     vector<uint> buf;
     buf.reserve(64);
     compilemain(buf, p);
+    compilesrc = oldsrc;
     uint *code = new uint[buf.length()];
     memcpy(code, buf.getbuf(), buf.length()*sizeof(uint));
     code[0] += 0x100;
     return code;
 }
 
+uint *compilecode(const char *p)
+{
+    int src = -1, line = 0;
+    if(!definedat(p, src, line)) line = 0;
+    return compilecodeat(p, src, line);
+}
+
 static inline const uint *forcecode(tagval &v)
 {
     if(v.type != VAL_CODE)
     {
+        CSPERFINC(forcecode);
         vector<uint> buf;
         buf.reserve(64);
         compilemain(buf, v.getstr());
@@ -2619,7 +3145,7 @@ void printvar(ident *id)
             break;
     }
 }
-ICOMMAND(0, printvar, "r", (ident *id), printvar(id));
+ICOMMAND(IDF_SAFE, printvar, "r", (ident *id), printvar(id));
 
 typedef void (__cdecl *comfun)();
 typedef void (__cdecl *comfun1)(void *);
@@ -2655,6 +3181,10 @@ static const uint *skipcode(const uint *code, tagval &result = noret)
                 code += len/sizeof(uint) + 1;
                 continue;
             }
+            case CODE_VAL|RET_INT:
+            case CODE_VAL|RET_FLOAT:
+                code++; // the value follows
+                continue;
             case CODE_BLOCK:
             case CODE_JUMP:
             case CODE_JUMP_TRUE:
@@ -2688,9 +3218,20 @@ static inline uint *copycode(const uint *src)
     const uint *end = skipcode(src);
     size_t len = end - src;
     uint *dst = new uint[len + 1];
-    *dst++ = CODE_START;
-    memcpy(dst, src, len*sizeof(uint));
-    return dst;
+    dst[0] = CODE_START;
+    memcpy(&dst[1], src, len*sizeof(uint));
+    // blocks inside find the start of their code by their offset, which has to count from the copy's start now
+    for(size_t i = 1; i <= len; i++)
+    {
+        uint op = dst[i];
+        switch(op&0xFF)
+        {
+            case CODE_MACRO: case CODE_VAL|RET_STR: i += (op>>8)/sizeof(uint) + 1; break;
+            case CODE_VAL|RET_INT: case CODE_VAL|RET_FLOAT: i++; break;
+            case CODE_OFFSET: dst[i] = CODE_OFFSET|uint((i+1)<<8); break;
+        }
+    }
+    return dst+1;
 }
 
 static inline void copyarg(tagval &dst, const tagval &src)
@@ -2726,6 +3267,13 @@ static inline void addreleaseaction(ident *id, tagval *args, int numargs)
 
 static inline void callcommand(ident *id, tagval *args, int numargs, bool lookup = false)
 {
+    if(SANDBOXED(id, IDF_SAFE))
+    {
+        sandboxdeny(id->name, "call");
+        loopi(numargs) freearg(args[i]);
+        return;
+    }
+    CSPERFINC(callcmd);
     int i = -1, fakeargs = 0;
     bool rep = false;
     for(const char *fmt = id->args; *fmt; fmt++) switch(*fmt)
@@ -2791,13 +3339,50 @@ cleanup:
 }
 
 #define MAXRUNDEPTH 255
-static int rundepth = 0;
+
+// an error a command prints itself while script runs gets the trace too
+bool scriptconsoleerror(const char *msg)
+{
+    if(scripterrs.printing || !rundepth || nodebug) return false;
+    scripterror(msg, true);
+    return true;
+}
+
+// a warning that script can cause, in any colour, gets the trace like an error when script is running
+void scriptconoutf(int color, const char *s, ...)
+{
+    defvformatbigstring(msg, s, s);
+    if(scripterrs.printing || !rundepth || nodebug) conoutf(color, "%s", msg);
+    else scripterror(msg, true, color);
+}
+
+// where the file being loaded defines something given as str, for things that keep their definition to report later;
+// with from, something made inside an alias the file calls gets the nearest line known and the file's statement that called
+bool scriptdefinedat(const char *str, int &src, int &line, int *fromsrc, int *fromline)
+{
+    if(fromline) *fromline = 0;
+    if(definedat(str, src, line)) return true;
+    if(!fromline || !curload || !curload->table || !runposition(src, line)) return false;
+    for(const runframe *f = curframe; f; f = f->prev) if(framechunk(f) == curload->chunk)
+    {
+        *fromline = findline(curload->table, uint(f->pc - 1 - curload->chunk));
+        *fromsrc = int(curload->table[1]);
+        break;
+    }
+    return true;
+}
+const char *scriptsourcename(int src) { return scriptsources.inrange(src) ? scriptsources[src] : NULL; }
 
 uintptr_t runcodestack_max;
 VAR(0, debugruncodestack, 0, 0, 1);
 VARR(runcodestack, 0);
 
-static const uint *runcode(const uint *code, tagval &result)
+// runcode comes in two copies: with LINES each frame notes the statement it reached, so errors can name their line,
+// and without it running code does none of that work; dbgscriptlines picks the copy wherever script starts running
+VAR(0, dbgscriptlines, 0, 0, 1);
+#define SETPC if(LINES) frame.pc = code
+
+template<bool LINES> static const uint *runcodeas(const uint *code, tagval &result)
 {
     result.setnull();
     if(rundepth >= MAXRUNDEPTH)
@@ -2808,16 +3393,31 @@ static const uint *runcode(const uint *code, tagval &result)
     int numargs = 0;
 
     if(debugruncodestack && !rundepth) runcodestack_max = (uintptr_t)&numargs;
+    if(!rundepth && !sandboxsteps.scoped)
+    {
+        sandboxsteps.used = 0;
+        sandboxsteps.spent = false;
+    }
 
+#ifdef CSPERF
+    Uint64 starttime = rundepth ? 0 : SDL_GetPerformanceCounter();
+#endif
     ++rundepth;
     tagval args[MAXARGS+MAXRESULTS], *prevret = commandret;
     commandret = &result;
+    runframe frame = { code, code, curframe };
+    if(LINES) curframe = &frame;
     for(;;)
     {
         uint op = *code++;
+        if((identflags&(IDF_MAP|IDF_LIFTED)) == IDF_MAP && ++sandboxsteps.used > sandboxsteps.limit) goto spent;
+#ifdef CSPERF
+        csperf.ops++;
+        csperf.ophist[op&0xFF]++;
+#endif
         switch(op&0xFF)
         {
-            case CODE_START: case CODE_OFFSET: continue;
+            case CODE_START: case CODE_START|CODE_LINES: case CODE_OFFSET: continue;
 
             #define RETOP(op, val) \
                 case op: \
@@ -2852,11 +3452,11 @@ static const uint *runcode(const uint *code, tagval &result)
                 freearg(args[--numargs]);
                 continue;
             case CODE_ENTER:
-                code = runcode(code, args[numargs++]);
+                code = runcodeas<LINES>(code, args[numargs++]);
                 continue;
             case CODE_ENTER_RESULT:
                 freearg(result);
-                code = runcode(code, result);
+                code = runcodeas<LINES>(code, result);
                 continue;
             case CODE_EXIT|RET_STR: case CODE_EXIT|RET_INT: case CODE_EXIT|RET_FLOAT:
                 forcearg(result, op&CODE_RET_MASK);
@@ -2879,7 +3479,7 @@ static const uint *runcode(const uint *code, tagval &result)
                 int numlocals = op>>8, offset = numargs-numlocals;
                 identstack locals[MAXARGS];
                 loopi(numlocals) pushalias(*args[offset+i].id, locals[i]);
-                code = runcode(code, result);
+                code = runcodeas<LINES>(code, result);
                 for(int i = offset; i < numargs; i++) popalias(*args[i].id);
                 goto exit;
             }
@@ -2888,7 +3488,7 @@ static const uint *runcode(const uint *code, tagval &result)
             {
                 UNDOARGS
                 freearg(result);
-                runcode(args[--numargs].code, result);
+                runcodeas<LINES>(args[--numargs].code, result);
                 freearg(args[numargs]);
                 forcearg(result, op&CODE_RET_MASK);
                 REDOARGS
@@ -2897,7 +3497,7 @@ static const uint *runcode(const uint *code, tagval &result)
 
             case CODE_DO|RET_NULL: case CODE_DO|RET_STR: case CODE_DO|RET_INT: case CODE_DO|RET_FLOAT:
                 freearg(result);
-                runcode(args[--numargs].code, result);
+                runcodeas<LINES>(args[--numargs].code, result);
                 freearg(args[numargs]);
                 forcearg(result, op&CODE_RET_MASK);
                 continue;
@@ -2927,7 +3527,7 @@ static const uint *runcode(const uint *code, tagval &result)
                 uint len = op>>8;
                 freearg(result);
                 --numargs;
-                if(args[numargs].type == VAL_CODE) { runcode(args[numargs].code, result); freearg(args[numargs]); }
+                if(args[numargs].type == VAL_CODE) { runcodeas<LINES>(args[numargs].code, result); freearg(args[numargs]); }
                 else result = args[numargs];
                 if(getbool(result)) code += len;
                 continue;
@@ -2937,7 +3537,7 @@ static const uint *runcode(const uint *code, tagval &result)
                 uint len = op>>8;
                 freearg(result);
                 --numargs;
-                if(args[numargs].type == VAL_CODE) { runcode(args[numargs].code, result); freearg(args[numargs]); }
+                if(args[numargs].type == VAL_CODE) { runcodeas<LINES>(args[numargs].code, result); freearg(args[numargs]); }
                 else result = args[numargs];
                 if(!getbool(result)) code += len;
                 continue;
@@ -3004,14 +3604,27 @@ static const uint *runcode(const uint *code, tagval &result)
             case CODE_COMPILE:
             {
                 tagval &arg = args[numargs-1];
-                vector<uint> buf;
                 switch(arg.type)
                 {
-                    case VAL_INT: buf.reserve(8); buf.add(CODE_START); compileint(buf, arg.i); buf.add(CODE_RESULT); buf.add(CODE_EXIT); break;
-                    case VAL_FLOAT: buf.reserve(8); buf.add(CODE_START); compilefloat(buf, arg.f); buf.add(CODE_RESULT); buf.add(CODE_EXIT); break;
-                    case VAL_STR: case VAL_MACRO: case VAL_CSTR: buf.reserve(64); compilemain(buf, arg.s); freearg(arg); break;
-                    default: buf.reserve(8); buf.add(CODE_START); compilenull(buf); buf.add(CODE_RESULT); buf.add(CODE_EXIT); break;
+                    case VAL_STR: case VAL_MACRO: case VAL_CSTR:
+                    {
+                        uint *cached = compilecached(arg.s);
+                        freearg(arg);
+                        arg.setcode(cached+1);
+                        continue;
+                    }
                 }
+                vector<uint> buf;
+                buf.reserve(8);
+                buf.add(CODE_START);
+                switch(arg.type)
+                {
+                    case VAL_INT: compileint(buf, arg.i); break;
+                    case VAL_FLOAT: compilefloat(buf, arg.f); break;
+                    default: compilenull(buf); break;
+                }
+                buf.add(CODE_RESULT);
+                buf.add(CODE_EXIT);
                 arg.setcode(buf.disown()+1);
                 continue;
             }
@@ -3023,11 +3636,9 @@ static const uint *runcode(const uint *code, tagval &result)
                     case VAL_STR: case VAL_MACRO: case VAL_CSTR:
                         if(arg.s[0])
                         {
-                            vector<uint> buf;
-                            buf.reserve(64);
-                            compilemain(buf, arg.s);
+                            uint *cached = compilecached(arg.s);
                             freearg(arg);
-                            arg.setcode(buf.disown()+1);
+                            arg.setcode(cached+1);
                         }
                         else forcenull(arg);
                         break;
@@ -3067,6 +3678,7 @@ static const uint *runcode(const uint *code, tagval &result)
                 #define LOOKUPU(aval, sval, ival, fval, nval) { \
                     tagval &arg = args[numargs-1]; \
                     if(arg.type != VAL_STR && arg.type != VAL_MACRO && arg.type != VAL_CSTR) continue; \
+                    CSPERFINC(strlookup); \
                     ident *id = idents.access(arg.s); \
                     if(id) \
                     { \
@@ -3099,6 +3711,7 @@ static const uint *runcode(const uint *code, tagval &result)
                         } \
                         consolevars = oldconvars; \
                     } \
+                    SETPC; \
                     debugcode("Unknown alias lookup: %s", arg.s); \
                     freearg(arg); \
                     nval; \
@@ -3112,7 +3725,7 @@ static const uint *runcode(const uint *code, tagval &result)
             case CODE_LOOKUP|RET_STR:
                 #define LOOKUP(aval) { \
                     ident *id = identmap[op>>8]; \
-                    if(id->flags&IDF_UNKNOWN) debugcode("Unknown alias lookup: %s", id->name); \
+                    if(id->flags&IDF_UNKNOWN) { SETPC; debugcode("Unknown alias lookup: %s", id->name); } \
                     aval; \
                     continue; \
                 }
@@ -3181,30 +3794,36 @@ static const uint *runcode(const uint *code, tagval &result)
             case CODE_SVAR|RET_INT: args[numargs++].setint(parseint(*identmap[op>>8]->storage.s)); continue;
             case CODE_SVAR|RET_FLOAT: args[numargs++].setfloat(parsefloat(*identmap[op>>8]->storage.s)); continue;
             case CODE_SVARM: args[numargs++].setcstr(*identmap[op>>8]->storage.s); continue;
-            case CODE_SVAR1: setsvarchecked(identmap[op>>8], args[--numargs].s); freearg(args[numargs]); continue;
+            case CODE_SVAR1: SETPC; setsvarchecked(identmap[op>>8], args[--numargs].s); freearg(args[numargs]); continue;
 
             case CODE_IVAR|RET_INT: case CODE_IVAR|RET_NULL: args[numargs++].setint(*identmap[op>>8]->storage.i); continue;
             case CODE_IVAR|RET_STR: args[numargs++].setstr(newstring(intstr(*identmap[op>>8]->storage.i))); continue;
             case CODE_IVAR|RET_FLOAT: args[numargs++].setfloat(float(*identmap[op>>8]->storage.i)); continue;
-            case CODE_IVAR1: setvarchecked(identmap[op>>8], args[--numargs].i); continue;
-            case CODE_IVAR2: numargs -= 2; setvarchecked(identmap[op>>8], (args[numargs].i<<16)|(args[numargs+1].i<<8)); continue;
-            case CODE_IVAR3: numargs -= 3; setvarchecked(identmap[op>>8], (args[numargs].i<<16)|(args[numargs+1].i<<8)|args[numargs+2].i); continue;
+            case CODE_IVAR1: SETPC; setvarchecked(identmap[op>>8], args[--numargs].i); continue;
+            case CODE_IVAR2: SETPC; numargs -= 2; setvarchecked(identmap[op>>8], (args[numargs].i<<16)|(args[numargs+1].i<<8)); continue;
+            case CODE_IVAR3: SETPC; numargs -= 3; setvarchecked(identmap[op>>8], (args[numargs].i<<16)|(args[numargs+1].i<<8)|args[numargs+2].i); continue;
 
             case CODE_FVAR|RET_FLOAT: case CODE_FVAR|RET_NULL: args[numargs++].setfloat(*identmap[op>>8]->storage.f); continue;
             case CODE_FVAR|RET_STR: args[numargs++].setstr(newstring(floatstr(*identmap[op>>8]->storage.f))); continue;
             case CODE_FVAR|RET_INT: args[numargs++].setint(int(*identmap[op>>8]->storage.f)); continue;
-            case CODE_FVAR1: setfvarchecked(identmap[op>>8], args[--numargs].f); continue;
+            case CODE_FVAR1: SETPC; setfvarchecked(identmap[op>>8], args[--numargs].f); continue;
 
             #define OFFSETARG(n) offset+n
             case CODE_COM|RET_NULL: case CODE_COM|RET_STR: case CODE_COM|RET_FLOAT: case CODE_COM|RET_INT:
             {
+                SETPC;
                 ident *id = identmap[op>>8];
                 int offset = numargs-id->numargs;
                 forcenull(result);
-                int oldconvars = consolevars;
-                if(consolevars == 1 && consolerun && id->flags&IDF_NOECHO) consolevars = 0;
-                CALLCOM(id->numargs)
-                consolevars = oldconvars;
+                if(SANDBOXED(id, IDF_SAFE)) sandboxdeny(id->name, "call");
+                else
+                {
+                    int oldconvars = consolevars;
+                    if(consolevars == 1 && consolerun && id->flags&IDF_NOECHO) consolevars = 0;
+                    CSPERFINC(comcall);
+                    CALLCOM(id->numargs)
+                    consolevars = oldconvars;
+                }
                 forcearg(result, op&CODE_RET_MASK);
                 freeargs(args, numargs, offset);
                 continue;
@@ -3212,13 +3831,18 @@ static const uint *runcode(const uint *code, tagval &result)
 #ifndef STANDALONE
             case CODE_COMD|RET_NULL: case CODE_COMD|RET_STR: case CODE_COMD|RET_FLOAT: case CODE_COMD|RET_INT:
             {
+                SETPC;
                 ident *id = identmap[op>>8];
                 int offset = numargs-(id->numargs-1);
-                addreleaseaction(id, &args[offset], id->numargs-1);
-                int oldconvars = consolevars;
-                if(consolevars == 1 && consolerun && id->flags&IDF_NOECHO) consolevars = 0;
-                CALLCOM(id->numargs)
-                consolevars = oldconvars;
+                if(SANDBOXED(id, IDF_SAFE)) sandboxdeny(id->name, "call");
+                else
+                {
+                    addreleaseaction(id, &args[offset], id->numargs-1);
+                    int oldconvars = consolevars;
+                    if(consolevars == 1 && consolerun && id->flags&IDF_NOECHO) consolevars = 0;
+                    CALLCOM(id->numargs)
+                    consolevars = oldconvars;
+                }
                 forcearg(result, op&CODE_RET_MASK);
                 freeargs(args, numargs, offset);
                 continue;
@@ -3228,24 +3852,28 @@ static const uint *runcode(const uint *code, tagval &result)
 
             case CODE_COMV|RET_NULL: case CODE_COMV|RET_STR: case CODE_COMV|RET_FLOAT: case CODE_COMV|RET_INT:
             {
+                SETPC;
                 ident *id = identmap[op>>13];
                 int callargs = (op>>8)&0x1F, offset = numargs-callargs;
                 forcenull(result);
-                ((comfunv)id->fun)(&args[offset], callargs);
+                if(SANDBOXED(id, IDF_SAFE)) sandboxdeny(id->name, "call");
+                else ((comfunv)id->fun)(&args[offset], callargs);
                 forcearg(result, op&CODE_RET_MASK);
                 freeargs(args, numargs, offset);
                 continue;
             }
             case CODE_COMC|RET_NULL: case CODE_COMC|RET_STR: case CODE_COMC|RET_FLOAT: case CODE_COMC|RET_INT:
             {
+                SETPC;
                 ident *id = identmap[op>>13];
                 int callargs = (op>>8)&0x1F, offset = numargs-callargs;
                 forcenull(result);
+                if(SANDBOXED(id, IDF_SAFE)) sandboxdeny(id->name, "call");
+                else
                 {
                     vector<char> buf;
                     buf.reserve(MAXSTRLEN);
                     ((comfun1)id->fun)(conc(buf, &args[offset], callargs, true));
-
                 }
                 forcearg(result, op&CODE_RET_MASK);
                 freeargs(args, numargs, offset);
@@ -3275,12 +3903,14 @@ static const uint *runcode(const uint *code, tagval &result)
             }
 
             case CODE_ALIAS:
+                SETPC;
                 setalias(*identmap[op>>8], args[--numargs], (identflags&IDF_MAP)!=0);
                 continue;
             case CODE_ALIASARG:
                 setarg(*identmap[op>>8], args[--numargs]);
                 continue;
             case CODE_ALIASU:
+                SETPC;
                 numargs -= 2;
                 setalias(args[numargs].getstr(), args[numargs+1], (identflags&IDF_MAP)!=0);
                 freearg(args[numargs]);
@@ -3294,18 +3924,25 @@ static const uint *runcode(const uint *code, tagval &result)
                     forcearg(result, op&CODE_RET_MASK); \
                     continue; \
                 }
+                #define RUNALIAS runcodeas<LINES>
                 #define CALLALIAS { \
                     identstack argstack[MAXARGS]; \
                     loopi(callargs) pusharg(*identmap[i], args[offset + i], argstack[i]); \
                     int oldargs = _numargs; \
                     _numargs = callargs; \
                     int oldflags = identflags; \
+                    if(id->flags&IDF_MAP) identflags = (identflags|IDF_MAP)&~IDF_LIFTED; /* an alias the map made runs as Map script whoever calls it */ \
                     identlink aliaslink = { id, aliasstack, (1<<callargs)-1, argstack }; \
                     aliasstack = &aliaslink; \
-                    if(!id->code) id->code = compilecode(id->getstr()); \
+                    CSPERFINC(aliascall); \
+                    if(!id->code) \
+                    { \
+                        CSPERFINC(aliascompile); \
+                        id->code = compilecodeat(id->getstr(), id->defsrc, id->stack ? 0 : id->defline); /* a local's value isn't the defined one */ \
+                    } \
                     uint *code = id->code; \
                     code[0] += 0x100; \
-                    runcode(code+1, result); \
+                    RUNALIAS(code+1, result); \
                     code[0] -= 0x100; \
                     if(int(code[0]) < 0x100) delete[] code; \
                     aliasstack = aliaslink.next; \
@@ -3317,6 +3954,7 @@ static const uint *runcode(const uint *code, tagval &result)
                     _numargs = oldargs; \
                     numargs = SKIPARGS(offset); \
                 }
+                SETPC;
                 forcenull(result);
                 ident *id = identmap[op>>13];
                 int callargs = (op>>8)&0x1F, offset = numargs-callargs;
@@ -3330,6 +3968,7 @@ static const uint *runcode(const uint *code, tagval &result)
             }
             case CODE_CALLARG|RET_NULL: case CODE_CALLARG|RET_STR: case CODE_CALLARG|RET_FLOAT: case CODE_CALLARG|RET_INT:
             {
+                SETPC;
                 forcenull(result);
                 ident *id = identmap[op>>13];
                 int callargs = (op>>8)&0x1F, offset = numargs-callargs;
@@ -3342,6 +3981,7 @@ static const uint *runcode(const uint *code, tagval &result)
             #define SKIPARGS(offset) offset-1
             case CODE_CALLU|RET_NULL: case CODE_CALLU|RET_STR: case CODE_CALLU|RET_FLOAT: case CODE_CALLU|RET_INT:
             {
+                SETPC;
                 int callargs = op>>8, offset = numargs-callargs;
                 tagval &idarg = args[offset-1];
                 if(idarg.type != VAL_STR && idarg.type != VAL_MACRO && idarg.type != VAL_CSTR)
@@ -3353,13 +3993,22 @@ static const uint *runcode(const uint *code, tagval &result)
                     while(--numargs >= offset) freearg(args[numargs]);
                     continue;
                 }
+                CSPERFINC(strlookup);
                 ident *id = idents.access(idarg.s);
                 bool idrewrite = !id || (id->flags&IDF_REWRITE && (!(identflags&IDF_MAP) || !(id->flags&IDF_MAP)));
                 if(idrewrite)
                 {
                 noid:
                     if(checknumber(idarg.s)) goto litval;
-                    if(offset == 1 && idrewrite && server::rewritecommand(id, args, numargs)) FORCERESULT;
+                    if(offset == 1 && idrewrite)
+                    {
+                        if((identflags&(IDF_MAP|IDF_LIFTED)) == IDF_MAP)
+                        { // an unknown command or a game variable would go to the server
+                            sandboxdeny(idarg.s, "call");
+                            FORCERESULT;
+                        }
+                        if(server::rewritecommand(id, args, numargs)) FORCERESULT;
+                    }
                     debugcode("Unknown command: %s", idarg.s);
                     forcenull(result);
                     FORCERESULT;
@@ -3384,7 +4033,7 @@ static const uint *runcode(const uint *code, tagval &result)
                         identstack locals[MAXARGS];
                         freearg(idarg);
                         loopj(callargs) pushalias(*forceident(args[offset+j]), locals[j]);
-                        code = runcode(code, result);
+                        code = runcodeas<LINES>(code, result);
                         loopj(callargs) popalias(*args[offset+j].id);
                         consolevars = oldconvars;
                         goto exit;
@@ -3414,9 +4063,20 @@ static const uint *runcode(const uint *code, tagval &result)
             #undef SKIPARGS
         }
     }
+spent: // the Sandbox stops Map script that ran out of steps, leaving the rest of its code unrun
+    sandboxspend();
+    loopk(numargs) freearg(args[k]);
+    freearg(result);
+    result.setnull();
+    code = skipcode(code - 1);
 exit:
+    if(LINES) curframe = frame.prev;
     commandret = prevret;
     --rundepth;
+#ifdef CSPERF
+    if(!rundepth) csperf.runticks += SDL_GetPerformanceCounter() - starttime;
+#endif
+    if(!rundepth && compilecacheflush) clearcompilecache();
 
     if(debugruncodestack)
     {
@@ -3433,6 +4093,12 @@ exit:
     }
 
     return code;
+}
+
+static const uint *runcode(const uint *code, tagval &result)
+{
+    // while a file loads, what it runs notes lines too, so definitions made there aren't credited to the file's statement
+    return dbgscriptlines || curload ? runcodeas<true>(code, result) : runcodeas<false>(code, result);
 }
 
 void executeret(const uint *code, tagval &result)
@@ -3491,6 +4157,8 @@ void executeret(ident *id, tagval *args, int numargs, bool lookup, tagval &resul
                 #define offset 0
                 #define op RET_NULL
                 #define SKIPARGS(offset) offset
+                #undef RUNALIAS
+                #define RUNALIAS runcode
                 CALLALIAS;
                 #undef callargs
                 #undef offset
@@ -3503,6 +4171,7 @@ void executeret(ident *id, tagval *args, int numargs, bool lookup, tagval &resul
     freeargs(args, numargs, 0);
     commandret = prevret;
     --rundepth;
+    if(!rundepth && compilecacheflush) clearcompilecache();
 }
 
 char *executestr(const uint *code)
@@ -3523,9 +4192,9 @@ char *executestr(const char *p)
     return result.s;
 }
 
-ICOMMAND(IDF_NOECHO, execute, "s", (char *s), commandret->setstr(executestr(s)));
+ICOMMAND(IDF_NOECHO|IDF_SAFE, execute, "s", (char *s), commandret->setstr(executestr(s)));
 
-ICOMMAND(IDF_NOECHO, execid, "V", (tagval *args, int numargs),
+ICOMMAND(IDF_NOECHO|IDF_SAFE, execid, "V", (tagval *args, int numargs),
 {
     if(numargs <= 0) return;
     ident *id = idents.access(args[0].getstr());
@@ -3660,6 +4329,25 @@ bool execidentbool(const char *name, bool noid, bool lookup)
     return id ? executebool(id, NULL, 0, lookup) : noid;
 }
 
+// runs a loaded file as execute does, with its positions known while it compiles and runs
+static void execsource(const char *buf, int src)
+{
+    compilesource cs = { buf, buf + strlen(buf), buf, src, 1, 1 }, *oldsrc = compilesrc;
+    compilesrc = &cs;
+    vector<uint> code;
+    code.reserve(64);
+    compilemain(code, buf, VAL_INT);
+    compilesrc = oldsrc;
+    const uint *table = linetable(code.getbuf());
+    loadsource ls = { code.getbuf(), table, 0 }, *oldload = curload;
+    curload = &ls;
+    tagval result;
+    runcodeas<true>(code.getbuf()+1, result); // loading is one-off, so it always notes lines
+    curload = oldload;
+    if(int(code[0]) >= 0x100) code.disown();
+    freearg(result);
+}
+
 bool execfile(const char *cfgfile, bool msg, int flags)
 {
     string s;
@@ -3670,15 +4358,12 @@ bool execfile(const char *cfgfile, bool msg, int flags)
         if(msg || verbose >= 2) conoutf(colourred, "Could not read %s", cfgfile);
         return false;
     }
+    if(identflags&IDF_MAP) flags = 0; // Map script can't lift the Sandbox or skip the variable checks
     int oldflags = identflags, oldversion = versioning;
     if(flags&EXEC_NOMAP) identflags &= ~IDF_MAP;
     if(flags&EXEC_VERSION) versioning = flags&EXEC_BUILTIN ? 2 : 1;
-    const char *oldsourcefile = sourcefile, *oldsourcestr = sourcestr;
-    sourcefile = cfgfile;
-    sourcestr = buf;
-    execute(buf);
-    sourcefile = oldsourcefile;
-    sourcestr = oldsourcestr;
+    scriptscope scope(SCRIPT_FILE, cfgfile);
+    execsource(buf, scriptsource(cfgfile));
     if(flags&EXEC_NOMAP) identflags = oldflags;
     if(flags&EXEC_VERSION) versioning = oldversion;
     delete[] buf;
@@ -3696,6 +4381,7 @@ const char *escapestring(const char *s)
     for(; *s; s++) switch(*s)
     {
         case '\n': buf.put("^n", 2); break;
+        case '\r': buf.put("^r", 2); break;
         case '\t': buf.put("^t", 2); break;
         case '\f': buf.put("^f", 2); break;
         case '"': buf.put("^\"", 2); break;
@@ -3706,8 +4392,8 @@ const char *escapestring(const char *s)
     return buf.getbuf();
 }
 
-ICOMMAND(0, escape, "s", (char *s), result(escapestring(s)));
-ICOMMAND(0, unescape, "s", (char *s),
+ICOMMAND(IDF_SAFE, escape, "s", (char *s), result(escapestring(s)));
+ICOMMAND(IDF_SAFE, unescape, "s", (char *s),
 {
     int len = strlen(s);
     char *d = newstring(len);
@@ -3774,6 +4460,7 @@ void intret(int v)
 
 const char *floatstr(float v)
 {
+    CSPERFINC(floatstr);
     retidx = (retidx + 1)%MAXRET;
     floatformat(retbuf[retidx], v);
     return retbuf[retidx];
@@ -3803,7 +4490,7 @@ void numberret(double v)
 #undef ICOMMANDSNAME
 #define ICOMMANDSNAME _stdcmd
 
-ICOMMANDK(0, do, ID_DO, "e", (uint *body), executeret(body, *commandret));
+ICOMMANDK(IDF_SAFE, do, ID_DO, "e", (uint *body), executeret(body, *commandret));
 
 static void doargs(uint *body)
 {
@@ -3815,12 +4502,12 @@ static void doargs(uint *body)
     }
     else executeret(body, *commandret);
 }
-COMMANDK(0, doargs, ID_DOARGS, "e");
+COMMANDK(IDF_SAFE, doargs, ID_DOARGS, "e");
 
-ICOMMANDK(0, if, ID_IF, "tee", (tagval *cond, uint *t, uint *f), executeret(getbool(*cond) ? t : f, *commandret));
-ICOMMAND(0, ?, "tTT", (tagval *cond, tagval *t, tagval *f), result(*(getbool(*cond) ? t : f)));
+ICOMMANDK(IDF_SAFE, if, ID_IF, "tee", (tagval *cond, uint *t, uint *f), executeret(getbool(*cond) ? t : f, *commandret));
+ICOMMAND(IDF_SAFE, ?, "tTT", (tagval *cond, tagval *t, tagval *f), result(*(getbool(*cond) ? t : f)));
 
-ICOMMAND(0, pushif, "rTe", (ident *id, tagval *v, uint *code),
+ICOMMAND(IDF_SAFE, pushif, "rTe", (ident *id, tagval *v, uint *code),
 {
     if(id->type != ID_ALIAS || id->index < MAXARGS) return;
     if(getbool(*v))
@@ -3885,6 +4572,7 @@ static inline void doloop(ident &id, int offset, int n, int step, bool rev, uint
         {
             setiter(id, offset + i*step, stack);
             execute(body);
+            if(sandboxspent()) break;
         }
     }
     else
@@ -3893,19 +4581,20 @@ static inline void doloop(ident &id, int offset, int n, int step, bool rev, uint
         {
             setiter(id, offset + i*step, stack);
             execute(body);
+            if(sandboxspent()) break;
         }
     }
     poparg(id);
 }
 
-ICOMMAND(0, loop, "rie", (ident *id, int *n, uint *body), doloop(*id, 0, *n, 1, false, body));
-ICOMMAND(0, loop+, "riie", (ident *id, int *offset, int *n, uint *body), doloop(*id, *offset, *n, 1, false, body));
-ICOMMAND(0, loop*, "riie", (ident *id, int *step, int *n, uint *body), doloop(*id, 0, *n, *step, false, body));
-ICOMMAND(0, loop+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), doloop(*id, *offset, *n, *step, false, body));
-ICOMMAND(0, looprev, "rie", (ident *id, int *n, uint *body), doloop(*id, 0, *n, 1, true, body));
-ICOMMAND(0, looprev+, "riie", (ident *id, int *offset, int *n, uint *body), doloop(*id, *offset, *n, 1, true, body));
-ICOMMAND(0, looprev*, "riie", (ident *id, int *step, int *n, uint *body), doloop(*id, 0, *n, *step, true, body));
-ICOMMAND(0, looprev+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), doloop(*id, *offset, *n, *step, true, body));
+ICOMMAND(IDF_SAFE, loop, "rie", (ident *id, int *n, uint *body), doloop(*id, 0, *n, 1, false, body));
+ICOMMAND(IDF_SAFE, loop+, "riie", (ident *id, int *offset, int *n, uint *body), doloop(*id, *offset, *n, 1, false, body));
+ICOMMAND(IDF_SAFE, loop*, "riie", (ident *id, int *step, int *n, uint *body), doloop(*id, 0, *n, *step, false, body));
+ICOMMAND(IDF_SAFE, loop+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), doloop(*id, *offset, *n, *step, false, body));
+ICOMMAND(IDF_SAFE, looprev, "rie", (ident *id, int *n, uint *body), doloop(*id, 0, *n, 1, true, body));
+ICOMMAND(IDF_SAFE, looprev+, "riie", (ident *id, int *offset, int *n, uint *body), doloop(*id, *offset, *n, 1, true, body));
+ICOMMAND(IDF_SAFE, looprev*, "riie", (ident *id, int *step, int *n, uint *body), doloop(*id, 0, *n, *step, true, body));
+ICOMMAND(IDF_SAFE, looprev+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), doloop(*id, *offset, *n, *step, true, body));
 
 static inline void loopwhile(ident &id, int offset, int n, int step, bool rev, uint *cond, uint *body)
 {
@@ -3916,8 +4605,9 @@ static inline void loopwhile(ident &id, int offset, int n, int step, bool rev, u
         loopirev(n)
         {
             setiter(id, offset + i*step, stack);
-            if(!executebool(cond)) break;
+            if(!executebool(cond) || sandboxspent()) break;
             execute(body);
+            if(sandboxspent()) break;
         }
     }
     else
@@ -3925,22 +4615,23 @@ static inline void loopwhile(ident &id, int offset, int n, int step, bool rev, u
         loopi(n)
         {
             setiter(id, offset + i*step, stack);
-            if(!executebool(cond)) break;
+            if(!executebool(cond) || sandboxspent()) break;
             execute(body);
+            if(sandboxspent()) break;
         }
     }
     poparg(id);
 }
-ICOMMAND(0, loopwhile, "riee", (ident *id, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, 1, false, cond, body));
-ICOMMAND(0, loopwhile+, "riiee", (ident *id, int *offset, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, 1, false, cond, body));
-ICOMMAND(0, loopwhile*, "riiee", (ident *id, int *step, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, *step, false, cond, body));
-ICOMMAND(0, loopwhile+*, "riiiee", (ident *id, int *offset, int *step, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, *step, false, cond, body));
-ICOMMAND(0, loopwhilerev, "riee", (ident *id, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, 1, true, cond, body));
-ICOMMAND(0, loopwhilerev+, "riiee", (ident *id, int *offset, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, 1, true, cond, body));
-ICOMMAND(0, loopwhilerev*, "riiee", (ident *id, int *step, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, *step, true, cond, body));
-ICOMMAND(0, loopwhilerev+*, "riiiee", (ident *id, int *offset, int *step, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, *step, true, cond, body));
+ICOMMAND(IDF_SAFE, loopwhile, "riee", (ident *id, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, 1, false, cond, body));
+ICOMMAND(IDF_SAFE, loopwhile+, "riiee", (ident *id, int *offset, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, 1, false, cond, body));
+ICOMMAND(IDF_SAFE, loopwhile*, "riiee", (ident *id, int *step, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, *step, false, cond, body));
+ICOMMAND(IDF_SAFE, loopwhile+*, "riiiee", (ident *id, int *offset, int *step, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, *step, false, cond, body));
+ICOMMAND(IDF_SAFE, loopwhilerev, "riee", (ident *id, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, 1, true, cond, body));
+ICOMMAND(IDF_SAFE, loopwhilerev+, "riiee", (ident *id, int *offset, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, 1, true, cond, body));
+ICOMMAND(IDF_SAFE, loopwhilerev*, "riiee", (ident *id, int *step, int *n, uint *cond, uint *body), loopwhile(*id, 0, *n, *step, true, cond, body));
+ICOMMAND(IDF_SAFE, loopwhilerev+*, "riiiee", (ident *id, int *offset, int *step, int *n, uint *cond, uint *body), loopwhile(*id, *offset, *n, *step, true, cond, body));
 
-ICOMMAND(0, while, "ee", (uint *cond, uint *body), while(executebool(cond)) { execute(body); });
+ICOMMAND(IDF_SAFE, while, "ee", (uint *cond, uint *body), while(executebool(cond) && !sandboxspent()) { execute(body); });
 
 static inline void loopconc(ident &id, int offset, int n, int step, bool rev, uint *body, bool space)
 {
@@ -3959,6 +4650,7 @@ static inline void loopconc(ident &id, int offset, int n, int step, bool rev, ui
             if(space && i) s.add(' ');
             s.put(vstr, len);
             freearg(v);
+            if(sandboxspent()) break;
         }
     }
     else
@@ -3973,40 +4665,41 @@ static inline void loopconc(ident &id, int offset, int n, int step, bool rev, ui
             if(space && i) s.add(' ');
             s.put(vstr, len);
             freearg(v);
+            if(sandboxspent()) break;
         }
     }
     if(n > 0) poparg(id);
     s.add('\0');
     commandret->setstr(s.disown());
 }
-ICOMMAND(0, loopconcat, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, false, body, true));
-ICOMMAND(0, loopconcat+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, false, body, true));
-ICOMMAND(0, loopconcat*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, false, body, true));
-ICOMMAND(0, loopconcat+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, false, body, true));
-ICOMMAND(0, loopconcatword, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, false, body, false));
-ICOMMAND(0, loopconcatword+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, false, body, false));
-ICOMMAND(0, loopconcatword*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, false, body, false));
-ICOMMAND(0, loopconcatword+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, false, body, false));
-ICOMMAND(0, loopconcatrev, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, true, body, true));
-ICOMMAND(0, loopconcatrev+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, true, body, true));
-ICOMMAND(0, loopconcatrev*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, true, body, true));
-ICOMMAND(0, loopconcatrev+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, true, body, true));
-ICOMMAND(0, loopconcatwordrev, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, true, body, false));
-ICOMMAND(0, loopconcatwordrev+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, true, body, false));
-ICOMMAND(0, loopconcatwordrev*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, true, body, false));
-ICOMMAND(0, loopconcatwordrev+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, true, body, false));
+ICOMMAND(IDF_SAFE, loopconcat, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, false, body, true));
+ICOMMAND(IDF_SAFE, loopconcat+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, false, body, true));
+ICOMMAND(IDF_SAFE, loopconcat*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, false, body, true));
+ICOMMAND(IDF_SAFE, loopconcat+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, false, body, true));
+ICOMMAND(IDF_SAFE, loopconcatword, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, false, body, false));
+ICOMMAND(IDF_SAFE, loopconcatword+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, false, body, false));
+ICOMMAND(IDF_SAFE, loopconcatword*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, false, body, false));
+ICOMMAND(IDF_SAFE, loopconcatword+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, false, body, false));
+ICOMMAND(IDF_SAFE, loopconcatrev, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, true, body, true));
+ICOMMAND(IDF_SAFE, loopconcatrev+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, true, body, true));
+ICOMMAND(IDF_SAFE, loopconcatrev*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, true, body, true));
+ICOMMAND(IDF_SAFE, loopconcatrev+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, true, body, true));
+ICOMMAND(IDF_SAFE, loopconcatwordrev, "rie", (ident *id, int *n, uint *body), loopconc(*id, 0, *n, 1, true, body, false));
+ICOMMAND(IDF_SAFE, loopconcatwordrev+, "riie", (ident *id, int *offset, int *n, uint *body), loopconc(*id, *offset, *n, 1, true, body, false));
+ICOMMAND(IDF_SAFE, loopconcatwordrev*, "riie", (ident *id, int *step, int *n, uint *body), loopconc(*id, 0, *n, *step, true, body, false));
+ICOMMAND(IDF_SAFE, loopconcatwordrev+*, "riiie", (ident *id, int *offset, int *step, int *n, uint *body), loopconc(*id, *offset, *n, *step, true, body, false));
 
 void concat(tagval *v, int n)
 {
     commandret->setstr(conc(v, n, true));
 }
-COMMAND(0, concat, "V");
+COMMAND(IDF_SAFE, concat, "V");
 
 void concatword(tagval *v, int n)
 {
     commandret->setstr(conc(v, n, false));
 }
-COMMAND(0, concatword, "V");
+COMMAND(IDF_SAFE, concatword, "V");
 
 void append(ident *id, tagval *v, bool space)
 {
@@ -4018,8 +4711,8 @@ void append(ident *id, tagval *v, bool space)
     if(id->index < MAXARGS) setarg(*id, r);
     else setalias(*id, r, (identflags&IDF_MAP)!=0);
 }
-ICOMMAND(0, append, "rt", (ident *id, tagval *v), append(id, v, true));
-ICOMMAND(0, appendword, "rt", (ident *id, tagval *v), append(id, v, false));
+ICOMMAND(IDF_SAFE, append, "rt", (ident *id, tagval *v), append(id, v, true));
+ICOMMAND(IDF_SAFE, appendword, "rt", (ident *id, tagval *v), append(id, v, false));
 
 void result(tagval &v)
 {
@@ -4043,7 +4736,7 @@ void result(const vec &v)
     commandret->setstr(newstring(s));
 }
 
-ICOMMANDK(0, result, ID_RESULT, "T", (tagval *v),
+ICOMMANDK(IDF_SAFE, result, ID_RESULT, "T", (tagval *v),
 {
     *commandret = *v;
     v->type = VAL_NULL;
@@ -4072,7 +4765,7 @@ void format(tagval *args, int numargs)
     s.add('\0');
     commandret->setstr(s.disown());
 }
-COMMAND(0, format, "V");
+COMMAND(IDF_SAFE, format, "V");
 
 static const char *liststart = NULL, *listend = NULL, *listquotestart = NULL, *listquoteend = NULL;
 
@@ -4088,6 +4781,7 @@ static inline void skiplist(const char *&p)
 
 static bool parselist(const char *&s, const char *&start = liststart, const char *&end = listend, const char *&quotestart = listquotestart, const char *&quoteend = listquoteend)
 {
+    CSPERFINC(parselist);
     skiplist(s);
     switch(*s)
     {
@@ -4123,6 +4817,7 @@ static bool parselist(const char *&s, const char *&start = liststart, const char
 
 static inline char *listelem(const char *start = liststart, const char *end = listend, const char *quotestart = listquotestart)
 {
+    CSPERFINC(listelem);
     size_t len = end-start;
     char *s = newstring(len);
     if(*quotestart == '"') unescapestring(s, start, end);
@@ -4146,11 +4841,12 @@ char *indexlist(const char *s, int pos)
 
 int listlen(const char *s)
 {
+    CSPERFINC(listlen);
     int n = 0;
     while(parselist(s)) n++;
     return n;
 }
-ICOMMAND(0, listlen, "s", (char *s), intret(listlen(s)));
+ICOMMAND(IDF_SAFE, listlen, "s", (char *s), intret(listlen(s)));
 
 const char *indexlist(const char *s, int pos, int &len)
 {
@@ -4163,6 +4859,7 @@ const char *indexlist(const char *s, int pos, int &len)
 
 void at(tagval *args, int numargs)
 {
+    CSPERFINC(at);
     if(!numargs) return;
     const char *start = args[0].getstr(), *end = start + strlen(start), *qstart = "";
     for(int i = 1; i < numargs; i++)
@@ -4175,14 +4872,14 @@ void at(tagval *args, int numargs)
     }
     commandret->setstr(listelem(start, end, qstart));
 }
-COMMAND(0, at, "si1V");
+COMMAND(IDF_SAFE, at, "si1V");
 
 void substr(char *s, int *start, int *count, int *numargs)
 {
     int len = strlen(s), offset = clamp(*start, 0, len);
     commandret->setstr(newstring(&s[offset], *numargs >= 3 ? clamp(*count, 0, len - offset) : len - offset));
 }
-COMMAND(0, substr, "siiN");
+COMMAND(IDF_SAFE, substr, "siiN");
 
 void chopstr(char *s, int *lim, char *ellipsis)
 {
@@ -4207,7 +4904,7 @@ void chopstr(char *s, int *lim, char *ellipsis)
     }
     else result(s);
 }
-COMMAND(0, chopstr, "sis");
+COMMAND(IDF_SAFE, chopstr, "sis");
 
 void sublist(const char *s, int *skip, int *count, int *numargs)
 {
@@ -4218,13 +4915,13 @@ void sublist(const char *s, int *skip, int *count, int *numargs)
     if(len > 0 && parselist(s, start, end, list, qend)) while(--len > 0 && parselist(s, start, end, qstart, qend));
     commandret->setstr(newstring(list, qend - list));
 }
-COMMAND(0, sublist, "siiN");
+COMMAND(IDF_SAFE, sublist, "siiN");
 
-ICOMMAND(0, stripcolors, "s", (char *s),
+ICOMMAND(IDF_SAFE, stripcolors, "s", (char *s),
 {
     size_t len = strlen(s);
     char *d = newstring(len);
-    filterstring(d, s, false, true, true, false, len);
+    filterstring(d, s, false, true, true, false, false, len);
     stringret(d);
 });
 
@@ -4257,12 +4954,13 @@ void listfind(ident *id, const char *list, const uint *body)
         ++n;
         setiter(*id, newstring(start, end-start), stack);
         if(executebool(body)) { intret(n); goto found; }
+        if(sandboxspent()) break;
     }
     intret(-1);
 found:
     if(n >= 0) poparg(*id);
 }
-COMMAND(0, listfind, "rse");
+COMMAND(IDF_SAFE, listfind, "rse");
 
 void listassoc(ident *id, const char *list, const uint *body)
 {
@@ -4275,14 +4973,14 @@ void listassoc(ident *id, const char *list, const uint *body)
         ++n;
         setiter(*id, newstring(start, end-start), stack);
         if(executebool(body)) { if(parselist(s, start, end, qstart)) stringret(listelem(start, end, qstart)); break; }
-        if(!parselist(s)) break;
+        if(!parselist(s) || sandboxspent()) break;
     }
     if(n >= 0) poparg(*id);
 }
-COMMAND(0, listassoc, "rse");
+COMMAND(IDF_SAFE, listassoc, "rse");
 
 #define LISTFIND(name, fmt, type, init, cmp) \
-    ICOMMAND(0, name, "s" fmt "i", (char *list, type *val, int *skip), \
+    ICOMMAND(IDF_SAFE, name, "s" fmt "i", (char *list, type *val, int *skip), \
     { \
         int n = 0; \
         init; \
@@ -4299,7 +4997,7 @@ LISTFIND(listfind=f, "f", float, , parsefloat(start) == *val);
 LISTFIND(listfind=s, "s", char, int len = (int)strlen(val), int(end-start) == len && !memcmp(start, val, len));
 
 #define LISTASSOC(name, fmt, type, init, cmp) \
-    ICOMMAND(0, name, "s" fmt, (char *list, type *val), \
+    ICOMMAND(IDF_SAFE, name, "s" fmt, (char *list, type *val), \
     { \
         init; \
         for(const char *s = list, *start, *end, *qstart; parselist(s, start, end);) \
@@ -4322,10 +5020,11 @@ void looplist(ident *id, const char *list, const uint *body)
     {
         setiter(*id, listelem(start, end, qstart), stack);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(n) poparg(*id);
 }
-COMMAND(0, looplist, "rse");
+COMMAND(IDF_SAFE, looplist, "rse");
 
 void loopsublist(ident *id, const char *list, int *skip, int *count, const uint *body)
 {
@@ -4337,10 +5036,11 @@ void loopsublist(ident *id, const char *list, int *skip, int *count, const uint 
     {
         setiter(*id, listelem(start, end, qstart), stack);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(n) poparg(*id);
 }
-COMMAND(0, loopsublist, "rsiie");
+COMMAND(IDF_SAFE, loopsublist, "rsiie");
 
 void looplist2(ident *id, ident *id2, const char *list, const uint *body)
 {
@@ -4353,10 +5053,11 @@ void looplist2(ident *id, ident *id2, const char *list, const uint *body)
         setiter(*id, listelem(start, end, qstart), stack);
         setiter(*id2, parselist(s, start, end, qstart) ? listelem(start, end, qstart) : newstring(""), stack2);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(n) { poparg(*id); poparg(*id2); }
 }
-COMMAND(0, looplist2, "rrse");
+COMMAND(IDF_SAFE, looplist2, "rrse");
 
 void looplist3(ident *id, ident *id2, ident *id3, const char *list, const uint *body)
 {
@@ -4370,10 +5071,11 @@ void looplist3(ident *id, ident *id2, ident *id3, const char *list, const uint *
         setiter(*id2, parselist(s, start, end, qstart) ? listelem(start, end, qstart) : newstring(""), stack2);
         setiter(*id3, parselist(s, start, end, qstart) ? listelem(start, end, qstart) : newstring(""), stack3);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(n) { poparg(*id); poparg(*id2); poparg(*id3); }
 }
-COMMAND(0, looplist3, "rrrse");
+COMMAND(IDF_SAFE, looplist3, "rrrse");
 
 void looplist4(ident *id, ident *id2, ident *id3, ident *id4, const char *list, const uint *body)
 {
@@ -4388,10 +5090,11 @@ void looplist4(ident *id, ident *id2, ident *id3, ident *id4, const char *list, 
         setiter(*id3, parselist(s, start, end, qstart) ? listelem(start, end, qstart) : newstring(""), stack3);
         setiter(*id4, parselist(s, start, end, qstart) ? listelem(start, end, qstart) : newstring(""), stack4);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(n) { poparg(*id); poparg(*id2); poparg(*id3); poparg(*id4); }
 }
-COMMAND(0, looplist4, "rrrrse");
+COMMAND(IDF_SAFE, looplist4, "rrrrse");
 
 void looplistn(ident *id, ident *id2, const char *list, const uint *body)
 {
@@ -4404,10 +5107,11 @@ void looplistn(ident *id, ident *id2, const char *list, const uint *body)
         setiter(*id, listelem(start, end, qstart), stack);
         setiter(*id2, n, stack2);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(n) { poparg(*id); poparg(*id2); }
 }
-COMMAND(0, looplistn, "rrse");
+COMMAND(IDF_SAFE, looplistn, "rrse");
 
 void looplistconc(ident *id, ident *id2, const char *list, const uint *body, bool space)
 {
@@ -4430,6 +5134,7 @@ void looplistconc(ident *id, ident *id2, const char *list, const uint *body, boo
         int len = strlen(vstr);
         r.put(vstr, len);
         freearg(v);
+        if(sandboxspent()) break;
     }
     if(n)
     {
@@ -4439,10 +5144,10 @@ void looplistconc(ident *id, ident *id2, const char *list, const uint *body, boo
     r.add('\0');
     commandret->setstr(r.disown());
 }
-ICOMMAND(0, looplistconcat, "rse", (ident *id, char *list, uint *body), looplistconc(id, NULL, list, body, true));
-ICOMMAND(0, looplistconcatword, "rse", (ident *id, char *list, uint *body), looplistconc(id, NULL, list, body, false));
-ICOMMAND(0, looplistconcatn, "rrse", (ident *id, ident *id2, char *list, uint *body), looplistconc(id, id2, list, body, true));
-ICOMMAND(0, looplistconcatwordn, "rrse", (ident *id, ident *id2, char *list, uint *body), looplistconc(id, id2, list, body, false));
+ICOMMAND(IDF_SAFE, looplistconcat, "rse", (ident *id, char *list, uint *body), looplistconc(id, NULL, list, body, true));
+ICOMMAND(IDF_SAFE, looplistconcatword, "rse", (ident *id, char *list, uint *body), looplistconc(id, NULL, list, body, false));
+ICOMMAND(IDF_SAFE, looplistconcatn, "rrse", (ident *id, ident *id2, char *list, uint *body), looplistconc(id, id2, list, body, true));
+ICOMMAND(IDF_SAFE, looplistconcatwordn, "rrse", (ident *id, ident *id2, char *list, uint *body), looplistconc(id, id2, list, body, false));
 
 void listfilter(ident *id, const char *list, const uint *body)
 {
@@ -4461,12 +5166,13 @@ void listfilter(ident *id, const char *list, const uint *body)
             if(r.length()) r.add(' ');
             r.put(qstart, qend-qstart);
         }
+        if(sandboxspent()) break;
     }
     if(n) poparg(*id);
     r.add('\0');
     commandret->setstr(r.disown());
 }
-COMMAND(0, listfilter, "rse");
+COMMAND(IDF_SAFE, listfilter, "rse");
 
 void listcount(ident *id, const char *list, const uint *body)
 {
@@ -4479,11 +5185,12 @@ void listcount(ident *id, const char *list, const uint *body)
         char *val = newstring(start, end-start);
         setiter(*id, val, stack);
         if(executebool(body)) r++;
+        if(sandboxspent()) break;
     }
     if(n) poparg(*id);
     intret(r);
 }
-COMMAND(0, listcount, "rse");
+COMMAND(IDF_SAFE, listcount, "rse");
 
 void prettylist(const char *s, const char *conj)
 {
@@ -4507,7 +5214,7 @@ void prettylist(const char *s, const char *conj)
     p.add('\0');
     commandret->setstr(p.disown());
 }
-COMMAND(0, prettylist, "ss");
+COMMAND(IDF_SAFE, prettylist, "ss");
 
 int listincludes(const char *list, const char *needle, int needlelen)
 {
@@ -4520,7 +5227,7 @@ int listincludes(const char *list, const char *needle, int needlelen)
     }
     return -1;
 }
-ICOMMAND(0, indexof, "ss", (char *list, char *elem), intret(listincludes(list, elem, strlen(elem))));
+ICOMMAND(IDF_SAFE, indexof, "ss", (char *list, char *elem), intret(listincludes(list, elem, strlen(elem))));
 
 char *shrinklist(const char *list, const char *limit, int failover, bool invert)
 {
@@ -4547,10 +5254,10 @@ char *shrinklist(const char *list, const char *limit, int failover, bool invert)
     p.add('\0');
     return newstring(p.getbuf(), p.length()-1);
 }
-ICOMMAND(0, shrinklist, "ssii", (char *s, char *t, int *n, int *v), commandret->setstr(shrinklist(s, t, *n, *v!=0)));
+ICOMMAND(IDF_SAFE, shrinklist, "ssii", (char *s, char *t, int *n, int *v), commandret->setstr(shrinklist(s, t, *n, *v!=0)));
 
 #define LISTMERGECMD(name, init, iter, filter, dir) \
-    ICOMMAND(0, name, "ss", (const char *list, const char *elems), \
+    ICOMMAND(IDF_SAFE, name, "ss", (const char *list, const char *elems), \
     { \
         vector<char> p; \
         init; \
@@ -4596,7 +5303,7 @@ void listsplice(const char *s, const char *vals, int *skip, int *count)
     p.add('\0');
     commandret->setstr(p.disown());
 }
-COMMAND(0, listsplice, "ssii");
+COMMAND(IDF_SAFE, listsplice, "ssii");
 
 ICOMMAND(0, listfiles, "ssi", (char *dir, char *ext, int *filter),
 {
@@ -4631,6 +5338,7 @@ ICOMMAND(0, loopfiles, "rssei", (ident *id, char *dir, char *ext, uint *body, in
     {
         setiter(*id, files[i], stack);
         execute(body);
+        if(sandboxspent()) break;
     }
     if(files.length()) poparg(*id);
 });
@@ -4762,14 +5470,14 @@ void sortlist(char *list, ident *x, ident *y, uint *body, uint *unique)
 
     commandret->setstr(sorted);
 }
-COMMAND(0, sortlist, "srree");
-ICOMMAND(0, uniquelist, "srre", (char *list, ident *x, ident *y, uint *body), sortlist(list, x, y, NULL, body));
+COMMAND(IDF_SAFE, sortlist, "srree");
+ICOMMAND(IDF_SAFE, uniquelist, "srre", (char *list, ident *x, ident *y, uint *body), sortlist(list, x, y, NULL, body));
 
-ICOMMANDV(0, true, 1);
-ICOMMANDV(0, false, 0);
+ICOMMANDV(IDF_SAFE, true, 1);
+ICOMMANDV(IDF_SAFE, false, 0);
 
 #define MATHCMD(name, fmt, type, op, initval, unaryop) \
-    ICOMMANDS(0, name, #fmt "1V", (tagval *args, int numargs), \
+    ICOMMANDS(IDF_SAFE, name, #fmt "1V", (tagval *args, int numargs), \
     { \
         type val; \
         if(numargs >= 2) \
@@ -4788,7 +5496,7 @@ ICOMMANDV(0, false, 0);
 #define MATHFCMD(name, initval, unaryop) MATHFCMDN(name, name, initval, unaryop)
 
 #define CMPCMD(name, fmt, type, op) \
-    ICOMMANDS(0, name, #fmt "1V", (tagval *args, int numargs), \
+    ICOMMANDS(IDF_SAFE, name, #fmt "1V", (tagval *args, int numargs), \
     { \
         bool val; \
         if(numargs >= 2) \
@@ -4839,8 +5547,8 @@ CMPFCMD(>);
 CMPFCMD(<=);
 CMPFCMD(>=);
 
-ICOMMANDK(0, !, ID_NOT, "t", (tagval *a), intret(getbool(*a) ? 0 : 1));
-ICOMMANDK(0, &&, ID_AND, "E1V", (tagval *args, int numargs),
+ICOMMANDK(IDF_SAFE, !, ID_NOT, "t", (tagval *a), intret(getbool(*a) ? 0 : 1));
+ICOMMANDK(IDF_SAFE, &&, ID_AND, "E1V", (tagval *args, int numargs),
 {
     if(!numargs) intret(1);
     else loopi(numargs)
@@ -4851,7 +5559,7 @@ ICOMMANDK(0, &&, ID_AND, "E1V", (tagval *args, int numargs),
         if(!getbool(*commandret)) break;
     }
 });
-ICOMMANDK(0, ||, ID_OR, "E1V", (tagval *args, int numargs),
+ICOMMANDK(IDF_SAFE, ||, ID_OR, "E1V", (tagval *args, int numargs),
 {
     if(!numargs) intret(0);
     else loopi(numargs)
@@ -4872,21 +5580,21 @@ DIVCMD(divf, f, float, val /= val2);
 DIVCMD(modf, f, float, val = fmod(val, val2));
 MATHCMD("pow", f, float, val = pow(val, val2), 0, );
 
-ICOMMAND(0, sin, "f", (float *a), floatret(sin(*a*RAD)));
-ICOMMAND(0, cos, "f", (float *a), floatret(cos(*a*RAD)));
-ICOMMAND(0, tan, "f", (float *a), floatret(tan(*a*RAD)));
-ICOMMAND(0, asin, "f", (float *a), floatret(asin(*a)/RAD));
-ICOMMAND(0, acos, "f", (float *a), floatret(acos(*a)/RAD));
-ICOMMAND(0, atan, "f", (float *a), floatret(atan(*a)/RAD));
-ICOMMAND(0, atan2, "ff", (float *y, float *x), floatret(atan2(*y, *x)/RAD));
-ICOMMAND(0, sqrt, "f", (float *a), floatret(sqrt(*a)));
-ICOMMAND(0, loge, "f", (float *a), floatret(log(*a)));
-ICOMMAND(0, log2, "f", (float *a), floatret(log(*a)/M_LN2));
-ICOMMAND(0, log10, "f", (float *a), floatret(log10(*a)));
-ICOMMAND(0, exp, "f", (float *a), floatret(exp(*a)));
+ICOMMAND(IDF_SAFE, sin, "f", (float *a), floatret(sin(*a*RAD)));
+ICOMMAND(IDF_SAFE, cos, "f", (float *a), floatret(cos(*a*RAD)));
+ICOMMAND(IDF_SAFE, tan, "f", (float *a), floatret(tan(*a*RAD)));
+ICOMMAND(IDF_SAFE, asin, "f", (float *a), floatret(asin(*a)/RAD));
+ICOMMAND(IDF_SAFE, acos, "f", (float *a), floatret(acos(*a)/RAD));
+ICOMMAND(IDF_SAFE, atan, "f", (float *a), floatret(atan(*a)/RAD));
+ICOMMAND(IDF_SAFE, atan2, "ff", (float *y, float *x), floatret(atan2(*y, *x)/RAD));
+ICOMMAND(IDF_SAFE, sqrt, "f", (float *a), floatret(sqrt(*a)));
+ICOMMAND(IDF_SAFE, loge, "f", (float *a), floatret(log(*a)));
+ICOMMAND(IDF_SAFE, log2, "f", (float *a), floatret(log(*a)/M_LN2));
+ICOMMAND(IDF_SAFE, log10, "f", (float *a), floatret(log10(*a)));
+ICOMMAND(IDF_SAFE, exp, "f", (float *a), floatret(exp(*a)));
 
 #define MINMAXCMD(name, fmt, type, op) \
-    ICOMMAND(0, name, #fmt "1V", (tagval *args, int numargs), \
+    ICOMMAND(IDF_SAFE, name, #fmt "1V", (tagval *args, int numargs), \
     { \
         type val = numargs > 0 ? args[0].fmt : 0; \
         for(int i = 1; i < numargs; i++) val = op(val, args[i].fmt); \
@@ -4899,7 +5607,7 @@ MINMAXCMD(minf, f, float, min);
 MINMAXCMD(maxf, f, float, max);
 
 #define CLAMPCMD(name, fmt, type, op) \
-    ICOMMAND(0, name, #fmt "1V", (tagval *args, int numargs), \
+    ICOMMAND(IDF_SAFE, name, #fmt "1V", (tagval *args, int numargs), \
     { \
         type val = numargs > 0 ? args[0].fmt : 0; \
         if(numargs >= 2) val = op(val, args[1].fmt, args[2].fmt); \
@@ -4910,11 +5618,11 @@ MINMAXCMD(maxf, f, float, max);
 CLAMPCMD(clamp, i, int, clamp);
 CLAMPCMD(clampf, f, float, clamp);
 
-ICOMMAND(0, bitscan, "i", (int *n), intret(bitscan(*n)));
+ICOMMAND(IDF_SAFE, bitscan, "i", (int *n), intret(bitscan(*n)));
 
-ICOMMAND(0, abs, "i", (int *n), intret(abs(*n)));
-ICOMMAND(0, absf, "f", (float *n), floatret(fabs(*n)));
-ICOMMAND(0, precf, "fi", (float *a, int *b),
+ICOMMAND(IDF_SAFE, abs, "i", (int *n), intret(abs(*n)));
+ICOMMAND(IDF_SAFE, absf, "f", (float *n), floatret(fabs(*n)));
+ICOMMAND(IDF_SAFE, precf, "fi", (float *a, int *b),
 {
     defformatstring(format, "%%.%df", max(*b, 0));
     defformatstring(retval, format, *a);
@@ -4922,7 +5630,7 @@ ICOMMAND(0, precf, "fi", (float *a, int *b),
 });
 
 #define LISTAVGCOMMAND(name, type) \
-    ICOMMAND(0, name, "V", (tagval *args, int numargs), \
+    ICOMMAND(IDF_SAFE, name, "V", (tagval *args, int numargs), \
     { \
         type val = 0; \
         loopi(numargs) val += args[i].get##type(); \
@@ -4933,12 +5641,12 @@ ICOMMAND(0, precf, "fi", (float *a, int *b),
 LISTAVGCOMMAND(listavg, int);
 LISTAVGCOMMAND(listavgf, float);
 
-ICOMMAND(0, toint, "f", (float *n), intret(int(*n)));
-ICOMMAND(0, floor, "f", (float *n), intret(floor(*n)));
-ICOMMAND(0, ceil, "f", (float *n), intret(ceil(*n)));
-ICOMMAND(0, floorf, "f", (float *n), floatret(floor(*n)));
-ICOMMAND(0, ceilf, "f", (float *n), floatret(ceil(*n)));
-ICOMMAND(0, round, "ff", (float *n, float *k),
+ICOMMAND(IDF_SAFE, toint, "f", (float *n), intret(int(*n)));
+ICOMMAND(IDF_SAFE, floor, "f", (float *n), intret(floor(*n)));
+ICOMMAND(IDF_SAFE, ceil, "f", (float *n), intret(ceil(*n)));
+ICOMMAND(IDF_SAFE, floorf, "f", (float *n), floatret(floor(*n)));
+ICOMMAND(IDF_SAFE, ceilf, "f", (float *n), floatret(ceil(*n)));
+ICOMMAND(IDF_SAFE, round, "ff", (float *n, float *k),
 {
     double step = *k;
     double r = *n;
@@ -4951,7 +5659,7 @@ ICOMMAND(0, round, "ff", (float *n, float *k),
     floatret(float(r));
 });
 
-ICOMMAND(0, cond, "ee2V", (tagval *args, int numargs),
+ICOMMAND(IDF_SAFE, cond, "ee2V", (tagval *args, int numargs),
 {
     for(int i = 0; i < numargs; i += 2)
     {
@@ -4972,7 +5680,7 @@ ICOMMAND(0, cond, "ee2V", (tagval *args, int numargs),
 });
 
 #define CASECOMMAND(name, fmt, type, acc, compare) \
-    ICOMMAND(0, name, fmt "te2V", (tagval *args, int numargs), \
+    ICOMMAND(IDF_SAFE, name, fmt "te2V", (tagval *args, int numargs), \
     { \
         type val = acc; \
         int i; \
@@ -4990,7 +5698,7 @@ CASECOMMAND(casef, "f", float, args[0].getfloat(), args[i].type == VAL_NULL || a
 CASECOMMAND(cases, "s", const char *, args[0].getstr(), args[i].type == VAL_NULL || !strcmp(args[i].getstr(), val));
 CASECOMMAND(cases~, "s", const char *, args[0].getstr(), args[i].type == VAL_NULL || cubecaseequal(args[i].getstr(), val));
 
-ICOMMAND(0, caseif, "te2V", (tagval *args, int numargs),
+ICOMMAND(IDF_SAFE, caseif, "te2V", (tagval *args, int numargs),
 {
     for(int i = 0; i+1 < numargs; i += 2)
     {
@@ -5011,7 +5719,7 @@ ICOMMAND(0, caseif, "te2V", (tagval *args, int numargs),
     }
 });
 
-ICOMMAND(0, doif, "te2V", (tagval *args, int numargs),
+ICOMMAND(IDF_SAFE, doif, "te2V", (tagval *args, int numargs),
 {
     for(int i = 0; i+1 < numargs; i += 2)
     {
@@ -5028,8 +5736,8 @@ ICOMMAND(0, doif, "te2V", (tagval *args, int numargs),
     }
 });
 
-ICOMMAND(0, rnd, "ii", (int *a, int *b), intret(*a - *b > 0 ? rnd(*a - *b) + *b : *b));
-ICOMMAND(0, rndstr, "i", (int *len),
+ICOMMAND(IDF_SAFE, rnd, "ii", (int *a, int *b), intret(*a - *b > 0 ? rnd(*a - *b) + *b : *b));
+ICOMMAND(IDF_SAFE, rndstr, "i", (int *len),
 {
     int n = clamp(*len, 0, 10000);
     char *s = newstring(n);
@@ -5046,7 +5754,7 @@ ICOMMAND(0, rndstr, "i", (int *len),
     stringret(s);
 });
 
-ICOMMAND(0, tohex, "ii", (int *n, int *p),
+ICOMMAND(IDF_SAFE, tohex, "ii", (int *n, int *p),
 {
     const int len = 20;
     char *buf = newstring(len);
@@ -5054,13 +5762,13 @@ ICOMMAND(0, tohex, "ii", (int *n, int *p),
     stringret(buf);
 });
 
-ICOMMAND(0, echo, "C", (char *s), conoutf(colourwhite, "%s", s));
-ICOMMAND(0, echocolour, "iC", (int *c, char *s), conoutf(*c, "%s", s));
-ICOMMAND(0, error, "C", (char *s), conoutf(colourred, "%s", s));
-ICOMMAND(0, eventf, "iC", (int *c, char *s), eventf(*c, "%s", s));
+ICOMMAND(IDF_SAFE, echo, "C", (char *s), conoutf(colourwhite, "%s", s));
+ICOMMAND(IDF_SAFE, echocolour, "iC", (int *c, char *s), conoutf(*c, "%s", s));
+ICOMMAND(IDF_SAFE, error, "C", (char *s), conoutf(colourred, "%s", s));
+ICOMMAND(IDF_SAFE, eventf, "iC", (int *c, char *s), eventf(*c, "%s", s));
 
 #define CMPSCMD(func, name, op) \
-    ICOMMAND(0, name, "s1V", (tagval *args, int numargs), \
+    ICOMMAND(IDF_SAFE, name, "s1V", (tagval *args, int numargs), \
     { \
         bool val = false; \
         if(numargs >= 2) \
@@ -5089,7 +5797,7 @@ CMPSCMD(cubecasecmp, <~=s, <=);
 CMPSCMD(cubecasecmp, >~=s, >=);
 
 #define CMPSNCMD(func, name, op) \
-    ICOMMAND(0, name, "s1V", (tagval *args, int numargs), \
+    ICOMMAND(IDF_SAFE, name, "s1V", (tagval *args, int numargs), \
     { \
         bool val = false; \
         if(numargs >= 3) \
@@ -5118,8 +5826,8 @@ CMPSNCMD(cubecasecmp, >~sn, >);
 CMPSNCMD(cubecasecmp, <~=sn, <=);
 CMPSNCMD(cubecasecmp, >~=sn, >=);
 
-ICOMMAND(0, strstr, "ss", (char *a, char *b), { char *s = strstr(a, b); intret(s ? s-a : -1); });
-ICOMMAND(0, strrstr, "ss", (char *a, char *b),
+ICOMMAND(IDF_SAFE, strstr, "ss", (char *a, char *b), { char *s = strstr(a, b); intret(s ? s-a : -1); });
+ICOMMAND(IDF_SAFE, strrstr, "ss", (char *a, char *b),
 {
     if(!b[0]) intret(strlen(a));
     else
@@ -5129,19 +5837,37 @@ ICOMMAND(0, strrstr, "ss", (char *a, char *b),
         intret(last ? last-a : -1);
     }
 });
-ICOMMAND(0, strcasestr, "ss", (char *a, char *b), { char *s = cubecasefind(a, b); intret(s ? s-a : -1); });
-ICOMMAND(0, strmatch, "ss", (char *a, char *b), { intret(cubematchstr(a, b) ? 1 : 0); });
-ICOMMAND(0, strcasematch, "ss", (char *a, char *b), { intret(cubematchstr(a, b, true) ? 1 : 0); });
-ICOMMAND(0, strpattern, "ss", (char *a, char *b), { intret(cubepattern(a, b)); });
-ICOMMAND(0, strcasepattern, "ss", (char *a, char *b), { intret(cubepattern(a, b, true)); });
+ICOMMAND(IDF_SAFE, strcasestr, "ss", (char *a, char *b), { char *s = cubecasefind(a, b); intret(s ? s-a : -1); });
+ICOMMAND(IDF_SAFE, strmatch, "ss", (char *a, char *b), { intret(cubematchstr(a, b) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strcasematch, "ss", (char *a, char *b), { intret(cubematchstr(a, b, true) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strpattern, "ss", (char *a, char *b), { intret(cubepattern(a, b)); });
+ICOMMAND(IDF_SAFE, strcasepattern, "ss", (char *a, char *b), { intret(cubepattern(a, b, true)); });
+ICOMMAND(IDF_SAFE, strregex, "ss", (char *a, char *b), { intret(cuberegex(a, b) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strcaseregex, "ss", (char *a, char *b), { intret(cuberegex(a, b, true) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strprefix, "ss", (char *a, char *b), { size_t n = strlen(b); intret(!strncmp(a, b, n) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strcaseprefix, "ss", (char *a, char *b), { size_t n = strlen(b); intret(!cubecasecmp(a, b, n) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strsuffix, "ss", (char *a, char *b), { size_t al = strlen(a); size_t bl = strlen(b); intret(al >= bl && !strcmp(a + al - bl, b) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, strcasesuffix, "ss", (char *a, char *b), { size_t al = strlen(a); size_t bl = strlen(b); intret(al >= bl && !cubecasecmp(a + al - bl, b) ? 1 : 0); });
+ICOMMAND(IDF_SAFE, ipmatch, "ss", (char *ip, char *cidr),
+{
+    if(!*ip || !*cidr || (!isdigit(uchar(*cidr)) && *cidr != '*')) { intret(0); return; }
+    ENetAddress addr;
+    addr.host = ENET_HOST_ANY;
+    addr.port = 0;
+    if(enet_address_set_host_ip(&addr, ip) < 0) { intret(0); return; }
+    ipmask m;
+    m.parse(cidr);
+    if(!m.mask && !strchr(cidr, '/')) { intret(0); return; }
+    intret(m.check(addr.host) ? 1 : 0);
+});
 
-ICOMMAND(0, strlen, "s", (char *s), intret(strlen(s)));
-ICOMMAND(0, strcode, "si", (char *s, int *i), intret(*i > 0 ? (memchr(s, 0, *i) ? 0 : uchar(s[*i])) : uchar(s[0])));
-ICOMMAND(0, codestr, "i", (int *i), { char *s = newstring(1); s[0] = char(*i); s[1] = '\0'; stringret(s); });
-ICOMMAND(0, struni, "si", (char *s, int *i), intret(*i > 0 ? (memchr(s, 0, *i) ? 0 : cube2uni(s[*i])) : cube2uni(s[0])));
-ICOMMAND(0, unistr, "i", (int *i), { char *s = newstring(1); s[0] = uni2cube(*i); s[1] = '\0'; stringret(s); });
+ICOMMAND(IDF_SAFE, strlen, "s", (char *s), intret(strlen(s)));
+ICOMMAND(IDF_SAFE, strcode, "si", (char *s, int *i), intret(*i > 0 ? (memchr(s, 0, *i) ? 0 : uchar(s[*i])) : uchar(s[0])));
+ICOMMAND(IDF_SAFE, codestr, "i", (int *i), { char *s = newstring(1); s[0] = char(*i); s[1] = '\0'; stringret(s); });
+ICOMMAND(IDF_SAFE, struni, "si", (char *s, int *i), intret(*i > 0 ? (memchr(s, 0, *i) ? 0 : cube2uni(s[*i])) : cube2uni(s[0])));
+ICOMMAND(IDF_SAFE, unistr, "i", (int *i), { char *s = newstring(1); s[0] = uni2cube(*i); s[1] = '\0'; stringret(s); });
 
-ICOMMAND(0, strpbrk, "ssi", (char *str, char *chars, int *begin),
+ICOMMAND(IDF_SAFE, strpbrk, "ssi", (char *str, char *chars, int *begin),
 {
     if(*begin < 0 || *begin >= int(strlen(str))) intret(-1);
     else
@@ -5152,7 +5878,7 @@ ICOMMAND(0, strpbrk, "ssi", (char *str, char *chars, int *begin),
 });
 
 // Function to check if all characters are preset in a string
-ICOMMAND(0, strhaschars, "ss", (char *str, char *chars),
+ICOMMAND(IDF_SAFE, strhaschars, "ss", (char *str, char *chars),
 {
     bool haschars = true;
     int len = strlen(chars);
@@ -5192,10 +5918,10 @@ int naturalsort(const char *a, const char *b)
         else { ++a; ++b; }
     }
 }
-ICOMMAND(0, naturalsort, "ss", (char *a, char *b), intret(naturalsort(a,b)<=0));
+ICOMMAND(IDF_SAFE, naturalsort, "ss", (char *a, char *b), intret(naturalsort(a,b)<=0));
 
 #define STRMAPCOMMAND(name, map) \
-    ICOMMAND(0, name, "s", (char *s), \
+    ICOMMAND(IDF_SAFE, name, "s", (char *s), \
     { \
         int len = strlen(s); \
         char *m = newstring(len); \
@@ -5231,8 +5957,8 @@ char *strreplace(const char *s, const char *oldval, const char *newval, const ch
     }
 }
 
-ICOMMAND(0, strreplace, "ssss", (char *s, char *o, char *n, char *n2), commandret->setstr(strreplace(s, o, n, n2[0] ? n2 : n, false)));
-ICOMMAND(0, strcasereplace, "ssss", (char *s, char *o, char *n, char *n2), commandret->setstr(strreplace(s, o, n, n2[0] ? n2 : n, true)));
+ICOMMAND(IDF_SAFE, strreplace, "ssss", (char *s, char *o, char *n, char *n2), commandret->setstr(strreplace(s, o, n, n2[0] ? n2 : n, false)));
+ICOMMAND(IDF_SAFE, strcasereplace, "ssss", (char *s, char *o, char *n, char *n2), commandret->setstr(strreplace(s, o, n, n2[0] ? n2 : n, true)));
 
 void strsplice(const char *s, const char *vals, int *skip, int *count)
 {
@@ -5246,7 +5972,7 @@ void strsplice(const char *s, const char *vals, int *skip, int *count)
     p[slen - len + vlen] = '\0';
     commandret->setstr(p);
 }
-COMMAND(0, strsplice, "ssii");
+COMMAND(IDF_SAFE, strsplice, "ssii");
 
 struct eventcallback
 {
@@ -5255,7 +5981,7 @@ struct eventcallback
 };
 vector<eventcallback> eventcallbacks;
 
-ICOMMAND(0, onevent, "ir", (int *event, ident *callback),
+ICOMMAND(IDF_SAFE, onevent, "ir", (int *event, ident *callback),
 {
     if(callback->type != ID_ALIAS) return;
 
@@ -5272,7 +5998,7 @@ ICOMMAND(0, onevent, "ir", (int *event, ident *callback),
     ec.callback = callback;
 });
 
-ICOMMAND(0, remcallback, "ir", (int *event, ident *callback),
+ICOMMAND(IDF_SAFE, remcallback, "ir", (int *event, ident *callback),
 {
     if(callback->type != ID_ALIAS) return;
 
@@ -5287,8 +6013,52 @@ ICOMMAND(0, remcallback, "ir", (int *event, ident *callback),
     }
 });
 
+// whether a relative path lands in temp/, where downloaded content lives, however it is spelt: "./temp/x", "Temp\\x", "temp./x" or behind an image's <flags>
+bool intempdir(const char *name)
+{
+    string s;
+    if(strlen(name) >= sizeof(s)) return true; // too long to check whole, so it counts as there
+    copystring(s, name);
+    path(s);
+    for(const char *p = s; *p;)
+    {
+        while(*p == '<') { const char *e = strchr(p, '>'); if(!e) break; p = e+1; }
+        for(;;) // as ".//temp" is still temp/ below the home directory
+        {
+            if(*p == PATHDIV) p++;
+            else if(*p == '.' && p[1] == PATHDIV) p += 2;
+            else break;
+        }
+        if(!strncasecmp(p, "temp", 4))
+        {
+            const char *e = p+4;
+            while(*e == '.' || *e == ' ') e++; // Windows drops these from the end of a folder's name
+            if(!*e || *e == PATHDIV || *e == '&') return true;
+        }
+        p = strchr(p, '&');
+        if(!p) break;
+        p++;
+    }
+    return false;
+}
+
+// a file the engine loads for Map script, such as a model's config, can't be downloaded content or outside the game's folders
+bool sandboxpath(const char *name)
+{
+    if(!name || !*name) return true;
+    if(name[0] == '/' || name[0] == '\\' || (name[0] && name[1] == ':')) return false;
+    if(intempdir(name)) return false;
+    return !strstr(name, "..");
+}
+
+void clearmapcallbacks()
+{
+    loopvrev(eventcallbacks) if(eventcallbacks[i].flags&IDF_MAP || eventcallbacks[i].callback->flags&IDF_MAP) eventcallbacks.remove(i);
+}
+
 void triggereventcallbacks(int event)
 {
+    scriptscope scope(SCRIPT_EVENT, event >= 0 && event < CMD_EVENT_MAX ? CMD_EVENT_STR[event] : "unknown");
     loopv(eventcallbacks)
     {
         eventcallback &ec = eventcallbacks[i];
@@ -5306,35 +6076,75 @@ void triggereventcallbacks(int event)
 struct sleepcmd
 {
     int delay, millis, flags;
+    bool real;
     char *command;
+    scriptorigin from; // what scheduled it, past any timers in between
 };
 vector<sleepcmd> sleepcmds;
 
-void addsleep(int *msec, char *cmd)
+// names a kept script origin refers to, which have to outlive the window or file they came from
+static const char *internorigin(const char *name)
+{
+    if(!name) return NULL;
+    static hashtable<const char *, const char *> names;
+    const char **found = names.access(name);
+    if(found) return *found;
+    char *s = newstring(name);
+    names[s] = s;
+    return s;
+}
+
+// real timers count totalmillis, which keeps running while paused and ignores gamespeed
+void addsleep(int *msec, char *cmd, int *real)
 {
     sleepcmd &s = sleepcmds.add();
     s.delay = max(*msec, 1);
-    s.millis = lastmillis;
+    s.real = *real != 0;
+    s.millis = s.real ? totalmillis : lastmillis;
     s.command = newstring(cmd);
     s.flags = identflags;
+    const scriptorigin *o = curscriptorigin;
+    while(o && o->type == SCRIPT_TIMER) o = o->from;
+    s.from.type = o ? o->type : SCRIPT_NONE;
+    s.from.name = o ? internorigin(o->name) : NULL;
+    s.from.action = o ? internorigin(o->action) : NULL;
+    s.from.from = NULL;
 }
 
-ICOMMAND(0, sleep, "is", (int *a, char *b), addsleep(a, b));
+ICOMMAND(IDF_SAFE, sleep, "isi", (int *a, char *b, int *c), addsleep(a, b, c));
 
-void checksleep(int millis)
+void checksleep()
 {
     loopv(sleepcmds)
     {
         sleepcmd &s = sleepcmds[i];
-        if(millis - s.millis >= s.delay)
+        if((s.real ? totalmillis : lastmillis) - s.millis >= s.delay)
         {
             char *cmd = s.command; // execute might create more sleep commands
             s.command = NULL;
+            scriptorigin from = s.from;
             int oldflags = identflags;
             identflags = s.flags;
-            execute(cmd);
+            bool spent = false;
+            {
+                scriptscope scope(SCRIPT_TIMER, NULL, NULL, from.type != SCRIPT_NONE ? &from : NULL);
+                // a map's timer has steps of its own, and one that uses them up stops all the map's timers, as one can start itself again each frame
+                if((identflags&(IDF_MAP|IDF_LIFTED)) == IDF_MAP)
+                {
+                    sandboxscope budget(SANDBOX_STEPS);
+                    execute(cmd);
+                    spent = budget.spent();
+                }
+                else execute(cmd);
+            }
             identflags = oldflags;
             delete[] cmd;
+            if(spent)
+            {
+                conoutf(colourorange, "Sandbox: a Map script timer used up its steps, so the map's timers are stopped until the map loads");
+                clearsleep(true);
+                return;
+            }
             if(sleepcmds.inrange(i) && !sleepcmds[i].command) sleepcmds.remove(i--);
         }
     }
@@ -5352,7 +6162,7 @@ void clearsleep(bool clearmapdefs)
     sleepcmds.shrink(len);
 }
 
-ICOMMAND(0, clearsleep, "i", (int *mapdefs), clearsleep(*mapdefs!=0 || identflags&IDF_MAP));
+ICOMMAND(IDF_SAFE, clearsleep, "i", (int *mapdefs), clearsleep(*mapdefs!=0 || identflags&IDF_MAP));
 ICOMMAND(0, exists, "ss", (char *a, char *b), intret(fileexists(a, *b ? b : "r")));
 
 void getvariable(int num)
@@ -5374,25 +6184,41 @@ void getvariable(int num)
 }
 ICOMMAND(0, getvariable, "i", (int *n), getvariable(*n));
 
-void getvarinfo(int n, int types, int notypes, int flags, int noflags, char *str, int searchtype)
+static bool varchanged(ident &id)
+{
+    switch(id.type)
+    {
+        case ID_VAR: return *id.storage.i != id.def.i;
+        case ID_FVAR: return *id.storage.f != id.def.f;
+        case ID_SVAR: return strcmp(*id.storage.s, id.def.s) != 0;
+        default: return false;
+    }
+}
+
+void getvarinfo(int n, int types, int notypes, int flags, int noflags, char *str, int searchtype, bool changed)
 {
     static vector<ident *> ids[2];
     static int lastupdate = 0, lasttypes = 0, lastnotypes = 0, lastflags = 0, lastnoflags = 0, curids = 0;
-    if(ids[0].empty() || !lastupdate || types != lasttypes || notypes != lastnotypes || flags != lastflags || noflags != lastnoflags || totalmillis-lastupdate >= 60000)
+    static bool lastchanged = false;
+    bool rebuilt = false;
+    // values change while listing only changed ones, so recheck them on each count query
+    if(ids[0].empty() || !lastupdate || types != lasttypes || notypes != lastnotypes || flags != lastflags || noflags != lastnoflags || changed != lastchanged || (changed && n < 0) || totalmillis-lastupdate >= 60000)
     {
         loopi(2) ids[i].setsize(0);
-        enumerate(idents, ident, id, if((!types || (1<<id.type)&types) && (!notypes || !((1<<id.type)&notypes)) && (!flags || id.flags&flags) && (!noflags || !(id.flags&noflags))) ids[0].add(&id));
+        enumerate(idents, ident, id, if((!types || (1<<id.type)&types) && (!notypes || !((1<<id.type)&notypes)) && (!flags || id.flags&flags) && (!noflags || !(id.flags&noflags)) && (!changed || varchanged(id))) ids[0].add(&id));
         lastupdate = totalmillis;
         lasttypes = types;
         lastnotypes = notypes;
         lastflags = flags;
         lastnoflags = noflags;
+        lastchanged = changed;
         ids[0].sortname();
+        rebuilt = true;
     }
     if(str && *str)
     {
         static char *laststr = NULL;
-        if(ids[1].empty() || !laststr || strcmp(str, laststr))
+        if(rebuilt || ids[1].empty() || !laststr || strcmp(str, laststr))
         {
             ids[1].setsize(0);
             loopv(ids[0]) switch(searchtype)
@@ -5426,14 +6252,14 @@ void getvarinfo(int n, int types, int notypes, int flags, int noflags, char *str
     else if(ids[curids].inrange(n)) result(ids[curids][n]->name);
 }
 
-ICOMMAND(0, getvarinfo, "biiiisi", (int *n, int *w, int *x, int *t, int *o, char *s, int *r), getvarinfo(*n, *w, *x, *t, *o, s, *r));
+ICOMMAND(0, getvarinfo, "biiiisii", (int *n, int *w, int *x, int *t, int *o, char *s, int *r, int *c), getvarinfo(*n, *w, *x, *t, *o, s, *r, *c!=0));
 
 void hexcolour(int *n)
 {
     defformatstring(s, *n >= 0 && uint(*n) <= 0xFFFFFFFFU ? (*n <= 0xFFFFFF ? "0x%.6X" : "0x%.8X") : "%d", *n);
     result(s);
 }
-COMMAND(0, hexcolour, "i");
+COMMAND(IDF_SAFE, hexcolour, "i");
 
 void genkey(char *s)
 {
@@ -5450,39 +6276,64 @@ bool hasflag(const char *flags, char f)
         if(*c == f) return true;
     return false;
 }
-ICOMMAND(0, hasflag, "ss", (char *s, char *f), intret(*s && *f && hasflag(s, *f) ? 1 : 0));
+ICOMMAND(IDF_SAFE, hasflag, "ss", (char *s, char *f), intret(*s && *f && hasflag(s, *f) ? 1 : 0));
 
-ICOMMAND(0, veccolour, "i", (int *c), result(vec::fromcolor(*c)));
+ICOMMAND(IDF_SAFE, veccolour, "i", (int *c), result(vec::fromcolor(*c)));
 
 void veccolourhsv(int *c) { result(colourrgbtohsv(vec::fromcolor(*c))); }
-COMMAND(0, veccolourhsv, "i");
+COMMAND(IDF_SAFE, veccolourhsv, "i");
 
 void veccolourrgbtohsv(float *r, float *g, float *b) { result(colourrgbtohsv(vec(*r, *g, *b))); }
-COMMAND(0, veccolourrgbtohsv, "fff");
+COMMAND(IDF_SAFE, veccolourrgbtohsv, "fff");
 
 void veccolourhsvtorgb(float *h, float *s, float *v) { result(colourhsvtorgb(vec(*h, *s, *v))); }
-COMMAND(0, veccolourhsvtorgb, "fff");
+COMMAND(IDF_SAFE, veccolourhsvtorgb, "fff");
 
 void intcolour(float *r, float *g, float *b) { intret(vec(*r, *g, *b).tohexcolor()); }
-COMMAND(0, intcolour, "fff");
+COMMAND(IDF_SAFE, intcolour, "fff");
 
 void intcolourhsv(float *h, float *s, float *v) { intret(colourhsvtorgb(vec(*h, *s, *v)).tohexcolor()); }
-COMMAND(0, intcolourhsv, "fff");
+COMMAND(IDF_SAFE, intcolourhsv, "fff");
 
 void intcolourb(int *r, int *g, int *b) { intret(bvec(*r, *g, *b).tohexcolor()); }
-COMMAND(0, intcolourb, "iii");
+COMMAND(IDF_SAFE, intcolourb, "iii");
 
 int scalecolour(int c, int m) { return vec::fromcolor(c).mul(vec::fromcolor(m)).tohexcolor(); }
-ICOMMAND(0, scalecolour, "ii", (int *c, int *m), intret(scalecolour(*c, *m)));
+ICOMMAND(IDF_SAFE, scalecolour, "ii", (int *c, int *m), intret(scalecolour(*c, *m)));
 
 int modcolour(int c, float m) { return vec::fromcolor(c).mul(m).tohexcolor(); }
-ICOMMAND(0, modcolour, "if", (int *c, float *m), intret(modcolour(*c, *m)));
+ICOMMAND(IDF_SAFE, modcolour, "if", (int *c, float *m), intret(modcolour(*c, *m)));
 
 int mulcolour(int c, int m) { return vec::fromcolor(c).mul(vec::fromcolor(m)).tohexcolor(); }
-ICOMMAND(0, mulcolour, "ii", (int *c, int *m), intret(mulcolour(*c, *m)));
+ICOMMAND(IDF_SAFE, mulcolour, "ii", (int *c, int *m), intret(mulcolour(*c, *m)));
 
 int skewcolour(int c, int m, float s) { return vec::fromcolor(c).mul(1-s).add(vec::fromcolor(m).mul(s)).clamp(0.f, 1.f).tohexcolor(); }
-ICOMMAND(0, skewcolour, "iif", (int *c, int *m, float *s), intret(skewcolour(*c, *m, clamp(*s, 0.f, 1.f))));
+ICOMMAND(IDF_SAFE, skewcolour, "iif", (int *c, int *m, float *s), intret(skewcolour(*c, *m, clamp(*s, 0.f, 1.f))));
+
+FVAR(IDF_PERSIST, textcolourlevel, 0, 0.55f, 1); // minimum luma of a colour drawn as text
+
+// lifts a colour to the minimum luma by scaling it up, then mixing in white for what scaling can't reach
+int textcolour(int c, float level)
+{
+    vec v = vec::fromcolor(c);
+    float luma = v.dot(vec(0.2126f, 0.7152f, 0.0722f));
+    if(luma >= level) return c;
+    float peak = max(v.x, max(v.y, v.z));
+    if(peak > 0)
+    {
+        float scale = min(level / luma, 1 / peak);
+        v.mul(scale);
+        luma *= scale;
+    }
+    if(luma < level)
+    {
+        float mix = (level - luma) / (1 - luma);
+        v.mul(1 - mix).add(mix);
+    }
+    return v.clamp(0.f, 1.f).tohexcolor();
+}
+int textcolour(int c) { return textcolour(c, textcolourlevel); }
+ICOMMAND(IDF_SAFE, textcolour, "i", (int *c), intret(textcolour(*c)));
 
 float magcolour(int c, bool renorm = false)
 {
@@ -5490,41 +6341,41 @@ float magcolour(int c, bool renorm = false)
     if(renorm) mag *= 0.57735054f; // 1/sqrt(3) or 1.73205f
     return mag;
 }
-ICOMMAND(0, magcolour, "ib", (int *c, int *r), floatret(magcolour(*c, *r >= 0 ? *r != 0 : false)));
+ICOMMAND(IDF_SAFE, magcolour, "ib", (int *c, int *r), floatret(magcolour(*c, *r >= 0 ? *r != 0 : false)));
 
 float distcolour(int c, int m) { return vec::fromcolor(c).dist(vec::fromcolor(m)); }
-ICOMMAND(0, distcolour, "ii", (int *c, int *m), floatret(distcolour(*c, *m)));
+ICOMMAND(IDF_SAFE, distcolour, "ii", (int *c, int *m), floatret(distcolour(*c, *m)));
 
 int normcolour(int c) { return vec::fromcolor(c).normalize().tohexcolor(); }
-ICOMMAND(0, normcolour, "i", (int *c), intret(normcolour(*c)));
+ICOMMAND(IDF_SAFE, normcolour, "i", (int *c), intret(normcolour(*c)));
 
 void modcolourhsv(int *c, float *h, float *s, float *v)
 {
     vec newcol = colourrgbmodhsv(vec::fromcolor(*c), vec(*h, *s, *v));
     intret(newcol.tohexcolor());
 }
-COMMAND(0, modcolourhsv, "ifff");
+COMMAND(IDF_SAFE, modcolourhsv, "ifff");
 
 void modcolourhsvvec(float *r, float *g, float *b, float *h, float *s, float *v)
 {
     vec newcol = colourrgbmodhsv(vec(*r, *g, *b), vec(*h, *s, *v));
     result(newcol);
 }
-COMMAND(0, modcolourhsvvec, "ffffff");
+COMMAND(IDF_SAFE, modcolourhsvvec, "ffffff");
 
 void lerpcolourhsv(int *c, int *m, float *t, int *mask)
 {
     vec newcol = colourrgblerphsv(vec::fromcolor(*c), vec::fromcolor(*m), *t, *mask ? *mask : HSV_MASK_ALL);
     intret(newcol.tohexcolor());
 }
-COMMAND(0, lerpcolourhsv, "iifi");
+COMMAND(IDF_SAFE, lerpcolourhsv, "iifi");
 
 void lerpcolourhsvvec(float *r, float *g, float *b, float *r2, float *g2, float *b2, float *t, int *mask)
 {
     vec newcol = colourrgblerphsv(vec(*r, *g, *b), vec(*r2, *g2, *b2), *t, *mask ? *mask : HSV_MASK_ALL);
     result(newcol);
 }
-COMMAND(0, lerpcolourhsvvec, "fffffffi");
+COMMAND(IDF_SAFE, lerpcolourhsvvec, "fffffffi");
 
 char *limitstring(const char *str, size_t len)
 {
@@ -5532,20 +6383,20 @@ char *limitstring(const char *str, size_t len)
     copystring(limitstrtext, str, len);
     return limitstrtext;
 }
-ICOMMAND(0, limitstring, "si", (char *s, int *n), result(limitstring(s, *n)));
+ICOMMAND(IDF_SAFE, limitstring, "si", (char *s, int *n), result(limitstring(s, *n)));
 
-ICOMMAND(0, lerp,    "iif", (int *a, int *b, float *t),     intret(lerp(*a, *b, *t)));
-ICOMMAND(0, lerpf,   "fff", (float *a, float *b, float *t), floatret(lerp(*a, *b, *t)));
-ICOMMAND(0, lerp360, "fff", (float *a, float *b, float *t), floatret(lerp360(*a, *b, *t)));
+ICOMMAND(IDF_SAFE, lerp,    "iif", (int *a, int *b, float *t),     intret(lerp(*a, *b, *t)));
+ICOMMAND(IDF_SAFE, lerpf,   "fff", (float *a, float *b, float *t), floatret(lerp(*a, *b, *t)));
+ICOMMAND(IDF_SAFE, lerp360, "fff", (float *a, float *b, float *t), floatret(lerp360(*a, *b, *t)));
 
-ICOMMAND(0, animstep, "fii", (float *value, int *ms, int *dir),
+ICOMMAND(IDF_SAFE, animstep, "fii", (float *value, int *ms, int *dir),
 {
     float change = (1.0f / (*ms / (float)curtime) * *dir);
 
     floatret(clamp(*value + change, 0.0f, 1.0f));
 });
 
-ICOMMAND(0, smoothstep, "f", (float *t), floatret(smoothinterp(clamp(*t, 0.0f, 1.0f))));
+ICOMMAND(IDF_SAFE, smoothstep, "f", (float *t), floatret(smoothinterp(clamp(*t, 0.0f, 1.0f))));
 
 struct mrandom
 {
@@ -5583,7 +6434,7 @@ int mrnd(int delay, int limit, int millis)
     m.value = rnd(m.limit);
     return m.value;
 }
-ICOMMAND(0, mrnd, "iii", (int *delay, int *limit, int *millis), intret(mrnd(*delay, *limit, *millis > 0 ? *millis : lastmillis)));
+ICOMMAND(IDF_SAFE, mrnd, "iii", (int *delay, int *limit, int *millis), intret(mrnd(*delay, *limit, *millis > 0 ? *millis : lastmillis)));
 
 void clear_command()
 {
@@ -5648,8 +6499,8 @@ int getpulsehexcol(int n, int cycle)
     if(n >= 0) return n;
     return pulsehexcol(INVPULSE(n), cycle);
 }
-ICOMMAND(0, pulsecolour, "ib", (int *n, int *cycle), intret(pulsehexcol(*n, *cycle >= -1 ? *cycle : int(PULSE_CYCLE))));
-ICOMMAND(0, getpulsecolour, "ib", (int *n, int *cycle), intret(getpulsehexcol(*n, *cycle >= -1 ? *cycle : int(PULSE_CYCLE))));
+ICOMMAND(IDF_SAFE, pulsecolour, "ib", (int *n, int *cycle), intret(pulsehexcol(*n, *cycle >= -1 ? *cycle : int(PULSE_CYCLE))));
+ICOMMAND(IDF_SAFE, getpulsecolour, "ib", (int *n, int *cycle), intret(getpulsehexcol(*n, *cycle >= -1 ? *cycle : int(PULSE_CYCLE))));
 
 #ifndef STANDALONE
 vec pulsecolour(physent *d, int n, int cycle)
@@ -5693,6 +6544,80 @@ const char *getprintable(int arg)
     buf[1] = '\0';
     return buf;
 }
-ICOMMAND(0, getprintable, "i", (int *n), result(getprintable(*n)));
+ICOMMAND(IDF_SAFE, getprintable, "i", (int *n), result(getprintable(*n)));
 
-ICOMMAND(0, popcount, "i", (int *n), intret(POPCOUNT(*n)));
+ICOMMAND(IDF_SAFE, popcount, "i", (int *n), intret(POPCOUNT(*n)));
+
+#ifdef CSPERF
+void csperfnewstring()
+{
+    csperf.newstrsall++;
+    if(rundepth) csperf.newstrs++;
+}
+
+static void csperfreset()
+{
+    csperf = csperfstate();
+    csperf.startframe = frameloops;
+}
+COMMAND(0, csperfreset, "");
+
+static void csperfreport(const char *tag)
+{
+    double f = max(frameloops - csperf.startframe, 1), ms = 1000.0/SDL_GetPerformanceFrequency();
+    conoutf(colourwhite, "CSPERF %s frames=%d runms=%.3f compilems=%.3f ops=%.0f compiles=%.2f cachehit=%.2f cachemiss=%.2f aliascall=%.1f aliascompile=%.2f aliasdiscard=%.2f "
+        "forcecode=%.2f comcall=%.1f callcmd=%.1f strlookup=%.1f parselist=%.1f conc=%.1f lockwalk=%.1f newstrs=%.1f newstrsall=%.1f compqueued=%.2f compdone=%.2f",
+        tag, int(f), csperf.runticks*ms/f, csperf.compileticks*ms/f, csperf.ops/f, csperf.compiles/f, csperf.cachehit/f, csperf.cachemiss/f, csperf.aliascall/f, csperf.aliascompile/f,
+        csperf.aliasdiscard/f, csperf.forcecode/f, csperf.comcall/f, csperf.callcmd/f, csperf.strlookup/f, csperf.parselist/f, csperf.conc/f, csperf.lockwalk/f, csperf.newstrs/f,
+        csperf.newstrsall/f, csperf.compqueued/f, csperf.compdone/f);
+
+    int used = 0, maxchain = 0;
+    loopi(idents.size)
+    {
+        int chain = 0;
+        for(hashnameset<ident>::chain *c = idents.chains[i]; c; c = c->next) chain++;
+        if(chain) used++;
+        maxchain = max(maxchain, chain);
+    }
+    conoutf(colourwhite, "CSIDENTS %s idents=%d buckets=%d used=%d maxchain=%d", tag, idents.numelems, idents.size, used, maxchain);
+    conoutf(colourwhite, "CSLIST %s listelem=%.1f at=%.1f listlen=%.1f floatstr=%.1f", tag, csperf.listelem/f, csperf.at/f, csperf.listlen/f, csperf.floatstr/f);
+
+    string ops = "";
+    int numops = 0;
+    loopi(256) if(csperf.ophist[i]/f >= 20)
+    {
+        concformatstring(ops, " %d:%d=%.0f", i&CODE_OP_MASK, i>>CODE_RET, csperf.ophist[i]/f);
+        if(++numops%12) continue;
+        conoutf(colourwhite, "CSOPS %s%s", tag, ops);
+        ops[0] = '\0';
+    }
+    if(ops[0]) conoutf(colourwhite, "CSOPS %s%s", tag, ops);
+}
+COMMAND(0, csperfreport, "s");
+
+// writes every identifier with its type, flags and value, sorted by name, so two builds can be compared
+static void csperfdump(const char *name)
+{
+    stream *f = openutf8file(name, "w");
+    if(!f) return;
+    vector<ident *> ids;
+    enumerate(idents, ident, id, ids.add(&id));
+    ids.sortname();
+    loopv(ids)
+    {
+        ident &id = *ids[i];
+        f->printf("%d %d %s", id.type, id.flags, escapeid(id));
+        switch(id.type)
+        {
+            case ID_VAR: f->printf(" %s\n", intstr(&id)); break;
+            case ID_FVAR: f->printf(" %s\n", floatstr(*id.storage.f)); break;
+            case ID_SVAR: f->printf(" %s\n", escapestring(*id.storage.s)); break;
+            case ID_ALIAS: f->printf(" %d %s\n", id.valtype, escapestring(id.getstr())); break;
+            case ID_COMMAND: f->printf(" %s\n", id.args); break;
+            default: f->printf("\n"); break;
+        }
+    }
+    delete f;
+}
+COMMAND(0, csperfdump, "s");
+#endif

@@ -2,7 +2,7 @@
 namespace aiman
 {
     int curbalance = 0, lastcheck = 0;
-    bool oldcancheck = false;
+    bool oldcancheck = false, hostsmarked = false;
 
     void intermission()
     {
@@ -22,9 +22,25 @@ namespace aiman
         return rnd(m);
     }
 
+    int hostsample(clientinfo *ci)
+    { // the server's own measure where there is one, as a client can report any ping
+        int rtt = getclientrtt(ci->clientnum);
+        return rtt >= 0 ? rtt : ci->ping;
+    }
+
+    int hostlatency(clientinfo *ci)
+    {
+        return ci->latency.count ? ci->latency.median() : hostsample(ci);
+    }
+
     float clientbotscore(clientinfo *ci)
     {
-        return (ci->bots.length() * G(aihostnum)) + (ci->ping * G(aihostping));
+        return (ci->bots.length() * G(aihostnum)) + (hostlatency(ci) * G(aihostping));
+    }
+
+    bool aihostable(clientinfo *ci)
+    { // a connected player whose game has the map loaded can run bots
+        return ci->clientnum >= 0 && ci->actortype == A_PLAYER && ci->online && ci->isready();
     }
 
     clientinfo *findaiclient(clientinfo *exclude = NULL)
@@ -33,7 +49,7 @@ namespace aiman
         loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(ci->actortype > A_PLAYER || !ci->online || !ci->isready() || ci == exclude) continue;
+            if(!aihostable(ci) || ci == exclude) continue;
             if(!least || clientbotscore(ci) < clientbotscore(least)) least = ci;
         }
         return least;
@@ -60,18 +76,6 @@ namespace aiman
                 { \
                     m = max(G(a##skillmax), G(a##skillmin)); \
                     n = min(G(a##skillmin), m); \
-                    if(ci->deaths != 0 && G(a##skilldeaths) != 0) \
-                    { \
-                        int amt = int(G(a##skilldeaths) * ci->deaths); \
-                        m += amt; \
-                        n += amt; \
-                    } \
-                    if(ci->frags != 0 && G(a##skillfrags) != 0) \
-                    { \
-                        int amt = int(G(a##skillfrags) * ci->frags); \
-                        m += amt; \
-                        n += amt; \
-                    } \
                 }
                 if(m_coop(gamemode, mutators)) BOTSKILL(coop)
                 else BOTSKILL(bot)
@@ -110,6 +114,7 @@ namespace aiman
                 clientinfo *owner = findaiclient();
                 if(!owner) return false;
                 ci->ownernum = owner->clientnum;
+                ci->ping = owner->ping;
                 owner->bots.add(ci);
                 ci->aireinit = 1;
                 ci->actortype = type;
@@ -129,7 +134,11 @@ namespace aiman
                 ci->clientnum = cn;
                 clientinfo *owner = findaiclient();
                 ci->ownernum = owner ? owner->clientnum : -1;
-                if(owner) owner->bots.add(ci);
+                if(owner)
+                {
+                    ci->ping = owner->ping;
+                    owner->bots.add(ci);
+                }
                 ci->aireinit = 2;
                 ci->actortype = type;
                 ci->spawnpoint = ent;
@@ -212,6 +221,7 @@ namespace aiman
                 ci->state = CS_DEAD;
                 ci->team = type == A_BOT ? T_NEUTRAL : (type >= A_ENVIRONMENT ? T_ENVIRONMENT : T_ENEMY);
                 ci->online = ci->connected = ci->ready = true;
+                webapi::join(ci); // so the Event feed's scoreboards have them as /players does
 
                 return true;
             }
@@ -235,6 +245,7 @@ namespace aiman
         if(smode) smode->leavegame(ci, true);
         mutate(smuts, mut->leavegame(ci, true));
         savescore(ci);
+        webapi::leave(ci, DISC_NONE);
         sendf(-1, 1, "ri3", N_DISCONNECT, cn, DISC_AI);
         clientinfo *owner = (clientinfo *)getinfo(ci->ownernum);
         if(owner) owner->bots.removeobj(ci);
@@ -287,7 +298,14 @@ namespace aiman
         clientinfo *prevowner = (clientinfo *)getinfo(ci->ownernum);
         if(prevowner) prevowner->bots.removeobj(ci);
         if(!owner) { ci->aireinit = 0; ci->ownernum = -1; }
-        else if(ci->ownernum != owner->clientnum) { ci->aireinit = 1; ci->ownernum = owner->clientnum; owner->bots.add(ci); }
+        else if(ci->ownernum != owner->clientnum)
+        {
+            ci->aireinit = 1;
+            ci->ownernum = owner->clientnum;
+            ci->ping = owner->ping; // a bot shows its host's ping
+            owner->bots.add(ci);
+            ci->timesync = false; // its events now come stamped with the new owner's clock; what is queued was converted already and still holds
+        }
     }
 
     void removeai(clientinfo *ci, bool complete)
@@ -295,26 +313,51 @@ namespace aiman
         loopvrev(ci->bots) shiftai(ci->bots[i], complete ? NULL : findaiclient(ci));
     }
 
-    bool reassignai(clientinfo *exclude)
-    {
-        clientinfo *hi = NULL, *lo = NULL;
+    bool reassignai()
+    { // moves one bot off a host whose score is over one bot's worth above the least loaded, so no move can be undone by the next
+        // a host over that is marked, and gives up a bot only once one is dead or waiting, or once it has been over for aihostlivewait
+        clientinfo *lo = NULL;
+        float loscore = 0;
         loopv(clients)
         {
             clientinfo *ci = clients[i];
-            if(ci->clientnum < 0 || ci->actortype > A_PLAYER || !ci->isready() || ci == exclude)
-                continue;
-            if(!lo || clientbotscore(ci) < clientbotscore(lo)) lo = ci;
-            if(!hi || clientbotscore(hi) > clientbotscore(hi)) hi = ci;
+            if(!aihostable(ci)) { ci->hostmarked = 0; continue; }
+            float score = clientbotscore(ci);
+            if(!lo || score < loscore) { lo = ci; loscore = score; }
         }
-        if(hi && lo && clientbotscore(hi) - clientbotscore(lo) > G(aihostshift))
+        hostsmarked = false;
+        if(!lo) return false;
+
+        float shift = max(G(aihostshift), G(aihostnum));
+        clientinfo *hi = NULL, *bot = NULL;
+        float hiscore = 0;
+        loopv(clients)
         {
-            loopvrev(hi->bots)
-            {
-                shiftai(hi->bots[i], lo);
-                return true;
+            clientinfo *ci = clients[i];
+            if(!aihostable(ci)) continue;
+            float score = clientbotscore(ci);
+            if(ci == lo || ci->bots.empty() || score - loscore <= shift) { ci->hostmarked = 0; continue; }
+            if(!ci->hostmarked) ci->hostmarked = max(totalmillis, 1);
+            hostsmarked = true;
+            clientinfo *pick = NULL;
+            loopvjrev(ci->bots) if(ci->bots[j]->state == CS_DEAD || ci->bots[j]->state == CS_WAITING)
+            { // nothing in play to interrupt
+                pick = ci->bots[j];
+                break;
             }
+            if(!pick && G(aihostlivewait) && totalmillis - ci->hostmarked >= G(aihostlivewait)) pick = ci->bots.last();
+            if(pick && (!hi || score > hiscore)) { hi = ci; hiscore = score; bot = pick; }
         }
-        return false;
+        if(!bot) return false;
+        shiftai(bot, lo);
+        return true;
+    }
+
+    void balanceai()
+    {
+        int numbots = 0;
+        loopv(clients) if(clients[i]->actortype > A_PLAYER && clients[i]->ownernum >= 0) numbots++;
+        loopi(numbots) if(!reassignai()) break; // every move lowers the spread, the cap only guards against float rounding
     }
 
     void checksetup()
@@ -530,6 +573,11 @@ namespace aiman
         }
     }
 
+    void refresh()
+    { // checked again on the next frame rather than at the next refresh
+        lastcheck = 0;
+    }
+
     void checkai()
     {
         if(demoplayback || m_demo(gamemode) || !numclients())
@@ -547,11 +595,13 @@ namespace aiman
                 if(canbalancenow()) checksetup();
                 checkenemies();
                 checkjanitors();
+                loopv(clients) if(aihostable(clients[i])) clients[i]->latency.add(hostsample(clients[i]));
+                balanceai();
                 lastcheck = totalmillis;
             }
+            else if(hostsmarked) balanceai(); // a bot on a marked host can move the moment it dies
 
             loopvrev(clients) if(clients[i]->actortype > A_PLAYER) reinitai(clients[i]);
-            while(true) if(!reassignai()) break;
         }
 
         oldcancheck = cancheck;

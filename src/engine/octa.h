@@ -49,6 +49,7 @@ enum
     LAYER_BOTTOM = (1<<6),
 
     LAYER_BLEND  = LAYER_TOP|LAYER_BOTTOM,
+    LAYER_TOUCH  = (1<<7), // a face's touch texture, drawn over the layer it covers wherever its tiles are lit
 
     MAXFACEVERTS = 15
 };
@@ -60,7 +61,6 @@ struct surfaceinfo
     int totalverts() const { return numverts&MAXFACEVERTS; }
     bool used() const { return (numverts&~LAYER_TOP) != 0; }
     void clear() { numverts = (numverts&MAXFACEVERTS) | LAYER_TOP; }
-    void brighten() { clear(); }
 };
 
 static const surfaceinfo topsurface = {0, LAYER_TOP};
@@ -75,8 +75,8 @@ struct grasstri
     plane surface;
     vec center;
     float radius;
-    float minz, maxz;
     ushort texture, blend;
+    uchar orient;
 };
 
 struct occludequery
@@ -131,7 +131,7 @@ struct vtxarray
     ushort minvert, maxvert; // DRE info
     elementset *texelems, *decalelems;   // List of element indices sets (range) per texture
     materialsurface *matbuf; // buffer of material surfaces
-    int verts, tris, texs, blendtris, blends, alphabacktris, alphaback, alphafronttris, alphafront, refracttris, refract, alphatris, texmask, sky, matsurfs, matmask, distance, rdistance, dyntexs, dynalphatexs, decaltris, decaltexs;
+    int verts, tris, texs, blendtris, blends, touchblends, touches, alphabacktris, alphaback, alphafronttris, alphafront, refracttris, refract, alphatris, texmask, sky, matsurfs, matmask, distance, rdistance, dyntexs, dynalphatexs, decaltris, decaltexs;
     ivec o;
     int size;                   // location and size of cube.
     ivec geommin, geommax;      // BB of geom
@@ -222,6 +222,7 @@ struct block3
 struct editinfo
 {
     block3 *copy;
+    vector<uchar> blend; // the paint around the copy, see copyblendregion
     editinfo() : copy(NULL) {}
 };
 
@@ -230,6 +231,8 @@ struct undoblock // undo header, all data sits in payload
 {
     undoblock *prev, *next;
     int size, timestamp, numents; // if numents is 0, is a cube undo record, otherwise an entity undo record
+    uchar *blend;                 // the paint around a cube record's block, see copyblendregion; a paint record has an empty block
+    int blendlen;
 
     block3 *block() { return (block3 *)(this + 1); }
     uchar *gridmap()
@@ -244,6 +247,7 @@ struct undoblock // undo header, all data sits in payload
 extern cube *worldroot;             // the world data. only a ptr to 8 cubes (ie: like cube.children above)
 extern int wtris, wverts, vtris, vverts, glde, gbatches;
 extern int allocnodes, allocva, selchildcount;
+extern void changedselchild();
 extern ushort selchildmat[MATF_NUMVOL];
 
 const uint F_EMPTY = 0;             // all edges in the range (0,0)
@@ -300,6 +304,16 @@ enum
 #define dimension(orient) ((orient)>>1)
 #define dimcoord(orient)  ((orient)&1)
 #define opposite(orient)  ((orient)^1)
+
+#define BLENDSLICE_SIZE 4               // world units per blendmap slice along a face's axis
+#define BLENDSLICE_TOLERANCE (1.0f/16)  // keeps grid-aligned faces from flickering between slices
+
+// the blendmap slice a face reads: the first slice wholly in front of it along its axis
+static inline int blendslice(int orient, float pos)
+{
+    return dimcoord(orient) ? int(floorf((pos + BLENDSLICE_SIZE - BLENDSLICE_TOLERANCE)/BLENDSLICE_SIZE))
+                            : int(floorf((pos + BLENDSLICE_TOLERANCE)/BLENDSLICE_SIZE)) - 1;
+}
 
 enum
 {

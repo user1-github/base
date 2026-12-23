@@ -2,13 +2,13 @@
 
 #include "engine.h"
 
-bool hasVAO = false, hasTR = false, hasTSW = false, hasPBO = false, hasFBO = false, hasAFBO = false, hasDS = false, hasTF = false, hasCBF = false, hasS3TC = false, hasFXT1 = false, hasLATC = false, hasRGTC = false, hasAF = false, hasFBB = false, hasFBMS = false, hasTMS = false, hasMSS = false, hasFBMSBS = false, hasUBO = false, hasMBR = false, hasDB2 = false, hasDBB = false, hasTG = false, hasTQ = false, hasPF = false, hasTRG = false, hasTI = false, hasHFV = false, hasHFP = false, hasDBT = false, hasDC = false, hasDBGO = false, hasEGPU4 = false, hasGPU4 = false, hasGPU5 = false, hasBFE = false, hasEAL = false, hasCR = false, hasOQ2 = false, hasES2 = false, hasES3 = false, hasCB = false, hasCI = false, hasTS = false;
+bool hasS3TC = false, hasFXT1 = false, hasLATC = false, hasAF = false, hasMSS = false, hasFBMSBS = false, hasDBB = false, hasTG = false, hasDBT = false, hasDBGO = false, hasGPU5 = false, hasES2 = false, hasES3 = false, hasCI = false, hasTS = false;
 bool mesa = false, intel = false, amd = false, nvidia = false;
 int hasstencil = 0;
 
 VARR(glversion, 0);
 VARR(glslversion, 0);
-VARR(glcompat, 0);
+VARR(glvertexviewport, 0); // vertex shaders can pick their viewport: 1 by GL_ARB_shader_viewport_layer_array, 2 by GL_AMD_vertex_shader_viewport_index
 
 // GL_EXT_timer_query
 PFNGLGETQUERYOBJECTI64VEXTPROC glGetQueryObjecti64v_  = NULL;
@@ -189,17 +189,11 @@ PFNGLCOLORMASKIPROC glColorMaski_ = NULL;
 PFNGLENABLEIPROC    glEnablei_    = NULL;
 PFNGLDISABLEIPROC   glDisablei_   = NULL;
 
-// GL_NV_conditional_render
-PFNGLBEGINCONDITIONALRENDERPROC glBeginConditionalRender_ = NULL;
-PFNGLENDCONDITIONALRENDERPROC   glEndConditionalRender_   = NULL;
-
 // GL_EXT_texture_integer
 PFNGLTEXPARAMETERIIVPROC     glTexParameterIiv_     = NULL;
 PFNGLTEXPARAMETERIUIVPROC    glTexParameterIuiv_    = NULL;
 PFNGLGETTEXPARAMETERIIVPROC  glGetTexParameterIiv_  = NULL;
 PFNGLGETTEXPARAMETERIUIVPROC glGetTexParameterIuiv_ = NULL;
-PFNGLCLEARCOLORIIEXTPROC     glClearColorIi_        = NULL;
-PFNGLCLEARCOLORIUIEXTPROC    glClearColorIui_       = NULL;
 
 // GL_ARB_uniform_buffer_object
 PFNGLGETUNIFORMINDICESPROC       glGetUniformIndices_       = NULL;
@@ -210,8 +204,12 @@ PFNGLUNIFORMBLOCKBINDINGPROC     glUniformBlockBinding_     = NULL;
 PFNGLBINDBUFFERBASEPROC          glBindBufferBase_          = NULL;
 PFNGLBINDBUFFERRANGEPROC         glBindBufferRange_         = NULL;
 
-// GL_ARB_copy_buffer
-PFNGLCOPYBUFFERSUBDATAPROC glCopyBufferSubData_ = NULL;
+// GL_ARB_draw_instanced
+PFNGLDRAWARRAYSINSTANCEDPROC   glDrawArraysInstanced_   = NULL;
+PFNGLDRAWELEMENTSINSTANCEDPROC glDrawElementsInstanced_ = NULL;
+
+// GL_ARB_texture_buffer_object
+PFNGLTEXBUFFERPROC glTexBuffer_ = NULL;
 
 // GL_EXT_depth_bounds_test
 PFNGLDEPTHBOUNDSEXTPROC glDepthBounds_ = NULL;
@@ -240,6 +238,10 @@ PFNGLBINDFRAGDATALOCATIONINDEXEDPROC glBindFragDataLocationIndexed_ = NULL;
 
 // GL_ARB_copy_image
 PFNGLCOPYIMAGESUBDATAPROC glCopyImageSubData_ = NULL;
+
+// GL_ARB_viewport_array
+PFNGLVIEWPORTARRAYVPROC glViewportArrayv_ = NULL;
+PFNGLSCISSORARRAYVPROC glScissorArrayv_ = NULL;
 
 // GL_ARB_texture_storage
 PFNGLTEXSTORAGE2DPROC glTexStorage2D_ = NULL;
@@ -272,9 +274,7 @@ VAR(0, amd_eal_bug, 0, 0, 1);
 VAR(0, mesa_texrectoffset_bug, 0, 0, 1);
 VAR(0, mesa_drawbuffer_bug, 0, 0, 1);
 VAR(0, intel_texalpha_bug, 0, 0, 1);
-VAR(0, intel_mapbufferrange_bug, 0, 0, 1);
 VAR(0, mesa_swap_bug, 0, 0, 1);
-VAR(0, useubo, 1, 0, 0);
 VAR(0, usetexgather, 1, 0, 0);
 VAR(0, usetexcompress, 1, 0, 0);
 VAR(0, maxdrawbufs, 1, 0, 0);
@@ -308,27 +308,12 @@ hashset<const char *> glexts;
 
 void parseglexts()
 {
-    if(glversion >= 300)
+    GLint numexts = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &numexts);
+    loopi(numexts)
     {
-        GLint numexts = 0;
-        glGetIntegerv(GL_NUM_EXTENSIONS, &numexts);
-        loopi(numexts)
-        {
-            const char *ext = (const char *)glGetStringi_(GL_EXTENSIONS, i);
-            glexts.add(newstring(ext));
-        }
-    }
-    else
-    {
-        const char *exts = (const char *)glGetString(GL_EXTENSIONS);
-        for(;;)
-        {
-            while(*exts == ' ') exts++;
-            if(!*exts) break;
-            const char *ext = exts;
-            while(*exts && *exts != ' ') exts++;
-            if(exts > ext) glexts.add(newstring(ext, size_t(exts-ext)));
-        }
+        const char *ext = (const char *)glGetStringi_(GL_EXTENSIONS, i);
+        glexts.add(newstring(ext));
     }
 }
 
@@ -395,7 +380,7 @@ void gl_checkextensions()
     if(sscanf(gfxversion, " %u.%u", &glmajorversion, &glminorversion) != 2) glversion = 100;
     else glversion = glmajorversion*100 + glminorversion*10;
 
-    if(glversion < 200) fatal("OpenGL 2.0 or greater is required!");
+    if(glversion < 330) fatal("OpenGL 3.3 or greater is required!");
 
 #ifdef WIN32
     glActiveTexture_ =            (PFNGLACTIVETEXTUREPROC)            getprocaddress("glActiveTexture");
@@ -513,10 +498,7 @@ void gl_checkextensions()
     glDrawBuffers_ =              (PFNGLDRAWBUFFERSPROC)              getprocaddress("glDrawBuffers");
 #endif
 
-    if(glversion >= 300)
-    {
-        glGetStringi_ =            (PFNGLGETSTRINGIPROC)          getprocaddress("glGetStringi");
-    }
+    glGetStringi_ = (PFNGLGETSTRINGIPROC)getprocaddress("glGetStringi");
 
     const char *glslstr = (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION);
     conoutf(colourwhite, "GLSL: %s", glslstr ? glslstr : "unknown");
@@ -524,7 +506,7 @@ void gl_checkextensions()
     uint glslmajorversion, glslminorversion;
     if(glslstr && sscanf(glslstr, " %u.%u", &glslmajorversion, &glslminorversion) == 2) glslversion = glslmajorversion*100 + glslminorversion;
 
-    if(glslversion < 120) fatal("GLSL 1.20 or greater is required!");
+    if(glslversion < 330) fatal("GLSL 3.30 or greater is required!");
 
     parseglexts();
 
@@ -546,292 +528,86 @@ void gl_checkextensions()
     glGetIntegerv(GL_MAX_DRAW_BUFFERS, &drawbufs);
     maxdrawbufs = drawbufs;
     if(maxdrawbufs < 4) fatal("Hardware does not support at least 4 draw buffers.");
+    GLint texbuffersize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texbuffersize);
+    hwtexbuffersize = texbuffersize;
+    conoutf(colourwhite, "Texture buffers: %d texels", hwtexbuffersize);
 
-    if(glversion >= 210 || hasext("GL_ARB_pixel_buffer_object") || hasext("GL_EXT_pixel_buffer_object"))
-    {
-        hasPBO = true;
-        if(glversion < 210 && dbgexts) conoutf(colourred, "Using GL_ARB_pixel_buffer_object extension.");
-    }
-    else fatal("Pixel buffer object support is required!");
+    glBindVertexArray_ =    (PFNGLBINDVERTEXARRAYPROC)   getprocaddress("glBindVertexArray");
+    glDeleteVertexArrays_ = (PFNGLDELETEVERTEXARRAYSPROC)getprocaddress("glDeleteVertexArrays");
+    glGenVertexArrays_ =    (PFNGLGENVERTEXARRAYSPROC)   getprocaddress("glGenVertexArrays");
+    glIsVertexArray_ =      (PFNGLISVERTEXARRAYPROC)     getprocaddress("glIsVertexArray");
 
-    if(glversion >= 300 || hasext("GL_ARB_vertex_array_object"))
-    {
-        glBindVertexArray_ =    (PFNGLBINDVERTEXARRAYPROC)   getprocaddress("glBindVertexArray");
-        glDeleteVertexArrays_ = (PFNGLDELETEVERTEXARRAYSPROC)getprocaddress("glDeleteVertexArrays");
-        glGenVertexArrays_ =    (PFNGLGENVERTEXARRAYSPROC)   getprocaddress("glGenVertexArrays");
-        glIsVertexArray_ =      (PFNGLISVERTEXARRAYPROC)     getprocaddress("glIsVertexArray");
-        hasVAO = true;
-        if(glversion < 300 && dbgexts) conoutf(colourred, "Using GL_ARB_vertex_array_object extension.");
-    }
-    else if(hasext("GL_APPLE_vertex_array_object"))
-    {
-        glBindVertexArray_ =    (PFNGLBINDVERTEXARRAYPROC)   getprocaddress("glBindVertexArrayAPPLE");
-        glDeleteVertexArrays_ = (PFNGLDELETEVERTEXARRAYSPROC)getprocaddress("glDeleteVertexArraysAPPLE");
-        glGenVertexArrays_ =    (PFNGLGENVERTEXARRAYSPROC)   getprocaddress("glGenVertexArraysAPPLE");
-        glIsVertexArray_ =      (PFNGLISVERTEXARRAYPROC)     getprocaddress("glIsVertexArrayAPPLE");
-        hasVAO = true;
-        if(dbgexts) conoutf(colourred, "Using GL_APPLE_vertex_array_object extension.");
-    }
+    glBindFragDataLocation_ = (PFNGLBINDFRAGDATALOCATIONPROC)getprocaddress("glBindFragDataLocation");
+    glUniform1ui_ =           (PFNGLUNIFORM1UIPROC)          getprocaddress("glUniform1ui");
+    glUniform2ui_ =           (PFNGLUNIFORM2UIPROC)          getprocaddress("glUniform2ui");
+    glUniform3ui_ =           (PFNGLUNIFORM3UIPROC)          getprocaddress("glUniform3ui");
+    glUniform4ui_ =           (PFNGLUNIFORM4UIPROC)          getprocaddress("glUniform4ui");
+    glUniform1uiv_ =          (PFNGLUNIFORM1UIVPROC)         getprocaddress("glUniform1uiv");
+    glUniform2uiv_ =          (PFNGLUNIFORM2UIVPROC)         getprocaddress("glUniform2uiv");
+    glUniform3uiv_ =          (PFNGLUNIFORM3UIVPROC)         getprocaddress("glUniform3uiv");
+    glUniform4uiv_ =          (PFNGLUNIFORM4UIVPROC)         getprocaddress("glUniform4uiv");
+    glClearBufferiv_ =        (PFNGLCLEARBUFFERIVPROC)       getprocaddress("glClearBufferiv");
+    glClearBufferuiv_ =       (PFNGLCLEARBUFFERUIVPROC)      getprocaddress("glClearBufferuiv");
+    glClearBufferfv_ =        (PFNGLCLEARBUFFERFVPROC)       getprocaddress("glClearBufferfv");
+    glClearBufferfi_ =        (PFNGLCLEARBUFFERFIPROC)       getprocaddress("glClearBufferfi");
 
-    if(glversion >= 300)
-    {
-        hasTF = hasTRG = hasRGTC = hasPF = hasHFV = hasHFP = true;
+    glClampColor_ = (PFNGLCLAMPCOLORPROC)getprocaddress("glClampColor");
 
-        glBindFragDataLocation_ = (PFNGLBINDFRAGDATALOCATIONPROC)getprocaddress("glBindFragDataLocation");
-        glUniform1ui_ =           (PFNGLUNIFORM1UIPROC)          getprocaddress("glUniform1ui");
-        glUniform2ui_ =           (PFNGLUNIFORM2UIPROC)          getprocaddress("glUniform2ui");
-        glUniform3ui_ =           (PFNGLUNIFORM3UIPROC)          getprocaddress("glUniform3ui");
-        glUniform4ui_ =           (PFNGLUNIFORM4UIPROC)          getprocaddress("glUniform4ui");
-        glUniform1uiv_ =          (PFNGLUNIFORM1UIVPROC)         getprocaddress("glUniform1uiv");
-        glUniform2uiv_ =          (PFNGLUNIFORM2UIVPROC)         getprocaddress("glUniform2uiv");
-        glUniform3uiv_ =          (PFNGLUNIFORM3UIVPROC)         getprocaddress("glUniform3uiv");
-        glUniform4uiv_ =          (PFNGLUNIFORM4UIVPROC)         getprocaddress("glUniform4uiv");
-        glClearBufferiv_ =        (PFNGLCLEARBUFFERIVPROC)       getprocaddress("glClearBufferiv");
-        glClearBufferuiv_ =       (PFNGLCLEARBUFFERUIVPROC)      getprocaddress("glClearBufferuiv");
-        glClearBufferfv_ =        (PFNGLCLEARBUFFERFVPROC)       getprocaddress("glClearBufferfv");
-        glClearBufferfi_ =        (PFNGLCLEARBUFFERFIPROC)       getprocaddress("glClearBufferfi");
-        hasGPU4 = true;
+    glColorMaski_ = (PFNGLCOLORMASKIPROC)getprocaddress("glColorMaski");
+    glEnablei_ =    (PFNGLENABLEIPROC)   getprocaddress("glEnablei");
+    glDisablei_ =   (PFNGLENABLEIPROC)   getprocaddress("glDisablei");
 
-        if(hasext("GL_EXT_gpu_shader4"))
-        {
-            hasEGPU4 = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_gpu_shader4 extension.");
-        }
+    glTexParameterIiv_ =     (PFNGLTEXPARAMETERIIVPROC)    getprocaddress("glTexParameterIiv");
+    glTexParameterIuiv_ =    (PFNGLTEXPARAMETERIUIVPROC)   getprocaddress("glTexParameterIuiv");
+    glGetTexParameterIiv_ =  (PFNGLGETTEXPARAMETERIIVPROC) getprocaddress("glGetTexParameterIiv");
+    glGetTexParameterIuiv_ = (PFNGLGETTEXPARAMETERIUIVPROC)getprocaddress("glGetTexParameterIuiv");
 
-        glClampColor_ = (PFNGLCLAMPCOLORPROC)getprocaddress("glClampColor");
-        hasCBF = true;
+    glBindRenderbuffer_               = (PFNGLBINDRENDERBUFFERPROC)              getprocaddress("glBindRenderbuffer");
+    glDeleteRenderbuffers_            = (PFNGLDELETERENDERBUFFERSPROC)           getprocaddress("glDeleteRenderbuffers");
+    glGenRenderbuffers_               = (PFNGLGENFRAMEBUFFERSPROC)               getprocaddress("glGenRenderbuffers");
+    glRenderbufferStorage_            = (PFNGLRENDERBUFFERSTORAGEPROC)           getprocaddress("glRenderbufferStorage");
+    glGetRenderbufferParameteriv_     = (PFNGLGETRENDERBUFFERPARAMETERIVPROC)    getprocaddress("glGetRenderbufferParameteriv");
+    glCheckFramebufferStatus_         = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)        getprocaddress("glCheckFramebufferStatus");
+    glBindFramebuffer_                = (PFNGLBINDFRAMEBUFFERPROC)               getprocaddress("glBindFramebuffer");
+    glDeleteFramebuffers_             = (PFNGLDELETEFRAMEBUFFERSPROC)            getprocaddress("glDeleteFramebuffers");
+    glGenFramebuffers_                = (PFNGLGENFRAMEBUFFERSPROC)               getprocaddress("glGenFramebuffers");
+    glFramebufferTexture2D_           = (PFNGLFRAMEBUFFERTEXTURE2DPROC)          getprocaddress("glFramebufferTexture2D");
+    glFramebufferTexture3D_           = (PFNGLFRAMEBUFFERTEXTURE3DPROC)          getprocaddress("glFramebufferTexture3D");
+    glFramebufferRenderbuffer_        = (PFNGLFRAMEBUFFERRENDERBUFFERPROC)       getprocaddress("glFramebufferRenderbuffer");
+    glGenerateMipmap_                 = (PFNGLGENERATEMIPMAPPROC)                getprocaddress("glGenerateMipmap");
+    glBlitFramebuffer_                = (PFNGLBLITFRAMEBUFFERPROC)               getprocaddress("glBlitFramebuffer");
+    glRenderbufferStorageMultisample_ = (PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC)getprocaddress("glRenderbufferStorageMultisample");
 
-        glColorMaski_ = (PFNGLCOLORMASKIPROC)getprocaddress("glColorMaski");
-        glEnablei_ =    (PFNGLENABLEIPROC)   getprocaddress("glEnablei");
-        glDisablei_ =   (PFNGLENABLEIPROC)   getprocaddress("glDisablei");
-        hasDB2 = true;
+    glMapBufferRange_         = (PFNGLMAPBUFFERRANGEPROC)        getprocaddress("glMapBufferRange");
+    glFlushMappedBufferRange_ = (PFNGLFLUSHMAPPEDBUFFERRANGEPROC)getprocaddress("glFlushMappedBufferRange");
 
-        glBeginConditionalRender_ = (PFNGLBEGINCONDITIONALRENDERPROC)getprocaddress("glBeginConditionalRender");
-        glEndConditionalRender_ =   (PFNGLENDCONDITIONALRENDERPROC)  getprocaddress("glEndConditionalRender");
-        hasCR = true;
+    glGetUniformIndices_       = (PFNGLGETUNIFORMINDICESPROC)      getprocaddress("glGetUniformIndices");
+    glGetActiveUniformsiv_     = (PFNGLGETACTIVEUNIFORMSIVPROC)    getprocaddress("glGetActiveUniformsiv");
+    glGetUniformBlockIndex_    = (PFNGLGETUNIFORMBLOCKINDEXPROC)   getprocaddress("glGetUniformBlockIndex");
+    glGetActiveUniformBlockiv_ = (PFNGLGETACTIVEUNIFORMBLOCKIVPROC)getprocaddress("glGetActiveUniformBlockiv");
+    glUniformBlockBinding_     = (PFNGLUNIFORMBLOCKBINDINGPROC)    getprocaddress("glUniformBlockBinding");
+    glBindBufferBase_          = (PFNGLBINDBUFFERBASEPROC)         getprocaddress("glBindBufferBase");
+    glBindBufferRange_         = (PFNGLBINDBUFFERRANGEPROC)        getprocaddress("glBindBufferRange");
 
-        glTexParameterIiv_ =     (PFNGLTEXPARAMETERIIVPROC)    getprocaddress("glTexParameterIiv");
-        glTexParameterIuiv_ =    (PFNGLTEXPARAMETERIUIVPROC)   getprocaddress("glTexParameterIuiv");
-        glGetTexParameterIiv_ =  (PFNGLGETTEXPARAMETERIIVPROC) getprocaddress("glGetTexParameterIiv");
-        glGetTexParameterIuiv_ = (PFNGLGETTEXPARAMETERIUIVPROC)getprocaddress("glGetTexParameterIuiv");
-        hasTI = true;
-    }
-    else
-    {
-        if(hasext("GL_ARB_texture_float"))
-        {
-            hasTF = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_texture_float extension.");
-        }
-        if(hasext("GL_ARB_texture_rg"))
-        {
-            hasTRG = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_texture_rg extension.");
-        }
-        if(hasext("GL_ARB_texture_compression_rgtc") || hasext("GL_EXT_texture_compression_rgtc"))
-        {
-            hasRGTC = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_texture_compression_rgtc extension.");
-        }
-        if(hasext("GL_EXT_packed_float"))
-        {
-            hasPF = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_packed_float extension.");
-        }
-        if(hasext("GL_EXT_gpu_shader4"))
-        {
-            glBindFragDataLocation_ = (PFNGLBINDFRAGDATALOCATIONPROC)getprocaddress("glBindFragDataLocationEXT");
-            glUniform1ui_ =           (PFNGLUNIFORM1UIPROC)          getprocaddress("glUniform1uiEXT");
-            glUniform2ui_ =           (PFNGLUNIFORM2UIPROC)          getprocaddress("glUniform2uiEXT");
-            glUniform3ui_ =           (PFNGLUNIFORM3UIPROC)          getprocaddress("glUniform3uiEXT");
-            glUniform4ui_ =           (PFNGLUNIFORM4UIPROC)          getprocaddress("glUniform4uiEXT");
-            glUniform1uiv_ =          (PFNGLUNIFORM1UIVPROC)         getprocaddress("glUniform1uivEXT");
-            glUniform2uiv_ =          (PFNGLUNIFORM2UIVPROC)         getprocaddress("glUniform2uivEXT");
-            glUniform3uiv_ =          (PFNGLUNIFORM3UIVPROC)         getprocaddress("glUniform3uivEXT");
-            glUniform4uiv_ =          (PFNGLUNIFORM4UIVPROC)         getprocaddress("glUniform4uivEXT");
-            hasEGPU4 = hasGPU4 = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_gpu_shader4 extension.");
-        }
-        if(hasext("GL_ARB_color_buffer_float"))
-        {
-            glClampColor_ = (PFNGLCLAMPCOLORPROC)getprocaddress("glClampColorARB");
-            hasCBF = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_color_buffer_float extension.");
-        }
-        if(hasext("GL_EXT_draw_buffers2"))
-        {
-            glColorMaski_ = (PFNGLCOLORMASKIPROC)getprocaddress("glColorMaskIndexedEXT");
-            glEnablei_ =    (PFNGLENABLEIPROC)   getprocaddress("glEnableIndexedEXT");
-            glDisablei_ =   (PFNGLENABLEIPROC)   getprocaddress("glDisableIndexedEXT");
-            hasDB2 = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_draw_buffers2 extension.");
-        }
-        if(hasext("GL_NV_conditional_render"))
-        {
-            glBeginConditionalRender_ = (PFNGLBEGINCONDITIONALRENDERPROC)getprocaddress("glBeginConditionalRenderNV");
-            glEndConditionalRender_ =   (PFNGLENDCONDITIONALRENDERPROC)  getprocaddress("glEndConditionalRenderNV");
-            hasCR = true;
-            if(dbgexts) conoutf(colourred, "Using GL_NV_conditional_render extension.");
-        }
-        if(hasext("GL_EXT_texture_integer"))
-        {
-            glTexParameterIiv_ =     (PFNGLTEXPARAMETERIIVPROC)    getprocaddress("glTexParameterIivEXT");
-            glTexParameterIuiv_ =    (PFNGLTEXPARAMETERIUIVPROC)   getprocaddress("glTexParameterIuivEXT");
-            glGetTexParameterIiv_ =  (PFNGLGETTEXPARAMETERIIVPROC) getprocaddress("glGetTexParameterIivEXT");
-            glGetTexParameterIuiv_ = (PFNGLGETTEXPARAMETERIUIVPROC)getprocaddress("glGetTexParameterIuivEXT");
-            glClearColorIi_ =        (PFNGLCLEARCOLORIIEXTPROC)    getprocaddress("glClearColorIiEXT");
-            glClearColorIui_ =       (PFNGLCLEARCOLORIUIEXTPROC)   getprocaddress("glClearColorIuiEXT");
-            hasTI = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_texture_integer extension.");
-        }
-        if(hasext("GL_NV_half_float"))
-        {
-            hasHFV = hasHFP = true;
-            if(dbgexts) conoutf(colourred, "Using GL_NV_half_float extension.");
-        }
-        else
-        {
-            if(hasext("GL_ARB_half_float_vertex"))
-            {
-                hasHFV = true;
-                if(dbgexts) conoutf(colourred, "Using GL_ARB_half_float_vertex extension.");
-            }
-            if(hasext("GL_ARB_half_float_pixel"))
-            {
-                hasHFP = true;
-                if(dbgexts) conoutf(colourred, "Using GL_ARB_half_float_pixel extension.");
-            }
-        }
-    }
+    glDrawArraysInstanced_   = (PFNGLDRAWARRAYSINSTANCEDPROC)  getprocaddress("glDrawArraysInstanced");
+    glDrawElementsInstanced_ = (PFNGLDRAWELEMENTSINSTANCEDPROC)getprocaddress("glDrawElementsInstanced");
 
-    if(!hasHFV) fatal("Half-precision floating-point support is required!");
+    glTexBuffer_ = (PFNGLTEXBUFFERPROC)getprocaddress("glTexBuffer");
 
-    if(glversion >= 300 || hasext("GL_ARB_framebuffer_object"))
-    {
-        glBindRenderbuffer_               = (PFNGLBINDRENDERBUFFERPROC)              getprocaddress("glBindRenderbuffer");
-        glDeleteRenderbuffers_            = (PFNGLDELETERENDERBUFFERSPROC)           getprocaddress("glDeleteRenderbuffers");
-        glGenRenderbuffers_               = (PFNGLGENFRAMEBUFFERSPROC)               getprocaddress("glGenRenderbuffers");
-        glRenderbufferStorage_            = (PFNGLRENDERBUFFERSTORAGEPROC)           getprocaddress("glRenderbufferStorage");
-        glGetRenderbufferParameteriv_     = (PFNGLGETRENDERBUFFERPARAMETERIVPROC)    getprocaddress("glGetRenderbufferParameteriv");
-        glCheckFramebufferStatus_         = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)        getprocaddress("glCheckFramebufferStatus");
-        glBindFramebuffer_                = (PFNGLBINDFRAMEBUFFERPROC)               getprocaddress("glBindFramebuffer");
-        glDeleteFramebuffers_             = (PFNGLDELETEFRAMEBUFFERSPROC)            getprocaddress("glDeleteFramebuffers");
-        glGenFramebuffers_                = (PFNGLGENFRAMEBUFFERSPROC)               getprocaddress("glGenFramebuffers");
-        glFramebufferTexture2D_           = (PFNGLFRAMEBUFFERTEXTURE2DPROC)          getprocaddress("glFramebufferTexture2D");
-        glFramebufferTexture3D_           = (PFNGLFRAMEBUFFERTEXTURE3DPROC)          getprocaddress("glFramebufferTexture3D");
-        glFramebufferRenderbuffer_        = (PFNGLFRAMEBUFFERRENDERBUFFERPROC)       getprocaddress("glFramebufferRenderbuffer");
-        glGenerateMipmap_                 = (PFNGLGENERATEMIPMAPPROC)                getprocaddress("glGenerateMipmap");
-        glBlitFramebuffer_                = (PFNGLBLITFRAMEBUFFERPROC)               getprocaddress("glBlitFramebuffer");
-        glRenderbufferStorageMultisample_ = (PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC)getprocaddress("glRenderbufferStorageMultisample");
+    glTexImage2DMultisample_ = (PFNGLTEXIMAGE2DMULTISAMPLEPROC)getprocaddress("glTexImage2DMultisample");
+    glTexImage3DMultisample_ = (PFNGLTEXIMAGE3DMULTISAMPLEPROC)getprocaddress("glTexImage3DMultisample");
+    glGetMultisamplefv_      = (PFNGLGETMULTISAMPLEFVPROC)     getprocaddress("glGetMultisamplefv");
+    glSampleMaski_           = (PFNGLSAMPLEMASKIPROC)          getprocaddress("glSampleMaski");
 
-        hasAFBO = hasFBO = hasFBB = hasFBMS = hasDS = true;
-        if(glversion < 300 && dbgexts) conoutf(colourred, "Using GL_ARB_framebuffer_object extension.");
-    }
-    else if(hasext("GL_EXT_framebuffer_object"))
-    {
-        glBindRenderbuffer_           = (PFNGLBINDRENDERBUFFERPROC)          getprocaddress("glBindRenderbufferEXT");
-        glDeleteRenderbuffers_        = (PFNGLDELETERENDERBUFFERSPROC)       getprocaddress("glDeleteRenderbuffersEXT");
-        glGenRenderbuffers_           = (PFNGLGENFRAMEBUFFERSPROC)           getprocaddress("glGenRenderbuffersEXT");
-        glRenderbufferStorage_        = (PFNGLRENDERBUFFERSTORAGEPROC)       getprocaddress("glRenderbufferStorageEXT");
-        glGetRenderbufferParameteriv_ = (PFNGLGETRENDERBUFFERPARAMETERIVPROC)getprocaddress("glGetRenderbufferParameterivEXT");
-        glCheckFramebufferStatus_     = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)    getprocaddress("glCheckFramebufferStatusEXT");
-        glBindFramebuffer_            = (PFNGLBINDFRAMEBUFFERPROC)           getprocaddress("glBindFramebufferEXT");
-        glDeleteFramebuffers_         = (PFNGLDELETEFRAMEBUFFERSPROC)        getprocaddress("glDeleteFramebuffersEXT");
-        glGenFramebuffers_            = (PFNGLGENFRAMEBUFFERSPROC)           getprocaddress("glGenFramebuffersEXT");
-        glFramebufferTexture2D_       = (PFNGLFRAMEBUFFERTEXTURE2DPROC)      getprocaddress("glFramebufferTexture2DEXT");
-        glFramebufferTexture3D_       = (PFNGLFRAMEBUFFERTEXTURE3DPROC)      getprocaddress("glFramebufferTexture3DEXT");
-        glFramebufferRenderbuffer_    = (PFNGLFRAMEBUFFERRENDERBUFFERPROC)   getprocaddress("glFramebufferRenderbufferEXT");
-        glGenerateMipmap_             = (PFNGLGENERATEMIPMAPPROC)            getprocaddress("glGenerateMipmapEXT");
-        hasFBO = true;
-        if(dbgexts) conoutf(colourred, "Using GL_EXT_framebuffer_object extension.");
-
-        if(hasext("GL_EXT_framebuffer_blit"))
-        {
-            glBlitFramebuffer_     = (PFNGLBLITFRAMEBUFFERPROC)        getprocaddress("glBlitFramebufferEXT");
-            hasFBB = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_framebuffer_blit extension.");
-        }
-        if(hasext("GL_EXT_framebuffer_multisample"))
-        {
-            glRenderbufferStorageMultisample_ = (PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC)getprocaddress("glRenderbufferStorageMultisampleEXT");
-            hasFBMS = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_framebuffer_multisample extension.");
-        }
-
-        if(hasext("GL_EXT_packed_depth_stencil") || hasext("GL_NV_packed_depth_stencil"))
-        {
-            hasDS = true;
-            if(dbgexts) conoutf(colourred, "Using GL_EXT_packed_depth_stencil extension.");
-        }
-    }
-    else fatal("Framebuffer object support is required!");
-
-    if(glversion >= 300 || hasext("GL_ARB_map_buffer_range"))
-    {
-        glMapBufferRange_         = (PFNGLMAPBUFFERRANGEPROC)        getprocaddress("glMapBufferRange");
-        glFlushMappedBufferRange_ = (PFNGLFLUSHMAPPEDBUFFERRANGEPROC)getprocaddress("glFlushMappedBufferRange");
-        hasMBR = true;
-        if(glversion < 300 && dbgexts) conoutf(colourred, "Using GL_ARB_map_buffer_range.");
-    }
-
-    if(glversion >= 310 || hasext("GL_ARB_uniform_buffer_object"))
-    {
-        glGetUniformIndices_       = (PFNGLGETUNIFORMINDICESPROC)      getprocaddress("glGetUniformIndices");
-        glGetActiveUniformsiv_     = (PFNGLGETACTIVEUNIFORMSIVPROC)    getprocaddress("glGetActiveUniformsiv");
-        glGetUniformBlockIndex_    = (PFNGLGETUNIFORMBLOCKINDEXPROC)   getprocaddress("glGetUniformBlockIndex");
-        glGetActiveUniformBlockiv_ = (PFNGLGETACTIVEUNIFORMBLOCKIVPROC)getprocaddress("glGetActiveUniformBlockiv");
-        glUniformBlockBinding_     = (PFNGLUNIFORMBLOCKBINDINGPROC)    getprocaddress("glUniformBlockBinding");
-        glBindBufferBase_          = (PFNGLBINDBUFFERBASEPROC)         getprocaddress("glBindBufferBase");
-        glBindBufferRange_         = (PFNGLBINDBUFFERRANGEPROC)        getprocaddress("glBindBufferRange");
-
-        useubo = 1;
-        hasUBO = true;
-        if(glversion < 310 && dbgexts) conoutf(colourred, "Using GL_ARB_uniform_buffer_object extension.");
-    }
-
-    if(glversion >= 310 || hasext("GL_ARB_texture_rectangle"))
-    {
-        hasTR = true;
-        if(glversion < 310 && dbgexts) conoutf(colourred, "Using GL_ARB_texture_rectangle extension.");
-    }
-    else fatal("Texture rectangle support is required!");
-
-    if(glversion >= 310 || hasext("GL_ARB_copy_buffer"))
-    {
-        glCopyBufferSubData_ = (PFNGLCOPYBUFFERSUBDATAPROC)getprocaddress("glCopyBufferSubData");
-        hasCB = true;
-        if(glversion < 310 && dbgexts) conoutf(colourred, "Using GL_ARB_copy_buffer extension.");
-    }
-
-    if(glversion >= 320 || hasext("GL_ARB_texture_multisample"))
-    {
-        glTexImage2DMultisample_ = (PFNGLTEXIMAGE2DMULTISAMPLEPROC)getprocaddress("glTexImage2DMultisample");
-        glTexImage3DMultisample_ = (PFNGLTEXIMAGE3DMULTISAMPLEPROC)getprocaddress("glTexImage3DMultisample");
-        glGetMultisamplefv_      = (PFNGLGETMULTISAMPLEFVPROC)     getprocaddress("glGetMultisamplefv");
-        glSampleMaski_           = (PFNGLSAMPLEMASKIPROC)          getprocaddress("glSampleMaski");
-        hasTMS = true;
-        if(glversion < 320 && dbgexts) conoutf(colourred, "Using GL_ARB_texture_multisample extension.");
-    }
     if(hasext("GL_EXT_framebuffer_multisample_blit_scaled"))
     {
         hasFBMSBS = true;
         if(dbgexts) conoutf(colourred, "Using GL_EXT_framebuffer_multisample_blit_scaled extension.");
     }
 
-    if(hasext("GL_EXT_timer_query"))
-    {
-        glGetQueryObjecti64v_ =  (PFNGLGETQUERYOBJECTI64VEXTPROC)  getprocaddress("glGetQueryObjecti64vEXT");
-        glGetQueryObjectui64v_ = (PFNGLGETQUERYOBJECTUI64VEXTPROC) getprocaddress("glGetQueryObjectui64vEXT");
-        hasTQ = true;
-        if(dbgexts) conoutf(colourred, "Using GL_EXT_timer_query extension.");
-    }
-    else if(glversion >= 330 || hasext("GL_ARB_timer_query"))
-    {
-        glGetQueryObjecti64v_ =  (PFNGLGETQUERYOBJECTI64VEXTPROC)  getprocaddress("glGetQueryObjecti64v");
-        glGetQueryObjectui64v_ = (PFNGLGETQUERYOBJECTUI64VEXTPROC) getprocaddress("glGetQueryObjectui64v");
-        hasTQ = true;
-        if(glversion < 330 && dbgexts) conoutf(colourred, "Using GL_ARB_timer_query extension.");
-    }
+    glGetQueryObjecti64v_ =  (PFNGLGETQUERYOBJECTI64VEXTPROC)  getprocaddress("glGetQueryObjecti64v");
+    glGetQueryObjectui64v_ = (PFNGLGETQUERYOBJECTUI64VEXTPROC) getprocaddress("glGetQueryObjectui64v");
 
     if(hasext("GL_EXT_texture_compression_s3tc"))
     {
@@ -876,54 +652,10 @@ void gl_checkextensions()
         if(dbgexts) conoutf(colourred, "Using GL_EXT_depth_bounds_test extension.");
     }
 
-    if(glversion >= 320 || hasext("GL_ARB_depth_clamp"))
-    {
-        hasDC = true;
-        if(glversion < 320 && dbgexts) conoutf(colourred, "Using GL_ARB_depth_clamp extension.");
-    }
-    else if(hasext("GL_NV_depth_clamp"))
-    {
-        hasDC = true;
-        if(dbgexts) conoutf(colourred, "Using GL_NV_depth_clamp extension.");
-    }
-
-    if(glversion >= 330)
-    {
-        hasTSW = hasEAL = hasOQ2 = true;
-    }
-    else
-    {
-        if(hasext("GL_ARB_texture_swizzle") || hasext("GL_EXT_texture_swizzle"))
-        {
-            hasTSW = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_texture_swizzle extension.");
-        }
-        if(hasext("GL_ARB_explicit_attrib_location"))
-        {
-            hasEAL = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_explicit_attrib_location extension.");
-        }
-        if(hasext("GL_ARB_occlusion_query2"))
-        {
-            hasOQ2 = true;
-            if(dbgexts) conoutf(colourred, "Using GL_ARB_occlusion_query2 extension.");
-        }
-    }
-
-    if(glversion >= 330 || hasext("GL_ARB_blend_func_extended"))
-    {
-        glBindFragDataLocationIndexed_ = (PFNGLBINDFRAGDATALOCATIONINDEXEDPROC)getprocaddress("glBindFragDataLocationIndexed");
-
-        if(hasGPU4)
-        {
-            GLint dualbufs = 0;
-            glGetIntegerv(GL_MAX_DUAL_SOURCE_DRAW_BUFFERS, &dualbufs);
-            maxdualdrawbufs = dualbufs;
-        }
-
-        hasBFE = true;
-        if(glversion < 330 && dbgexts) conoutf(colourred, "Using GL_ARB_blend_func_extended extension.");
-    }
+    glBindFragDataLocationIndexed_ = (PFNGLBINDFRAGDATALOCATIONINDEXEDPROC)getprocaddress("glBindFragDataLocationIndexed");
+    GLint dualbufs = 0;
+    glGetIntegerv(GL_MAX_DUAL_SOURCE_DRAW_BUFFERS, &dualbufs);
+    maxdualdrawbufs = dualbufs;
 
     if(glversion >= 400)
     {
@@ -1016,6 +748,17 @@ void gl_checkextensions()
         if(dbgexts) conoutf(colourred, "Using GL_NV_copy_image extension.");
     }
 
+    if((glversion >= 410 || hasext("GL_ARB_viewport_array")) && (hasext("GL_ARB_shader_viewport_layer_array") || hasext("GL_AMD_vertex_shader_viewport_index")))
+    {
+        glViewportArrayv_ = (PFNGLVIEWPORTARRAYVPROC)getprocaddress("glViewportArrayv");
+        glScissorArrayv_ =  (PFNGLSCISSORARRAYVPROC) getprocaddress("glScissorArrayv");
+        if(glViewportArrayv_ && glScissorArrayv_)
+        {
+            glvertexviewport = hasext("GL_ARB_shader_viewport_layer_array") ? 1 : 2;
+            if(dbgexts) conoutf(colourred, "Using %s extension.", glvertexviewport == 1 ? "GL_ARB_shader_viewport_layer_array" : "GL_AMD_vertex_shader_viewport_index");
+        }
+    }
+
     if(glversion >= 420 || hasext("GL_ARB_texture_storage"))
     {
         glTexStorage2D_ = (PFNGLTEXSTORAGE2DPROC)getprocaddress("glTexStorage2D");
@@ -1065,8 +808,6 @@ void gl_checkextensions()
             }
             // sampling alpha by itself from a texture generates garbage on Intel drivers on Windows
             intel_texalpha_bug = 1;
-            // MapBufferRange is buggy on older Intel drivers on Windows
-            if(glversion <= 310) intel_mapbufferrange_bug = 1;
         }
     }
     if(mesa) mesa_swap_bug = 1;
@@ -1115,12 +856,12 @@ timer *findtimer(const char *name, bool gpu)
 
 timer *begintimer(const char *name, bool gpu)
 {
-    if(!usetimers || inbetweenframes || (gpu && (!hasTQ || deferquery))) return NULL;
+    if(!usetimers || inbetweenframes || (gpu && deferquery)) return NULL;
     timer *t = findtimer(name, gpu);
     if(t->gpu)
     {
         deferquery++;
-        glBeginQuery_(GL_TIME_ELAPSED_EXT, t->query[timercycle]);
+        glBeginQuery_(GL_TIME_ELAPSED, t->query[timercycle]);
         t->waiting |= 1<<timercycle;
     }
     else t->starttime = getclockmillis();
@@ -1132,7 +873,7 @@ void endtimer(timer *t)
     if(!t) return;
     if(t->gpu)
     {
-        glEndQuery_(GL_TIME_ELAPSED_EXT);
+        glEndQuery_(GL_TIME_ELAPSED);
         deferquery--;
     }
     else t->result = max(float(getclockmillis() - t->starttime), 0.0f);
@@ -1251,6 +992,8 @@ void gl_init()
     glFrontFace(GL_CW);
     glCullFace(GL_BACK);
     glDisable(GL_CULL_FACE);
+
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
     gle::setup();
 
@@ -1375,7 +1118,7 @@ void pushhudtranslate(float tx, float ty, float sx, float sy)
 }
 
 int vieww = -1, viewh = -1, farplane;
-float curfov = 100, fovy = 100, aspect = 1, cursorx = 0.5f, cursory = 0.5f;
+float curfov = 100, restfov = 0, fovy = 100, aspect = 1, cursorx = 0.5f, cursory = 0.5f;
 vec cursordir(0, 0, 0);
 float cursoryaw = 0.0f, cursorpitch = 0.0f;
 FVARN(IDF_PERSIST, aspect, forceaspect, 0, 0, 1e3f);
@@ -1429,7 +1172,8 @@ float calcfrustumboundsphere(float nearplane, float farplane, const vec &pos, co
         return minimapradius.magnitude();
     }
 
-    float width = tan(curfov/2.0f*RAD), height = width / aspect,
+    // the main view sizes this for its resting FOV as well, so the lighting and shadows that use it hold still while the view zooms in
+    float fov = drawtex ? curfov : max(curfov, restfov), width = tan(fov/2.0f*RAD), height = width / aspect,
           cdist = ((nearplane + farplane)/2)*(1 + width*width + height*height);
     if(cdist <= farplane)
     {
@@ -1492,6 +1236,18 @@ void renderavatar()
 
     projmatrix = oldprojmatrix;
     setcamprojmatrix(false);
+}
+
+void rendertags()
+{
+    projmatrix.perspective(fovy, aspect, nearplane, farplane);
+    setcamprojmatrix();
+
+    game::rendertags();
+
+    // the avatar changes the projection
+    projmatrix.perspective(fovy, aspect, nearplane, farplane);
+    setcamprojmatrix();
 }
 
 FVAR(0, polygonoffsetfactor, -1e4f, -3.0f, 1e4f);
@@ -1803,7 +1559,7 @@ void debugquad(float x, float y, float w, float h, float tx, float ty, float tw,
 
 VAR(0, fogoverlay, 0, 1, 2);
 
-static float findsurface(int fogmat, const vec &v, int &abovemat)
+float findsurface(int fogmat, const vec &v, int &abovemat)
 {
     fogmat &= MATF_VOLUME;
     ivec o(v), co;
@@ -1914,7 +1670,7 @@ static void blendfog(int fogmat, float below, float blend, float logblend, float
         default: break;
     }
 
-    fogc.add(worldcols[WORLDCOL_F_FOG].tocolor().mul(blend));
+    fogc.add(getworldcol(WORLDCOL_S_FOG).tocolor().mul(blend));
     start += logblend * matstart;
     end += logblend * matend;
 }
@@ -1929,11 +1685,13 @@ void setfogcolor(const vec &v)
 void zerofogcolor()
 {
     setfogcolor(vec(0, 0, 0));
+    zerohazetint();
 }
 
 void resetfogcolor()
 {
     setfogcolor(curfogcolor);
+    resethazetint();
 }
 
 FVAR(0, fogintensity, 0, 0.15f, 1);
@@ -2133,7 +1891,7 @@ void drawminimap()
     glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
 
-    xtravertsva = xtraverts = glde = gbatches = vtris = vverts = 0;
+    xtravertsva = xtraverts = glde = gbatches = vtris = vverts = mdlinstdraws = mdlinstances = 0;
     flipqueries();
 
     ldrscale = 1;
@@ -2220,7 +1978,7 @@ void drawcubemap(int size, const vec &o, float yaw, float pitch, bool onlysky)
     glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
 
-    xtravertsva = xtraverts = glde = gbatches = vtris = vverts = 0;
+    xtravertsva = xtraverts = glde = gbatches = vtris = vverts = mdlinstdraws = mdlinstances = 0;
     flipqueries();
 
     ldrscale = 1;
@@ -2282,6 +2040,7 @@ void drawcubemap(int size, const vec &o, float yaw, float pitch, bool onlysky)
 
 VAR(0, modelpreviewfov, 10, 20, 100);
 VAR(0, modelpreviewfarplane, 256, 2048, 8192);
+VAR(IDF_PERSIST, modelpreviewss, 1, 2, 4); // supersampling of model previews, drawn this many times larger and resolved as they're composited
 
 namespace modelpreview
 {
@@ -2290,9 +2049,9 @@ namespace modelpreview
 
     float oldaspect, oldfovy, oldfov, oldldrscale, oldldrscaleb;
     int oldfarplane, oldvieww, oldviewh;
-    matrix4 oldprojmatrix;
+    matrix4 oldprojmatrix, fullprojmatrix;
 
-    int x = 0, y = 0, w = 0, h = 0;
+    int x = 0, y = 0, w = 0, h = 0, ss = 1, tilesx = 1, tilesy = 1, tilew = 0, tileh = 0;
     bool background = true, scissor = false;
 
     void start(int x, int y, int w, int h, float pitch, float roll, float fov, bool background, bool scissor, vec translate)
@@ -2334,28 +2093,88 @@ namespace modelpreview
         fovy = fov > 0 ? clamp(fov, 10.f, 100.f) : modelpreviewfov;
         curfov = 2*atan2(tan(fovy/2*RAD), 1/aspect)/RAD;
         farplane = modelpreviewfarplane;
-        vieww = min(gw, w);
-        viewh = min(gh, h);
+        // drawn a whole number of times larger so each pixel resolves from its own texels, in tiles where that won't fit the gbuffer
+        ss = clamp(modelpreviewss, 1, min(gw, gh));
+        w = max(w, 1);
+        h = max(h, 1);
+        tilesx = max((w*ss + gw - 1)/gw, 1);
+        while(((w + tilesx - 1)/tilesx)*ss > gw) tilesx++;
+        tilesy = max((h*ss + gh - 1)/gh, 1);
+        while(((h + tilesy - 1)/tilesy)*ss > gh) tilesy++;
+        tilew = (w + tilesx - 1)/tilesx;
+        tileh = (h + tilesy - 1)/tilesy;
+        modelpreview::w = w;
+        modelpreview::h = h;
+        vieww = tilew*ss;
+        viewh = tileh*ss;
         ldrscale = 1;
         ldrscaleb = ldrscale / 255;
 
         projmatrix.perspective(fovy, aspect, nearplane, farplane);
+        fullprojmatrix = projmatrix;
         setcamprojmatrix();
 
         glEnable(GL_CULL_FACE);
         glEnable(GL_DEPTH_TEST);
 
-        preparegbuffer();
+        // a tiled preview prepares the gbuffer for each of its tiles as it draws them
+        if(tilesx*tilesy > 1) resetmodelbatches();
+        else preparegbuffer();
     }
 
-    void end(GLuint outfbo, const vec &skycol, const vec &suncol, const vec &sundir, const vec &excol, const vec &exdir)
+    // draws the batched models again for one tile of the preview, its part of the view stretched over the gbuffer
+    void rendertile(int tx, int ty, int tw, int th)
     {
+        vieww = tw*ss;
+        viewh = th*ss;
+
+        float x1 = 2.0f*tx/w - 1, x2 = 2.0f*(tx + tw)/w - 1, y1 = 2.0f*ty/h - 1, y2 = 2.0f*(ty + th)/h - 1;
+        matrix4 tile;
+        tile.identity();
+        tile.a.x = 2/(x2 - x1);
+        tile.d.x = -(x2 + x1)/(x2 - x1);
+        tile.b.y = 2/(y2 - y1);
+        tile.d.y = -(y2 + y1)/(y2 - y1);
+        projmatrix.muld(tile, fullprojmatrix);
+        setcamprojmatrix();
+
+        glEnable(GL_CULL_FACE);
+        glEnable(GL_DEPTH_TEST);
+
+        preparegbuffer(true, false);
         rendermodelbatches();
+    }
 
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
+    void end(GLuint outfbo, const vec &skycol, const vec &suncol, const vec &sundir, const vec &excol, const vec &exdir, float opacity, const vec4 &rim, float glow)
+    {
+        if(tilesx*tilesy <= 1)
+        {
+            rendermodelbatches();
 
-        shademodelpreview(outfbo, x, y, w, h, background, scissor, skycol, suncol, sundir, excol, exdir);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+
+            shademodelpreview(outfbo, x, y, w, h, background, scissor, skycol, suncol, sundir, excol, exdir, opacity, rim, glow);
+        }
+        else
+        {
+            // clearing the gbuffer for each tile moves the scissor the preview is clipped by
+            GLint scissorbox[4];
+            glGetIntegerv(GL_SCISSOR_BOX, scissorbox);
+            loop(ty, tilesy) loop(tx, tilesx)
+            {
+                int tx1 = tx*tilew, ty1 = ty*tileh, tw = min(tilew, w - tx1), th = min(tileh, h - ty1);
+                if(tw <= 0 || th <= 0) continue;
+
+                rendertile(tx1, ty1, tw, th);
+
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_CULL_FACE);
+
+                glScissor(scissorbox[0], scissorbox[1], scissorbox[2], scissorbox[3]);
+                shademodelpreview(outfbo, x + tx1, y + ty1, tw, th, background, scissor, skycol, suncol, sundir, excol, exdir, opacity, rim, glow);
+            }
+        }
 
         aspect = oldaspect;
         fovy = oldfovy;
@@ -2394,8 +2213,9 @@ void gl_drawview()
         viewh = gh;
     }
 
-    xtravertsva = xtraverts = glde = gbatches = vtris = vverts = 0;
+    xtravertsva = xtraverts = glde = gbatches = vtris = vverts = mdlinstdraws = mdlinstances = 0;
     if(!drawtex || isoqstate()) flipqueries();
+    if(!drawtex) clearareas();
 
     int fogmat, abovemat;
     float fogbelow;
@@ -2425,6 +2245,14 @@ void gl_drawview()
         else if(limitsky() && editmode && showsky) renderexplicitsky(true);
     }
 
+    // render grass before AO, so blades get contact shading from each other rather than from what is behind them
+    timer *grasscputimer = begintimer("Grass", false);
+    timer *grasstimer = begintimer("Grass");
+    rendergrass();
+    endtimer(grasstimer);
+    endtimer(grasscputimer);
+    GLERROR;
+
     renderao();
     GLERROR;
 
@@ -2435,11 +2263,6 @@ void gl_drawview()
         GLERROR;
     }
 
-    // render grass after AO to avoid disturbing shimmering patterns
-    generategrass();
-    rendergrass();
-    GLERROR;
-
     glFlush();
 
     renderradiancehints();
@@ -2449,6 +2272,9 @@ void gl_drawview()
     GLERROR;
 
     shadegbuffer();
+    GLERROR;
+
+    renderareas();
     GLERROR;
 
     if(fogmat)
@@ -2462,6 +2288,12 @@ void gl_drawview()
 
     renderearlydepth();
     GLERROR;
+
+    if(!drawtex)
+    {
+        renderuidepth();
+        GLERROR;
+    }
 
     rendertransparent();
     GLERROR;
@@ -2486,6 +2318,7 @@ void gl_drawview()
         hazesurf.render();
         GLERROR;
     }
+    clearhazetint();
 
     if(!drawtex)
     {
@@ -2582,9 +2415,10 @@ void gl_drawhud(bool noview = false)
 {
     timer *hudtimer = begintimer("HUD", false);
 
-    if(!noview) halosurf.build();
+    if(!noview) aurasurf.render();
 
     UI::build(noview);
+    modeledit::built();
     visorsurf.render();
 
     debugparticles();
@@ -2624,6 +2458,7 @@ void cleanupgl()
     clearminimap();
     cleanuptimers();
     cleanupscreenquad();
+    cleanupeditgrid();
     visorsurf.destroy();
     gle::cleanup();
 }
@@ -2697,149 +2532,159 @@ void drawfadedslice(float start, float length, float x, float y, float size, flo
     gle::end();
 }
 
-bvec worldcols[WORLDCOL_F_MAX];
+struct worldcolstate
+{
+    bvec base[WORLDCOL_S_MAX], cols[WORLDCOL_S_MAX], lastsun;
+    bool resolving;
+};
+static worldcolstate worldcol;
+
+static int worldcoldark(int slot)
+{
+    if(slot >= WORLDCOL_S_MATERIAL) return DARK_ENV;
+    switch(slot)
+    {
+        case WORLDCOL_S_SUNLIGHT: case WORLDCOL_S_ATMODISK: return DARK_SUN;
+        case WORLDCOL_S_FOG: case WORLDCOL_S_SKYBOX: case WORLDCOL_S_CLOUDBOX: case WORLDCOL_S_SKYBG:
+        case WORLDCOL_S_CLOUDLAYER: case WORLDCOL_S_ENVLAYER: case WORLDCOL_S_CLOUDCYL: case WORLDCOL_S_ENVCYL:
+        case WORLDCOL_S_FOGDOME: return DARK_ENV;
+        default: return -1; // darkened through its scale, or not at all
+    }
+}
+
+bvec getworldcol(int slot)
+{
+    if(slot < 0 || slot >= WORLDCOL_S_MAX) return bvec(255, 255, 255);
+    if(worldcol.resolving) return worldcol.base[slot]; // linked lights see the map's own colours, undarkened like the rest of the mix
+    int dark = worldcoldark(slot);
+    if(dark < 0) return worldcol.cols[slot];
+    return bvec(worldcol.cols[slot]).mul(game::darkness(dark));
+}
+
+// in the order of WORLDCOL_MATCOLS
+static const bvec &(*const worldcolmatbase[WORLDCOL_F_MATERIALS])(int) =
+{
+    getwatercolourbase, getwaterdeepcolourbase, getwaterdeepfadebase, getwaterreflectcolourbase, getwaterrefractcolourbase,
+    getwateredgecolourbase, getwaterfallcolourbase, getwaterfallrefractcolourbase, getlavacolourbase, getglasscolourbase,
+    getvolfogcolourbase, getvolfogdeepcolourbase, getvolfogdeepfadebase, getvolfogtexcolourbase
+};
+
+static bvec getworldcolbase(int slot)
+{
+    if(slot >= WORLDCOL_S_MATERIAL)
+    {
+        int matcol = slot - WORLDCOL_S_MATERIAL;
+        return worldcolmatbase[matcol/WORLDCOL_MATINDEXES](matcol%WORLDCOL_MATINDEXES);
+    }
+    switch(slot)
+    {
+        case WORLDCOL_S_AMBIENT: return getambient();
+        case WORLDCOL_S_SKYLIGHT: return getskylight();
+        case WORLDCOL_S_SUNLIGHT: return getpielight();
+        case WORLDCOL_S_FOG: return getfogcolour();
+        case WORLDCOL_S_SKYBOX: return getskycolour();
+        case WORLDCOL_S_CLOUDBOX: return getcloudcolour();
+        case WORLDCOL_S_SKYBG: return getskybgcolour();
+        case WORLDCOL_S_CLOUDLAYER: return getcloudlayercolour();
+        case WORLDCOL_S_ENVLAYER: return getenvlayercolour();
+        case WORLDCOL_S_CLOUDCYL: return getcloudcylinderlayercolour();
+        case WORLDCOL_S_ENVCYL: return getenvcylinderlayercolour();
+        case WORLDCOL_S_ATMOLIGHT: return getatmolight();
+        case WORLDCOL_S_ATMODISK: return getatmodisk();
+        case WORLDCOL_S_FOGDOME: return getfogdomecolour();
+        case WORLDCOL_S_HAZE: return gethazecolour();
+        default: return bvec(255, 255, 255); // palettes start white
+    }
+}
+
+static vec worldcolmix(int type, const vec &a, const vec &b)
+{
+    switch(type)
+    {
+        case WORLDCOL_AVERAGE: return vec(a).add(b).mul(0.5f).clamp(0, 1);
+        case WORLDCOL_MINIMUM: return vec(a).min(b);
+        case WORLDCOL_MAXIMUM: return vec(a).max(b);
+        case WORLDCOL_ADD: return vec(a).add(b).clamp(0, 1);
+        case WORLDCOL_SUBTRACT: return vec(a).sub(b).clamp(0, 1);
+        case WORLDCOL_MULTIPLY: return vec(a).mul(b).clamp(0, 1);
+        case WORLDCOL_SCREEN: return vec(1, 1, 1).sub(vec(1, 1, 1).sub(a).mul(vec(1, 1, 1).sub(b))).clamp(0, 1);
+        case WORLDCOL_OVERLAY:
+        {
+            vec r;
+            loopi(3) r[i] = a[i] < 0.5f ? 2*a[i]*b[i] : 1 - 2*(1 - a[i])*(1 - b[i]);
+            return r.clamp(0, 1);
+        }
+        case WORLDCOL_COPY: default: return vec(b).clamp(0, 1);
+    }
+}
+
+static void applyworldcol(const extentity &e, const vector<extentity *> &ents)
+{
+    bvec *worldcols = worldcol.cols;
+    vec color(0, 0, 0);
+    float weight = 0, fxscale = 0;
+    loopvj(e.links) if(ents.inrange(e.links[j]))
+    {
+        extentity &link = *ents[e.links[j]];
+        // a light gives its colour wherever the map has it, though dark modes and lower map effects stop it lighting
+        if(link.type != ET_LIGHT || !entities::isallowedmap(link)) continue;
+
+        int baseradius = link.attrs[0] > 0 ? link.attrs[0] : worldsize, radius = baseradius;
+        vec lightcolor(255, 255, 255);
+        if(!getlightfx(link, &radius, NULL, &lightcolor, true, true)) continue;
+        float scale = clamp(radius/float(baseradius), 0.f, 1.f); // how far pulse and flicker have shrunk the light
+        color.add(lightcolor.mul(scale));
+        weight += scale;
+        fxscale = max(fxscale, scale);
+    }
+    if(weight <= 0) return;
+    // the lights are combined before one blend, each by how far it is shrunk, so their link order doesn't matter and one fading out
+    // fades its part: added up to add or subtract, otherwise their average with the strength following the brightest of them
+    float strength = e.attrs[2] > 0 ? min(e.attrs[2], 100)/100.f : 1.f; // 0 is full strength
+    if(e.attrs[0] == WORLDCOL_ADD || e.attrs[0] == WORLDCOL_SUBTRACT) color.clamp(0, 1);
+    else
+    {
+        color.div(weight);
+        strength *= fxscale;
+    }
+    static vector<int> slots;
+    slots.setsize(0);
+    loopk(WORLDCOL_F_PALETTE) if(e.attrs[1]&(1<<k)) slots.add(k); // the world colours share their order
+    if(e.attrs[1]&(1<<WORLDCOL_F_PALETTE)) loopk(WORLDCOL_S_PALETTES) if(e.attrs[3]&(1<<(WORLDCOL_SEL_PALETTE1+k))) slots.add(WORLDCOL_S_PALETTE+k);
+    loopk(WORLDCOL_F_MATERIALS) if(e.attrs[1]&(1<<(WORLDCOL_F_MATERIAL+k)))
+        loopl(WORLDCOL_MATINDEXES) if(e.attrs[3]&(1<<(WORLDCOL_SEL_MATERIAL1+l))) slots.add(WORLDCOL_S_MATERIAL + k*WORLDCOL_MATINDEXES + l);
+    loopvk(slots)
+    {
+        int slot = slots[k];
+        vec cur = worldcols[slot].tocolor();
+        worldcols[slot] = bvec::fromcolor(vec(cur).lerp(worldcolmix(e.attrs[0], cur, color), strength));
+    }
+}
 
 void updateworldcols()
 {
-    loopi(WORLDCOL_F_MAX) switch(i)
-    {
-        case WORLDCOL_F_AMBIENT:
-            worldcols[i] = getambient();
-            break;
+    loopi(WORLDCOL_S_MAX) worldcol.cols[i] = worldcol.base[i] = getworldcolbase(i);
+    worldcol.resolving = true;
 
-        case WORLDCOL_F_SKYLIGHT:
-            worldcols[i] = getskylight();
-            break;
-
-            case WORLDCOL_F_SUNLIGHT:
-            worldcols[i] = getpielight();
-            break;
-
-        case WORLDCOL_F_FOG:
-            worldcols[i] = getfogcolour();
-            break;
-
-        case WORLDCOL_F_SKYBOX:
-            worldcols[i] = getskycolour();
-            break;
-
-        case WORLDCOL_F_CLOUDBOX:
-            worldcols[i] = getcloudcolour();
-            break;
-
-        case WORLDCOL_F_SKYBG:
-            worldcols[i] = getskybgcolour();
-            break;
-
-        case WORLDCOL_F_CLOUDLAYER:
-            worldcols[i] = getcloudlayercolour();
-            break;
-
-        case WORLDCOL_F_ENVLAYER:
-            worldcols[i] = getenvlayercolour();
-            break;
-
-        case WORLDCOL_F_CLOUDCYL:
-            worldcols[i] = getcloudcylinderlayercolour();
-            break;
-
-        case WORLDCOL_F_ENVCYL:
-            worldcols[i] = getenvcylinderlayercolour();
-            break;
-
-        case WORLDCOL_F_ATMOLIGHT:
-            worldcols[i] = getatmolight();
-            break;
-
-        case WORLDCOL_F_ATMODISK:
-            worldcols[i] = getatmodisk();
-            break;
-
-            case WORLDCOL_F_FOGDOME:
-            worldcols[i] = getfogdomecolour();
-            break;
-
-        case WORLDCOL_F_HAZE:
-            worldcols[i] = gethazecolour();
-            break;
-
-        default: // TEXTURE1-4
-            if(i >= WORLDCOL_F_PALETTE && i < WORLDCOL_F_MAX)
-                worldcols[i] = bvec(255, 255, 255); // default to white for palettes
-            break;
-    }
-
+    // copies set a colour first and the other blends then change it, each in entity order
     const vector<extentity *> &ents = entities::getents();
-    loopenti(ET_WORLDCOL)
+    loopk(2) loopenti(ET_WORLDCOL)
     {
         extentity &e = *ents[i];
-        if(e.type != ET_WORLDCOL || !entities::isallowed(e)) continue;
+        if(e.type != ET_WORLDCOL || (e.attrs[0] == WORLDCOL_COPY) != (k == 0) || !entities::isallowed(e)) continue;
+        applyworldcol(e, ents);
+    }
+    worldcol.resolving = false;
 
-        loopvj(e.links) if(ents.inrange(e.links[j]))
-        {
-            extentity &link = *ents[e.links[j]];
-            if(link.type != ET_LIGHT || !entities::isallowed(link)) continue;
-            
-            int radius = link.attrs[0];
-            vec color(255, 255, 255);
-            if(!getlightfx(link, &radius, NULL, &color, true)) continue;
-            
-            loopk(WORLDCOL_F_MAX) if(e.attrs[1]&(1<<k)) switch(e.attrs[0])
-            {
-                case WORLDCOL_AVERAGE:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).add(color).mul(0.5f).clamp(0, 1);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_MINIMUM:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).min(color);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_MAXIMUM:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).max(color);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_ADD:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).add(color).clamp(0, 1);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_SUBTRACT:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).sub(color).clamp(0, 1);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_MULTIPLY:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).mul(color).clamp(0, 1);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_SCREEN:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).mul(vec(255, 255, 255).sub(color)).div(255).clamp(0, 1);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_OVERLAY:
-                {
-                    vec mixer = vec(worldcols[k].tocolor()).mul(vec(255, 255, 255).sub(color)).div(255).clamp(0, 1);
-                    worldcols[k] = bvec::fromcolor(mixer);
-                    break;
-                }
-                case WORLDCOL_COPY: default:
-                {
-                    worldcols[k] = bvec::fromcolor(color);
-                    break;
-                }
-            }
-        }
+    bvec sun = getworldcol(WORLDCOL_S_SUNLIGHT);
+    if(sun != worldcol.lastsun)
+    { // what the sunlight var's hook clears, for a change made by worldcol entities
+        if(sun.iszero() != worldcol.lastsun.iszero()) cleardeferredlightshaders();
+        clearradiancehintscache();
+        clearshadowcache();
+        worldcol.lastsun = sun;
     }
 }
+
+// a world colour as the current view sees it, by its WORLDCOL_S index, as 0xRRGGBB
+ICOMMAND(IDF_SAFE, getworldcol, "i", (int *slot), intret(getworldcol(*slot).tohexcolor()));

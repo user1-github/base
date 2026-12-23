@@ -215,10 +215,10 @@ struct capturestate
 namespace capture
 {
     extern capturestate st;
-    extern bool haloallow(const vec &o, int id, int render = 0, bool justtest = false);
+    extern bool auraallow(const vec &o, int id, int render = 0, bool justtest = false);
+    extern bool rimlightallow(const vec &o, int id, int render = 0, bool justtest = false);
     extern int hasaffinity(gameent *d);
     extern bool dropaffinity(gameent *d);
-    extern void sendaffinity(packetbuf &p);
     extern void parseaffinity(ucharbuf &p);
     extern void dropaffinity(gameent *d, int i, const vec &droploc, const vec &inertia, int offset = -1);
     extern void scoreaffinity(gameent *d, int relay, int goal, int score);
@@ -226,7 +226,6 @@ namespace capture
     extern void takeaffinity(gameent *d, int i);
     extern void resetaffinity(int i, int value, const vec &pos);
     extern void reset();
-    extern void setup();
     extern void setscore(int team, int total);
     extern void update();
     extern void preload();
@@ -238,9 +237,9 @@ namespace capture
     extern bool aidefense(gameent *d, ai::aistate &b);
     extern bool aipursue(gameent *d, ai::aistate &b);
     extern bool aicheckpos(gameent *d, ai::aistate &b);
+    extern bool aitask(gameent *d, ai::aistate &b, vec &pos, float &radius);
     extern void removeplayer(gameent *d);
-    extern void checkcams(vector<cament *> &cameras);
-    extern void updatecam(cament *c);
+    extern void spectvobjectives(vector<spectv::objective> &objs);
     extern void checkui();
 }
 #endif

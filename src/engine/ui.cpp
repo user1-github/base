@@ -1,5 +1,5 @@
 #include "engine.h"
-#include "textedit.h"
+#include "textbuffer.h"
 
 namespace UI
 {
@@ -20,6 +20,9 @@ namespace UI
 
     FVAR(IDF_PERSIST, uimaxdist, 0, 2048, FVAR_MAX);
     FVAR(IDF_PERSIST, uimapmaxdist, 0, 2048, FVAR_MAX);
+    FVAR(IDF_PERSIST, uiviewcullpad, 0, 0.25f, FVAR_MAX); // how much a World UI may grow each way while it is culled before it pops in late
+    VAR(IDF_PERSIST, uidynevicttime, 0, 10000, VAR_MAX); // how long a closed Dyn UI instance is kept before it is freed, 0 = never
+    VAR(IDF_PERSIST, uidynevictcheck, 1, 1000, VAR_MAX); // how often closed Dyn UI instances are checked
 
     VAR(IDF_PERSIST, uitextrows, 1, 48, VAR_MAX);
     void calctextscale() { uitextscale = 1.0f/uitextrows; }
@@ -36,7 +39,7 @@ namespace UI
     FVAR(IDF_PERSIST, uihintoffset2d, -0.5f, 0.125f, 0.5f);
     FVAR(IDF_PERSIST, uihintoffset3d, -0.5f, 0.0625f, 0.5f);
     FVAR(IDF_PERSIST, uihintdist, 0.f, 56.f, FVAR_MAX);
-    ICOMMANDV(0, uihinttime, uihintintime + uihintholdtime + uihintouttime);
+    ICOMMANDV(IDF_SAFE, uihinttime, uihintintime + uihintholdtime + uihintouttime);
 
     VARR(uilastmillis, 0);
     VARR(uitotalmillis, 0);
@@ -159,9 +162,14 @@ namespace UI
 
     struct Object;
     struct Window;
+    static bool buildingmap();
+    static bool compmapdef = false; // building a composite texture whose arguments are Map script
     struct Surface;
 
     static Object *buildparent = NULL, *inputsteal = NULL;
+    struct TextField;
+    static TextField *textfocus = NULL; // the text field holding the keyboard
+    static int textfocussurface();
 
     #define BUILD(type, o, setup, contents) do { \
         if(buildparent) \
@@ -221,7 +229,7 @@ namespace UI
     }
 
     #define UIREVCMDC(func, types, argtypes, body) \
-        ICOMMAND(0, ui##func, types, argtypes, \
+        ICOMMAND(IDF_SAFE, ui##func, types, argtypes, \
         { \
             for(Object *o = buildparent; o != NULL; o = o->parent) \
             { \
@@ -231,7 +239,7 @@ namespace UI
         });
 
     #define UIREVCMDW(func, types, argtypes, body) \
-        ICOMMAND(0, ui##func, types, argtypes, \
+        ICOMMAND(IDF_SAFE, ui##func, types, argtypes, \
         { \
             for(Object *o = buildparent; o != NULL; o = o->parent) \
             { \
@@ -241,13 +249,13 @@ namespace UI
         });
 
     #define UICMD(utype, uname, vname, valtype, args, body) \
-        ICOMMAND(0, ui##uname##vname, valtype, args, { \
+        ICOMMAND(IDF_SAFE, ui##uname##vname, valtype, args, { \
             if(buildparent && buildparent->istype<utype>()) \
             { \
                 utype *o = (utype *)buildparent; \
                 body; \
             } \
-            else if(!propagating) conoutf(colourorange, "Warning: parent %s not a %s class for ui%s%s", buildparent ? buildparent->gettype() : "<null>", #utype, #uname, #vname); \
+            else if(!propagating) scriptconoutf(colourorange, "Warning: parent %s not a %s class for ui%s%s", buildparent ? buildparent->gettype() : "<null>", #utype, #uname, #vname); \
         });
 
     #define UIARGB(utype, uname, vname) \
@@ -279,13 +287,13 @@ namespace UI
         });
 
     #define UICMDT(utype, uname, vname, valtype, args, body) \
-        ICOMMAND(0, ui##uname##vname, valtype, args, { \
+        ICOMMAND(IDF_SAFE, ui##uname##vname, valtype, args, { \
             if(buildparent && buildparent->is##uname()) \
             { \
                 utype *o = (utype *)buildparent; \
                 body; \
             } \
-            else if(!propagating) conoutf(colourorange, "Warning: parent %s not a %s type for ui%s%s", buildparent ? buildparent->gettype() : "<null>", #uname, #uname, #vname); \
+            else if(!propagating) scriptconoutf(colourorange, "Warning: parent %s not a %s type for ui%s%s", buildparent ? buildparent->gettype() : "<null>", #uname, #uname, #vname); \
         });
 
     #define UIARGTB(utype, uname, vname) \
@@ -337,6 +345,7 @@ namespace UI
         }
 
         void scissor();
+        void stencil(int ref);
     };
 
     static vector<ClipArea> clipstack;
@@ -746,7 +755,7 @@ namespace UI
         virtual bool isrender() const { return false; }
         virtual bool isviewport() const { return false; }
         virtual bool isimage() const { return false; }
-        virtual bool iseditor() const { return false; }
+        virtual bool istextfield() const { return false; }
         virtual bool isclip() const { return false; }
         virtual bool isradar() const { return false; }
         virtual bool ispreview() const { return false; }
@@ -843,7 +852,7 @@ namespace UI
             return t;
         }
 
-        void buildchildren(uint *contents, bool mapdef = false)
+        void buildchildren(uint *contents)
         {
             if((*contents&CODE_OP_MASK) == CODE_EXIT) clearchildren();
             else
@@ -856,7 +865,7 @@ namespace UI
                 if(buildlevel != taglevel) curtag = NULL;
                 buildlevel++;
 
-                DOMAP(mapdef, executeret(contents));
+                DOMAP(buildingmap(), executeret(contents));
                 while(children.length() > buildchild)
                     delete children.pop();
                 orphans.deletecontents();
@@ -875,17 +884,17 @@ namespace UI
     const char *Object::curtag = NULL;
     int Object::buildlevel = -1, Object::taglevel = -1;
 
-    ICOMMAND(0, uigroup, "e", (uint *children),
+    ICOMMAND(IDF_SAFE, uigroup, "e", (uint *children),
         BUILD(Object, o, o->setup(), children));
 
     #define UIOBJCMD(vname, valtype, args, body) \
-        ICOMMAND(0, ui##vname, valtype, args, { \
+        ICOMMAND(IDF_SAFE, ui##vname, valtype, args, { \
             if(buildparent) \
             { \
                 Object *o = buildparent; \
                 body; \
             } \
-            else if(!propagating) conoutf(colourorange, "Warning: No object available for ui%s", #vname); \
+            else if(!propagating) scriptconoutf(colourorange, "Warning: No object available for ui%s", #vname); \
         });
 
     #define UIOBJARGB(vname) \
@@ -921,12 +930,12 @@ namespace UI
     UIOBJCMD(resetpos, "", (), o->resetpos());
     UIOBJARG(allowstate, "b", int, 0, int(STATE_ALL));
 
-    ICOMMANDVS(0, uitype, buildparent ? buildparent->gettype() : "");
-    ICOMMANDV(0, uidrawn, buildparent && buildparent->drawn ? 1 : 0);
-    ICOMMANDVS(0, uitagid, buildparent ? buildparent->tag : "");
-    ICOMMANDVS(0, uicurtag, Object::curtag ? Object::curtag : "");
-    ICOMMANDV(0, uibuildlevel, Object::buildlevel);
-    ICOMMANDV(0, uitaglevel, Object::taglevel);
+    ICOMMANDVS(IDF_SAFE, uitype, buildparent ? buildparent->gettype() : "");
+    ICOMMANDV(IDF_SAFE, uidrawn, buildparent && buildparent->drawn ? 1 : 0);
+    ICOMMANDVS(IDF_SAFE, uitagid, buildparent ? buildparent->tag : "");
+    ICOMMANDVS(IDF_SAFE, uicurtag, Object::curtag ? Object::curtag : "");
+    ICOMMANDV(IDF_SAFE, uibuildlevel, Object::buildlevel);
+    ICOMMANDV(IDF_SAFE, uitaglevel, Object::taglevel);
 
     static inline void stopdrawing()
     {
@@ -942,52 +951,69 @@ namespace UI
     Window *window = NULL;
 
     struct Code
-    {
+    {   // shared between a Dyn UI and its instances, freed when the last of them lets go
         char *body;
         uint *code;
+        int refs;
 
-        Code() : body(NULL), code(NULL) {}
-        Code(const char *str) : body(newstring(str)), code(compilecode(str)) {}
+        Code(const char *str) : body(newstring(str)), code(compilecode(str)), refs(1) {}
         ~Code()
         {
             DELETEA(body);
             freecode(code);
+        }
+
+        static Code *create(const char *str, bool mapdef)
+        {   // map scripts compile as map scripts, however they were defined
+            if(!str || !*str) return NULL;
+            Code *c = NULL;
+            DOMAP(mapdef, c = new Code(str));
+            return c;
+        }
+        static Code *share(Code *c) { if(c) c->refs++; return c; }
+        static void release(Code *&c)
+        {
+            if(c && --c->refs <= 0) delete c;
+            c = NULL;
         }
     };
 
     #define WINSTYLE_ENUM(en, um) en(um, Normal, NORMAL) en(um, Tool Tip, TOOLTIP) en(um, Popup, POPUP) en(um, Crosshair, CROSSHAIR) en(um, Cursor, CURSOR) en(um, Max, MAX)
     ENUM_DLN(WINSTYLE);
 
+    struct WindowKey
+    {   // a key the window takes while it's showing, given again each time it's built
+        int code;
+        Code *action;
+        bool given;
+    };
+
     struct Window : Object
     {
+        vector<WindowKey> keys;
         char *name, *dyn;
         Code *contents, *onshow, *onhide, *vistest, *forcetest;
-        bool exclusive, mapdef, saved, menu, passthrough, persist, ontop, attached, visible;
-        int allowinput, winstyle, lasthit, lastshow, lastpoke, zindex, numargs, initargs, hint;
+        bool exclusive, mapdef, spent, saved, menu, passthrough, persist, ontop, attached, visible, shown, discarded, culled, drawcalc;
+        int allowinput, proxinput, winstyle, lasthit, lastshow, lasthide, lastpoke, lastvistest, zindex, numargs, initargs, hint;
         float px, py, pw, ph,
               maxdist, yaw, pitch, curyaw, curpitch, detentyaw, detentpitch,
               scale, dist, hitx, hity;
         vec2 sscale, soffset;
-        vec origin, pos;
+        vec origin, hintshift, pos, wright, wdown, wnormal;
         tagval args[MAXARGS];
 
-        Window(const char *name_, const char *contents_, const char *onshow_, const char *onhide_, const char *vistest_, const char *forcetest_, bool mapdef_, const char *dyn_ = NULL, tagval *args_ = NULL, int numargs_ = 0) :
+        Window(const char *name_, Code *contents_, Code *onshow_, Code *onhide_, Code *vistest_, Code *forcetest_, bool mapdef_, const char *dyn_ = NULL, tagval *args_ = NULL, int numargs_ = 0) :
             name(newstring(name_)), dyn(dyn_ && *dyn_ ? newstring(dyn_) : NULL),
-            contents(NULL), onshow(NULL), onhide(NULL), vistest(NULL), forcetest(NULL),
-            exclusive(false), mapdef(mapdef_),
-            menu(false), passthrough(false), persist(false), ontop(false), attached(false), visible(false),
-            allowinput(0), winstyle(WINSTYLE_NORMAL), lasthit(0), lastshow(0), lastpoke(0), zindex(0), numargs(0), initargs(0), hint(0),
+            contents(Code::share(contents_)), onshow(Code::share(onshow_)), onhide(Code::share(onhide_)), vistest(Code::share(vistest_)), forcetest(Code::share(forcetest_)),
+            exclusive(false), mapdef(mapdef_), spent(false),
+            menu(false), passthrough(false), persist(false), ontop(false), attached(false), visible(false), shown(false), discarded(false), culled(false), drawcalc(false),
+            allowinput(0), proxinput(0), winstyle(WINSTYLE_NORMAL), lasthit(0), lastshow(0), lasthide(0), lastpoke(0), lastvistest(0), zindex(0), numargs(0), initargs(0), hint(0),
             px(0), py(0), pw(0), ph(0),
             maxdist(0), yaw(-1), pitch(0), curyaw(0), curpitch(0), detentyaw(0), detentpitch(0),
             scale(1), dist(0), hitx(-1), hity(-1),
             sscale(1, 1), soffset(0, 0),
-            origin(0, 0, 0), pos(0, 0, 0)
+            origin(0, 0, 0), hintshift(0, 0, 0), pos(0, 0, 0), wright(1, 0, 0), wdown(0, 0, -1), wnormal(0, 1, 0)
         {
-            if(contents_ && *contents_) contents = new Code(contents_);
-            if(onshow_ && *onshow_) onshow = new Code(onshow_);
-            if(onhide_ && *onhide_) onhide = new Code(onhide_);
-            if(vistest_ && *vistest_) vistest = new Code(vistest_);
-            if(forcetest_ && *forcetest_) forcetest = new Code(forcetest_);
             numargs = initargs = 0;
             loopi(MAXARGS) args[i].setnull();
             if(args_ && numargs_ > 0)
@@ -999,12 +1025,39 @@ namespace UI
         ~Window()
         {
             delete[] name;
-            if(contents) delete contents;
-            if(onshow) delete onshow;
-            if(onhide) delete onhide;
-            if(vistest) delete vistest;
-            if(forcetest) delete forcetest;
+            DELETEA(dyn);
+            Code::release(contents);
+            Code::release(onshow);
+            Code::release(onhide);
+            Code::release(vistest);
+            Code::release(forcetest);
+            loopv(keys) Code::release(keys[i].action);
             resetargs(true);
+        }
+
+        void setkey(int code, const char *action)
+        {
+            loopv(keys) if(keys[i].code == code)
+            {
+                WindowKey &k = keys[i];
+                if(!k.action || strcmp(k.action->body, action))
+                {   // compiled again only when the action changes, as it's given each time the window is built
+                    Code::release(k.action);
+                    k.action = Code::create(action, mapdef);
+                }
+                k.given = true;
+                return;
+            }
+            WindowKey &k = keys.add();
+            k.code = code;
+            k.action = Code::create(action, mapdef);
+            k.given = true;
+        }
+
+        WindowKey *getkey(int code)
+        {
+            loopv(keys) if(keys[i].code == code) return &keys[i];
+            return NULL;
         }
 
         static const char *typestr() { return "#Window"; }
@@ -1078,7 +1131,37 @@ namespace UI
             {
                 if(i >= numargs) uiargs[i]->reset();
                 else uiargs[i]->copyval(args[i]);
+                // the window runs as itself, but executing an argument that is Map script runs it as Map script
+                if(compmapdef) uiargs[i]->flags |= IDF_MAP;
+                else uiargs[i]->flags &= ~IDF_MAP;
             }
+        }
+
+        // a map window that used up its steps is shut until the map loads again, as it would use them up every frame
+        void spend()
+        {
+            if(spent) return;
+            spent = true;
+            conoutf(colourorange, "Sandbox: map UI %s used up its steps and won't show again until the map loads", name);
+        }
+
+        bool runtest(Code *test)
+        {   // map windows run their tests as map scripts, and the tests can ask about their own window
+            if(spent) return false;
+            Window *oldwindow = window;
+            window = this;
+            setargs();
+            bool ret = false;
+            scriptscope scope(SCRIPT_UI, name, test == forcetest ? "force test" : "visible test");
+            if(mapdef)
+            {
+                sandboxscope budget(SANDBOX_STEPS);
+                DOMAP(mapdef, ret = executebool(test->code));
+                if(budget.spent()) { spend(); ret = false; }
+            }
+            else DOMAP(mapdef, ret = executebool(test->code));
+            window = oldwindow;
+            return ret;
         }
 
         void resetworld(const vec &o = nullvec, float m = 0, float s = 1)
@@ -1088,6 +1171,7 @@ namespace UI
             pitch = curyaw = curpitch = 0;
             scale = s;
             origin = pos = o;
+            hintshift = vec(0, 0, 0);
         }
 
         void hide()
@@ -1096,9 +1180,11 @@ namespace UI
             if(onhide)
             {
                 setargs();
+                scriptscope scope(SCRIPT_UI, name, "on-hide");
                 DOMAP(mapdef, executeret(onhide->code));
             }
             resetworld();
+            lasthide = uitotalmillis;
         }
 
         float getscale()
@@ -1126,10 +1212,12 @@ namespace UI
             if(onshow)
             {
                 setargs();
+                scriptscope scope(SCRIPT_UI, name, "on-show");
                 DOMAP(mapdef, executeret(onshow->code));
             }
 
             lastshow = uitotalmillis;
+            lastpoke = 0; // pokeui sets it again after showing
         }
 
         void setup()
@@ -1189,6 +1277,7 @@ namespace UI
             Object::layout();
 
             bool haspos = pos != nullvec;
+            hintshift = vec(0, 0, 0);
             if(hint > 0)
             {
                 int offset = uilastmillis - hint;
@@ -1200,8 +1289,9 @@ namespace UI
 
                     if(haspos)
                     {
+                        // kept apart from the origin, which a window opened with showui only gets once
                         vec campos = vec(camera1->o).add(vec(camera1->yaw * RAD, (camera1->pitch + fovy * (*surfacehint3d)) * RAD).mul(uihintdist));
-                        origin = vec(origin).add(vec(campos).sub(origin).mul(amt));
+                        hintshift = vec(campos).sub(origin).mul(amt);
                     }
                     else
                     {
@@ -1279,8 +1369,11 @@ namespace UI
             if(surfacetype == SURFACE_COMPOSITE) pw = ph = 1;
             else if(surfacetype == SURFACE_WORLD)
             {
-                pw = w;
-                ph = h;
+                if(visible)
+                {   // a culled window keeps the size from its last build for testing whether it can be seen
+                    pw = w;
+                    ph = h;
+                }
             }
             else
             {
@@ -1301,24 +1394,6 @@ namespace UI
             return true;
         }
 
-        void hitintersect(const vec &o, const vec &p, const vec &n, float a, float &x, float &y)
-        {
-            vec r(1, 0, 0);
-
-            vec v, u;
-            v.cross(n, vec(1, 0, 0)).normalize();
-            u.cross(v, n).normalize();
-
-            x = vec(o).sub(p).dot(u);
-            y = vec(o).sub(p).dot(v);
-
-            if(a > 90 && a < 270) // hack
-            {
-                x = -x;
-                y = -y;
-            }
-        }
-
         vec rotatedir(const vec &from, const vec &to, float angle)
         {
             // Calculate the axis of rotation
@@ -1333,7 +1408,7 @@ namespace UI
 
         float worldcalc()
         {
-            pos = origin;
+            pos = vec(origin).add(hintshift);
             curyaw = yaw;
             curpitch = pitch;
 
@@ -1347,25 +1422,85 @@ namespace UI
             if(detentpitch > 0) curpitch = round(curpitch / detentpitch) * detentpitch;
             float curscale = getscale();
 
-            vec q = vec(curyaw * RAD, curpitch * RAD), n = vec(q).normalize(), up(0, 0, 1), right;
-            if(fabsf(n.z) < 1.f) right.cross(up, n).normalize();
-            else right.cross(n, up).normalize();
-            up.cross(n, right).normalize();
+            // the panel's x and y axes and its normal, the same rotation projection() draws with
+            vec fwd(curyaw * RAD, 0.f);
+            float cp = cosf(curpitch * RAD), sp = sinf(curpitch * RAD);
+            wright = vec(cosf(curyaw * RAD), sinf(curyaw * RAD), 0);
+            wdown = vec(fwd).mul(sp).sub(vec(0, 0, cp));
+            wnormal = vec(fwd).mul(cp).add(vec(0, 0, sp));
 
             switch(adjust&ALIGN_HMASK)
             {
                 case ALIGN_LEFT:    break;
-                case ALIGN_RIGHT:   pos.add(vec(right).mul(pw * curscale)); break;
-                default:            pos.add(vec(right).mul(pw * curscale * 0.5f)); break;
+                case ALIGN_RIGHT:   pos.sub(vec(wright).mul(pw * curscale)); break;
+                default:            pos.sub(vec(wright).mul(pw * curscale * 0.5f)); break;
             }
             switch(adjust&ALIGN_VMASK)
             {
                 case ALIGN_BOTTOM:  break;
-                case ALIGN_TOP:     pos.add(vec(up).mul(ph * curscale)); break;
-                default:            pos.add(vec(up).mul(ph * curscale * 0.5f)); break;
+                case ALIGN_TOP:     pos.sub(vec(wdown).mul(ph * curscale)); break;
+                default:            pos.sub(vec(wdown).mul(ph * curscale * 0.5f)); break;
             }
 
             return ray.magnitude();
+        }
+
+        void calchit()
+        {   // where the cursor meets a World UI, as a fraction of its size
+            hitx = hity = -1;
+            float mag = worldcalc(), curscale = getscale();
+            if(mag < FVAR_NONZERO || pw <= 0 || ph <= 0 || curscale <= 0) return;
+
+            vec v;
+            if(!planeintersect(camera1->o, cursordir, pos, wnormal, v)) return;
+
+            vec rel = vec(v).sub(pos);
+            float qx = rel.dot(wright) / (pw * curscale), qy = rel.dot(wdown) / (ph * curscale);
+            if(qx >= 0 && qx <= 1 && qy >= 0 && qy <= 1 && !ontop)
+            {   // the cursor can't reach a World UI through a wall in front of it, unless it is drawn on top
+                float hitdist = camera1->o.dist(v);
+                if(raycube(camera1->o, cursordir, hitdist, 0) < hitdist - 0.5f) return;
+            }
+            hitx = qx;
+            hity = qy;
+        }
+
+        bool hinting()
+        {
+            return hint > 0 && uilastmillis - hint <= uihintintime + uihintholdtime + uihintouttime;
+        }
+
+        bool onscreen()
+        {   // a window placed at a position on a flat surface is hidden when that is behind the camera
+            float cx, cy, cz;
+            return vectocursor(origin, cx, cy, cz);
+        }
+
+        bool inview(bool padded)
+        {   // padded before building, when only the size from the last build is known and it may have grown since
+            if(pw <= 0 || ph <= 0) return true; // never built
+
+            if(padded) worldcalc(); // otherwise drawing has already worked it out
+            float curscale = getscale(), cw = pw * curscale, ch = ph * curscale;
+            vec corner = pos;
+            if(padded)
+            {
+                corner.sub(vec(wright).mul(cw * uiviewcullpad)).sub(vec(wdown).mul(ch * uiviewcullpad));
+                cw *= 1 + uiviewcullpad * 2;
+                ch *= 1 + uiviewcullpad * 2;
+            }
+            vec across = vec(wright).mul(cw), down = vec(wdown).mul(ch),
+                corners[4] = { corner, vec(corner).add(across), vec(corner).add(down), vec(corner).add(across).add(down) };
+
+            loopi(5)
+            {   // outside when every corner is behind the same plane of the view
+                int behind = 0;
+                loopj(4) if(vfcP[i].dist(corners[j]) < 0) behind++;
+                if(behind == 4) return false;
+            }
+
+            // windows on top are drawn through walls
+            return ontop || !pvsoccludedsphere(vec(corner).add(vec(across).add(down).mul(0.5f)), sqrtf(cw * cw + ch * ch) * 0.5f);
         }
 
         void getcursor(float &cx, float &cy)
@@ -1378,28 +1513,11 @@ namespace UI
             }
 
             if(surfacetype != SURFACE_WORLD)
-            {
-                hitx = cx;
-                hity = cy;
+            {   // the cursor stops right on the far edges of the screen, which count as its last pixels rather than outside it
+                hitx = min(cx, 1.0f - 0.5f/max(hudw, 1));
+                hity = min(cy, 1.0f - 0.5f/max(hudh, 1));
             }
-            else
-            {
-                hitx = hity = -1;
-                float mag = worldcalc();
-
-                if(mag >= FVAR_NONZERO)
-                {
-                    vec n = vec(curyaw * RAD, curpitch * RAD), v;
-                    if(planeintersect(camera1->o, cursordir, pos, n, v))
-                    {
-                        float qx = 0, qy = 0, pyaw = 0, ppitch = 0, curscale = getscale();
-                        vectoyawpitch(n, pyaw, ppitch);
-                        hitintersect(v, pos, n, pyaw, qx, qy);
-                        hitx = qx / (pw * curscale);
-                        hity = qy / (ph * curscale);
-                    }
-                }
-            }
+            else calchit();
             cx = hitx * pw + px - x;
             cy = hity * ph + py - y;
             lasthit = uitotalmillis;
@@ -1423,15 +1541,12 @@ namespace UI
                 hudmatrix.ortho(px, px + pw, py, py + ph, -1, 1);
             else if(surfacetype == SURFACE_WORLD)
             {
-                worldcalc();
+                if(!drawcalc) worldcalc();
+                drawcalc = false;
 
+                float curscale = getscale();
                 hudmatrix.muld(nojittermatrix, cammatrix);
-                // hudmatrix = camprojmatrix;
-                hudmatrix.translate(pos);
-                hudmatrix.rotate_around_z(curyaw*RAD);
-                hudmatrix.rotate_around_x((curpitch - 90)*RAD);
-
-                hudmatrix.scale(getscale());
+                hudmatrix.muld(matrix4(vec4(vec(wright).mul(curscale), 0), vec4(vec(wdown).mul(curscale), 0), vec4(vec(wnormal).mul(curscale), 0), vec4(pos, 1)));
             }
             else hudmatrix.ortho(px, px + pw, py + ph, py, -1, 1);
 
@@ -1497,6 +1612,9 @@ namespace UI
         }
     };
 
+    // UI code runs as Map script while it builds a map window, however deep in that window it is
+    static bool buildingmap() { return window && window->mapdef; }
+
     void uitag(const char *tag, uint *contents)
     {
         if(!window) return;
@@ -1507,12 +1625,12 @@ namespace UI
         Object::curtag = tag;
         Object::taglevel = Object::buildlevel;
 
-        DOMAP(window->mapdef, executeret(contents));
+        DOMAP(buildingmap(), executeret(contents));
 
         Object::taglevel = oldlevel;
         Object::curtag = oldtag;
     }
-    ICOMMAND(0, uitag, "se", (const char *tag, uint *contents), uitag(tag, contents));
+    ICOMMAND(IDF_SAFE, uitag, "se", (const char *tag, uint *contents), uitag(tag, contents));
 
     struct Blend : Object
     {
@@ -1542,7 +1660,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiblend, "iie", (int *type, int *sep, uint *children), BUILD(Blend, o, o->setup(clamp(*type, -1, BLEND_MAX-1), *sep), children));
+    ICOMMAND(IDF_SAFE, uiblend, "iie", (int *type, int *sep, uint *children), BUILD(Blend, o, o->setup(clamp(*type, -1, BLEND_MAX-1), *sep), children));
 
     struct Font : Object
     {
@@ -1617,16 +1735,16 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uifont, "se", (char *name, uint *children), BUILD(Font, o, o->setup(name), children));
+    ICOMMAND(IDF_SAFE, uifont, "se", (char *name, uint *children), BUILD(Font, o, o->setup(name), children));
 
     #define UIWINCMD(vname, valtype, args, body) \
-        ICOMMAND(0, ui##vname, valtype, args, { \
+        ICOMMAND(IDF_SAFE, ui##vname, valtype, args, { \
             if(window) \
             { \
                 Window *o = window; \
                 body; \
             } \
-            else if(!propagating) conoutf(colourorange, "Warning: No window available for ui%s", #vname); \
+            else if(!propagating) scriptconoutf(colourorange, "Warning: No window available for ui%s", #vname); \
         });
 
     #define UIWINARGB(vname) \
@@ -1682,7 +1800,25 @@ namespace UI
             else printfvar(id, o->vname.z); \
         });
 
-    ICOMMANDVS(0, uiname, window ? window->name : "")
+    ICOMMANDVS(IDF_SAFE, uiname, window ? window->name : "")
+
+    // a key the window being built takes while it's showing and taking input, before the key's bind and after a focused text
+    // field: the action runs on its press and the release is kept from the bind too; given each time the window is built, the
+    // keys it stops giving go back to their binds; not escape, which closes UIs, or the mouse buttons
+    // 1:<keys, as named in keymap.cfg> 2:<action>
+    ICOMMAND(0, uikeypress, "ss", (char *names, char *action),
+    {
+        if(!window || window->mapdef) return;
+        vector<char *> list;
+        explodelist(names, list);
+        loopv(list)
+        {
+            int code = findkeycode(list[i]);
+            if(code <= 0 || code == SDLK_ESCAPE) conoutf(colourred, "UI %s cannot take key: %s", window->name, list[i]);
+            else window->setkey(code, action);
+        }
+        list.deletearrays();
+    });
 
     UIWINARG(allowinput, "b", int, 0, 2);
     UIWINARGB(exclusive);
@@ -1698,7 +1834,6 @@ namespace UI
     UIWINCMD(distrange, "ffi", (float *at, float *cut, float *idx), floatret(camera1->o.distrange(*idx <= 0 ? o->pos : o->origin, *at, *cut)));
 
     UIWINARG(winstyle, "i", int, 0, WINSTYLE_MAX - 1);
-    UIWINARG(maxdist, "f", float, 0.f, FVAR_MAX);
     UIWINARG(yaw, "f", float, -1, 360);
     UIWINARG(pitch, "f", float, -181, 181);
     UIWINARG(zindex, "i", int, VAR_MIN, VAR_MAX);
@@ -1707,14 +1842,15 @@ namespace UI
     float getuicursorx(bool aspect = true) { return visorsurf.getcursorx(surfacetype == SURFACE_VISOR ? 1 : -1) * (aspect ? hudw / float(hudh) : 1.0f); }
     float getuicursory() { return visorsurf.getcursory(surfacetype == SURFACE_VISOR ? 1 : -1); }
 
-    ICOMMANDVF(0, uicuryaw, window ? window->curyaw : -1.f);
-    ICOMMANDVF(0, uicurpitch, window ? window->curpitch : -1.f);
-    ICOMMANDVF(0, uihitx, window ? window->hitx : -1.f);
-    ICOMMANDVF(0, uihity, window ? window->hity : -1.f);
-    ICOMMANDV(0, uiworld, surfacetype == SURFACE_WORLD ? 1 : 0);
-    ICOMMANDVF(0, uicursorx, getuicursorx());
-    ICOMMANDVF(0, uicursory, getuicursory());
-    ICOMMANDVF(0, uiaspect, hudw / float(hudh));
+    ICOMMANDV(IDF_SAFE, uihinting, window && window->hinting() ? 1 : 0);
+    ICOMMANDVF(IDF_SAFE, uicuryaw, window ? window->curyaw : -1.f);
+    ICOMMANDVF(IDF_SAFE, uicurpitch, window ? window->curpitch : -1.f);
+    ICOMMANDVF(IDF_SAFE, uihitx, window ? window->hitx : -1.f);
+    ICOMMANDVF(IDF_SAFE, uihity, window ? window->hity : -1.f);
+    ICOMMANDV(IDF_SAFE, uiworld, surfacetype == SURFACE_WORLD ? 1 : 0);
+    ICOMMANDVF(IDF_SAFE, uicursorx, getuicursorx());
+    ICOMMANDVF(IDF_SAFE, uicursory, getuicursory());
+    ICOMMANDVF(IDF_SAFE, uiaspect, hudw / float(hudh));
 
     static void pushclip(float x, float y, float w, float h)
     {
@@ -1731,9 +1867,10 @@ namespace UI
 
     static void popclip()
     {
-        clipstack.pop();
+        ClipArea c = clipstack.pop();
         if(clipstack.empty())
         {
+            if(surfacetype == SURFACE_WORLD) c.stencil(0); // leave the stencil clear for the next clip
             if(surfacetype != SURFACE_WORLD) glDisable(GL_SCISSOR_TEST);
             else glDisable(GL_STENCIL_TEST);
         }
@@ -1758,46 +1895,55 @@ namespace UI
 
     void ClipArea::scissor()
     {
+        if(surfacetype == SURFACE_WORLD)
+        {   // each clip marks its area with its depth in the stack, so a clip inside another passes only where both overlap
+            stencil(clipstack.length());
+            return;
+        }
         int sx1, sy1, sx2, sy2;
         window->calcscissor(x1, y1, x2, y2, sx1, sy1, sx2, sy2);
-        if(surfacetype != SURFACE_WORLD) glScissor(sx1, sy1, sx2-sx1, sy2-sy1);
-        else
-        {
-            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-            glStencilFunc(GL_ALWAYS, 0xFF, ~0);
-            glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
-
-            Shader *oldshader = Shader::lastshader;
-            hudnotextureshader->set();
-            gle::defvertex(2);
-            gle::colorf(1, 1, 1, 1);
-            gle::begin(GL_TRIANGLE_STRIP);
-            gle::attribf(x2, y1);
-            gle::attribf(x1, y1);
-            gle::attribf(x2, y2);
-            gle::attribf(x1, y2);
-            gle::end();
-            if(oldshader) oldshader->set();
-
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glStencilFunc(GL_EQUAL, 0xFF, ~0);
-            glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-       }
+        glScissor(sx1, sy1, sx2-sx1, sy2-sy1);
     }
+
+    void ClipArea::stencil(int ref)
+    {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glStencilFunc(GL_ALWAYS, ref, ~0);
+        glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+
+        Shader *oldshader = Shader::lastshader;
+        hudnotextureshader->set();
+        gle::defvertex(2);
+        gle::colorf(1, 1, 1, 1);
+        gle::begin(GL_TRIANGLE_STRIP);
+        gle::attribf(x2, y1);
+        gle::attribf(x1, y1);
+        gle::attribf(x2, y2);
+        gle::attribf(x1, y2);
+        gle::end();
+        if(oldshader) oldshader->set();
+
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glStencilFunc(GL_EQUAL, ref, ~0);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    }
+
+    static void releasedynuiref(const char *name, int param);
 
     struct Surface : Object
     {
-        int type, exclcheck;
+        int type, exclcheck, lastevict;
         bool lockcursor, mousetracking, lockscroll, hasexclusive, interactive;
         vec2 mousetrackvec;
         float hintoffset2d, hintoffset3d;
 
         hashnameset<Window *> windows;
+        vector<Window *> discards;
         vector<Texture *> texs;
 
         Surface(int _type) : type(_type),
-            exclcheck(0), lockcursor(false), mousetracking(false), lockscroll(false), hasexclusive(false), interactive(false), mousetrackvec(0, 0), hintoffset2d(0), hintoffset3d(0) {}
-        ~Surface() {}
+            exclcheck(0), lastevict(0), lockcursor(false), mousetracking(false), lockscroll(false), hasexclusive(false), interactive(false), mousetrackvec(0, 0), hintoffset2d(0), hintoffset3d(0) {}
+        ~Surface() { discards.deletecontents(); }
 
         static const char *typestr() { return "#Surface"; }
         const char *gettype() const { return typestr(); }
@@ -1826,19 +1972,30 @@ namespace UI
                 exclcheck = uitotalmillis;
                 loopwindows(w,
                 {
-                    if(surfacetype != SURFACE_WORLD && w->exclusive)
+                    if(type != SURFACE_WORLD && w->exclusive)
                     {
                         hasexclusive = true;
                         break;
                     }
                 });
             }
-            return !hasexclusive || (surfacetype != SURFACE_WORLD && w->exclusive);
+            return !hasexclusive || (type != SURFACE_WORLD && w->exclusive);
         }
 
         void adjustchildren()
         {
             loopwindows(w, w->adjustlayout());
+        }
+
+        // the topmost window taking input that takes the key, see uikeypress
+        Window *findkey(int code)
+        {
+            loopwindowsrev(w,
+            {
+                if(w->mapdef || !w->allowinput || w->state&STATE_HIDDEN || !checkexclusive(w)) continue;
+                if(w->getkey(code)) return w;
+            });
+            return NULL;
         }
 
         #define DOSTATE(chkflags, func) \
@@ -1892,6 +2049,7 @@ namespace UI
             setup();
             loopwindows(w,
             {   // try to get rid of any windows that aren't visible early to avoid processing
+                w->culled = false;
                 if(w->lastpoke && w->lastpoke != uitotalmillis)
                 {   // poke windows are updated every frame or disregarded
                     w->visible = false;
@@ -1901,41 +2059,31 @@ namespace UI
                 w->dist = 0.0f;
                 w->visible = true;
 
-                if(w->vistest)
-                {   // visibility test script provided
-                    w->setargs();
-                    if(!executebool(w->vistest->code))
+                if(w->vistest && w->lastvistest != uitotalmillis)
+                {   // visibility test script provided, unless poking already ran it this frame
+                    if(!w->runtest(w->vistest))
                     {
                         w->visible = false;
                         continue;
                     }
                 }
 
-                if(w->pos != nullvec)
-                {   // can only be used for things with an actual 3d position
-                    if(w->visible)
-                    {
-                        w->dist = w->pos.dist(camera1->o);
-                        float maxdist = w->maxdist > 0 ? min(w->maxdist, uimaxdist) : uimaxdist;
-                        if(maxdist > 0 && w->dist > maxdist) w->visible = false;
-                    }
+                if(w->origin != nullvec)
+                {   // can only be used for things with an actual 3d position, measured from where it was placed this frame
+                    w->dist = w->origin.dist(camera1->o);
+                    float maxdist = w->maxdist > 0 && uimaxdist > 0 ? min(w->maxdist, uimaxdist) : max(w->maxdist, uimaxdist); // either being 0 means no limit from it
+                    bool inrange = maxdist <= 0 || w->dist <= maxdist;
 
-                    // if(w->visible && !getvisible(camera1->o, camera1->yaw, camera1->pitch, w->pos, curfov, fovy, 0, -1))
-                    //    w->visible = false;
-
-                    if(!w->visible && w->forcetest)
-                    {   // fall back to the force test script
-                        w->setargs();
-                        if(executebool(w->forcetest->code))
-                        {
-                            w->dist = w->pos.dist(camera1->o);
-                            w->visible = true;
+                    if(!(inrange && (type == SURFACE_WORLD ? w->inview(true) : w->onscreen())) && !w->hinting())
+                    {   // a Hint that has started can finish, otherwise only the force test script brings it back
+                        if(!w->forcetest || !w->runtest(w->forcetest))
+                        {   // culled, it stays open but isn't built or drawn, though a window opened with showui closes when out of range
+                            w->visible = false;
+                            w->culled = w->lastpoke != 0 || inrange;
+                            continue;
                         }
                     }
-
-                    if(!w->visible) continue;
                 }
-
 
                 uiscale = 1;
                 w->build();
@@ -1944,7 +2092,9 @@ namespace UI
                 if(children[i] != w) i--;
             });
 
-            loopwindowsrev(w, if(!w->visible && !w->persist) hide(w, i));
+            loopwindowsrev(w, if((!w->visible && !w->persist && !w->culled) || w->spent) hide(w, i));
+            evictdynuis();
+            discards.deletecontents();
 
             children.sort(Window::compare);
             resetstate(); // IMPORTED
@@ -1989,9 +2139,10 @@ namespace UI
 
         bool show(Window *w, const vec &pos = nullvec, float m = 0, float y = 0, float p = 0, float s = 1, float dy = 0, float dp = 0)
         {
-            if(children.find(w) >= 0) return false;
+            if(w->shown) return false; // tracked rather than searched for, surfaces can hold a window per entity
             w->resetchildstate();
             children.add(w);
+            w->shown = true;
             w->show(pos, m, y, p, s, dy, dp);
             return true;
         }
@@ -1999,6 +2150,7 @@ namespace UI
         void hide(Window *w, int index)
         {
             children.remove(index);
+            w->shown = false;
             childstate = 0;
             loopchildren(o, childstate |= o->state | o->childstate);
             w->hide();
@@ -2006,10 +2158,34 @@ namespace UI
 
         bool hide(Window *w)
         {
+            if(!w->shown) return false;
             int index = children.find(w);
             if(index < 0) return false;
             hide(w, index);
             return true;
+        }
+
+        void discard(Window *w)
+        {   // deleted at the end of the next build, it may be building or running a script right now
+            if(w->discarded) return;
+            w->discarded = true;
+            windows.remove(w->name); // first, so its onhide can't find and show it again
+            discards.add(w);
+            hide(w);
+        }
+
+        void evictdynuis()
+        {   // closed Dyn UI instances are freed after a while, one is made per player, flag, entity and dropped item
+            if(!uidynevicttime || uitotalmillis - lastevict < uidynevictcheck) return;
+            lastevict = uitotalmillis;
+
+            vector<Window *> list;
+            enumerate(windows, Window *, w, if(w->dyn && !w->mapdef && !w->shown && uitotalmillis - w->lasthide >= uidynevicttime) list.add(w));
+            loopv(list)
+            {
+                discard(list[i]);
+                releasedynuiref(list[i]->dyn, list[i]->args[0].getint()); // instances are made with their param as uiarg1
+            }
         }
 
         bool hidetop()
@@ -2017,7 +2193,7 @@ namespace UI
             loopwindowsrev(w,
             {
                 if(!w->visible || !checkexclusive(w) || w->winstyle >= WINSTYLE_CROSSHAIR) continue;
-                if(surfacetype == SURFACE_WORLD || w->state&STATE_HIDDEN || w->persist) continue;
+                if(type == SURFACE_WORLD || w->state&STATE_HIDDEN || w->persist) continue;
                 if(w->allowinput || w->passthrough) { hide(w, i); return true; }
             });
             return false;
@@ -2037,11 +2213,11 @@ namespace UI
 
         int allowinput(bool cursor, bool force = false)
         {
-            int ret = 0;
+            int ret = textfocussurface() == type && (force || surfaceinput == type) ? 1 : 0; // a text field holds the keyboard wherever the cursor is
             if(force || surfaceinput == type) loopwindows(w,
             {
                 if(!w->visible || !checkexclusive(w) || w->winstyle >= WINSTYLE_CROSSHAIR) continue;
-                if(surfacetype == SURFACE_WORLD && !w->attached && (!cursor || w->hitx < 0 || w->hitx > 1 || w->hity < 0 || w->hity > 1)) continue;
+                if(type == SURFACE_WORLD && !w->attached && (!cursor || w->hitx < 0 || w->hitx > 1 || w->hity < 0 || w->hity > 1)) continue;
                 if(w->allowinput && !(w->state&STATE_HIDDEN) && ret != 1) ret = max(w->allowinput, ret);
             });
             return ret;
@@ -2052,7 +2228,7 @@ namespace UI
             if(surfaceinput == type) loopwindows(w,
             {
                 if(!w->visible || !checkexclusive(w) || w->winstyle >= WINSTYLE_CROSSHAIR) continue;
-                if(surfacetype != SURFACE_WORLD && w->menu && !(w->state&STATE_HIDDEN)) return !pass || !w->passthrough;
+                if(type != SURFACE_WORLD && w->menu && !(w->state&STATE_HIDDEN)) return !pass || !w->passthrough;
             });
             return false;
         }
@@ -2062,7 +2238,7 @@ namespace UI
             loopwindowsrev(w,
             {
                 if(!w->visible || !checkexclusive(w) || w->winstyle >= WINSTYLE_CROSSHAIR) continue;
-                if(surfacetype != SURFACE_WORLD && (w->allowinput || w->passthrough) && !(w->state&STATE_HIDDEN)) { return w->name; }
+                if(type != SURFACE_WORLD && (w->allowinput || w->passthrough) && !(w->state&STATE_HIDDEN)) { return w->name; }
             });
             return NULL;
         }
@@ -2075,6 +2251,12 @@ namespace UI
             loopwindows(w,
             {
                 if(!w->visible || !checkexclusive(w)) continue;
+                if(type == SURFACE_WORLD)
+                {   // worked out once for both testing whether it can be seen and drawing it
+                    w->worldcalc();
+                    w->drawcalc = true;
+                    if(w->origin != nullvec && !w->hinting() && !w->inview(false)) continue;
+                }
                 uiscale = 1;
                 switch(w->winstyle)
                 {
@@ -2107,13 +2289,13 @@ namespace UI
     };
 
     #define UISURFCMD(vname, valtype, args, body) \
-        ICOMMAND(0, ui##vname, valtype, args, { \
+        ICOMMAND(IDF_SAFE, ui##vname, valtype, args, { \
             if(surface) \
             { \
                 Surface *o = surface; \
                 body; \
             } \
-            else if(!propagating) conoutf(colourorange, "Warning: No surface available for ui%s", #vname); \
+            else if(!propagating) scriptconoutf(colourorange, "Warning: No surface available for ui%s", #vname); \
         });
 
     #define UISURFARGB(vname) \
@@ -2172,18 +2354,18 @@ namespace UI
     UISURFARGB(lockcursor);
     UISURFARGB(lockscroll);
     UISURFARGB(interactive);
-    ICOMMANDV(0, uisurfacetype, surfacetype);
-    ICOMMANDV(0, uisurfaceformat, surfaceformat);
-    ICOMMANDV(0, uisurfaceinput, surfaceinput);
+    ICOMMANDV(IDF_SAFE, uisurfacetype, surfacetype);
+    ICOMMANDV(IDF_SAFE, uisurfaceformat, surfaceformat);
+    ICOMMANDV(IDF_SAFE, uisurfaceinput, surfaceinput);
 
-    ICOMMAND(0, uimousetrackx, "", (), {
+    ICOMMAND(IDF_SAFE, uimousetrackx, "", (), {
         if(surface)
         {
             surface->mousetracking = true;
             floatret(surface->mousetrackvec.x);
         }
     });
-    ICOMMAND(0, uimousetracky, "", (), {
+    ICOMMAND(IDF_SAFE, uimousetracky, "", (), {
         if(surface)
         {
             surface->mousetracking = true;
@@ -2233,15 +2415,29 @@ namespace UI
 
         Window *oldwindow = window;
         window = this;
+        scriptscope scope(SCRIPT_UI, name);
         setargs();
         buildlevel = taglevel = -1;
-        if(contents) buildchildren(contents->code, mapdef);
+        loopv(keys) keys[i].given = false;
+        if(contents && mapdef)
+        {
+            sandboxscope budget(SANDBOX_STEPS);
+            buildchildren(contents->code);
+            if(budget.spent()) spend();
+        }
+        else if(contents) buildchildren(contents->code);
+        loopvrev(keys) if(!keys[i].given)
+        {   // keys no longer given this build go back to their binds
+            Code::release(keys[i].action);
+            keys.remove(i);
+        }
+        allowinput = max(allowinput, proxinput); // map UIs take input while the player is close enough
         window = oldwindow;
     }
 
-    bool newui(const char *name, int stype, const char *contents, const char *onshow, const char *onhide, const char *vistest, const char *forcetest, bool mapdef = false, const char *dyn = NULL, tagval *args = NULL, int numargs = 0)
+    bool newui(const char *name, int stype, Code *contents, Code *onshow, Code *onhide, Code *vistest, Code *forcetest, bool mapdef = false, const char *dyn = NULL, tagval *args = NULL, int numargs = 0)
     {
-        if(!name || !*name || !contents || !*contents || stype < 0 || stype >= SURFACE_MAX) return false;
+        if(!name || !*name || !contents || stype < 0 || stype >= SURFACE_MAX) return false;
 
         if(mapdef && !(identflags&IDF_MAP) && !editmode)
         {
@@ -2289,37 +2485,57 @@ namespace UI
         return true;
     }
 
-    ICOMMAND(0, newui, "sisssss", (char *name, int *stype, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), if(!(identflags&IDF_MAP)) newui(name, *stype, contents, onshow, onhide, vistest, forcetest, false));
-    ICOMMAND(0, mapui, "sisssss", (char *name, int *stype, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), newui(name, *stype, contents, onshow, onhide, vistest, forcetest, true));
+    bool newui(const char *name, int stype, const char *contents, const char *onshow, const char *onhide, const char *vistest, const char *forcetest, bool mapdef)
+    {
+        Code *code[5] = { Code::create(contents, mapdef), Code::create(onshow, mapdef), Code::create(onhide, mapdef), Code::create(vistest, mapdef), Code::create(forcetest, mapdef) };
+        bool ret = newui(name, stype, code[0], code[1], code[2], code[3], code[4], mapdef);
+        loopi(5) Code::release(code[i]);
+        return ret;
+    }
+
+    ICOMMAND(0, newui, "sisssss", (char *name, int *stype, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), newui(name, *stype, contents, onshow, onhide, vistest, forcetest, false));
+    ICOMMAND(IDF_SAFE, mapui, "sisssss", (char *name, int *stype, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), newui(name, *stype, contents, onshow, onhide, vistest, forcetest, true));
+
+    static void finddynwindows(vector<Window *> &list, const char *name, bool mapdef)
+    {   // collected first, as closing a window runs its onhide, which may change the table
+        enumerate(surface->windows, Window *, w,
+        {
+            if(!w->dyn || !*w->dyn || w->mapdef != mapdef || (name && *name && strcmp(w->dyn, name))) continue;
+            list.add(w);
+        });
+    }
 
     void closedynui(const char *name, int stype, bool mapdef)
     {
-        SWSURFACE(stype, enumerate(surface->windows, Window *, w,
+        vector<Window *> list;
+        SWSURFACE(stype,
         {
-            if(!w->dyn || !*w->dyn || w->mapdef != mapdef || (name && *name && strcmp(w->dyn, name))) continue;
-            surface->hide(w);
-        }));
+            list.setsize(0);
+            finddynwindows(list, name, mapdef);
+            loopv(list) if(!list[i]->discarded) surface->hide(list[i]);
+        });
     }
 
-    ICOMMAND(0, closedynui, "si", (char *name, int *stype), closedynui(name, *stype, false));
+    ICOMMAND(0, closedynui, "sb", (char *name, int *stype), closedynui(name, *stype, false));
 
     void cleardynui(const char *name, int stype, bool mapdef)
     {
-        SWSURFACE(stype, enumerate(surface->windows, Window *, w,
+        vector<Window *> list;
+        SWSURFACE(stype,
         {
-            if(!w->dyn || !*w->dyn || w->mapdef != mapdef || (name && *name && strcmp(w->dyn, name))) continue;
-            surface->hide(w);
-            surface->windows.remove(w->name);
-            delete w;
-        }));
+            list.setsize(0);
+            finddynwindows(list, name, mapdef);
+            loopv(list) surface->discard(list[i]);
+        });
     }
 
     ICOMMAND(0, cleardynui, "sb", (char *name, int *stype), cleardynui(name, *stype, false));
-    ICOMMAND(0, clearmapdynui, "sb", (char *name, int *stype), cleardynui(name, *stype, true));
+    ICOMMAND(IDF_SAFE, clearmapdynui, "sb", (char *name, int *stype), cleardynui(name, *stype, true));
 
     struct DynUI
     {
-        char *name, *contents, *onshow, *onhide, *vistest, *forcetest;
+        char *name;
+        Code *contents, *onshow, *onhide, *vistest, *forcetest; // compiled once, shared by every instance
         bool mapdef;
 
         DynUI(const char *s) : name(newstring(s)), contents(NULL), onshow(NULL), onhide(NULL), vistest(NULL), forcetest(NULL), mapdef(false) {}
@@ -2331,11 +2547,11 @@ namespace UI
 
         void cleanup()
         {
-            DELETEA(contents);
-            DELETEA(onshow);
-            DELETEA(onhide);
-            DELETEA(vistest);
-            DELETEA(forcetest);
+            Code::release(contents);
+            Code::release(onshow);
+            Code::release(onhide);
+            Code::release(vistest);
+            Code::release(forcetest);
         }
     };
     vector<DynUI *> dynuis;
@@ -2363,15 +2579,26 @@ namespace UI
             DELETEA(name);
         }
 
-        bool match(const char *s, int n) { return !strcmp(name, s) && param == n; }
     };
-    vector<DynUIRef *> dynuirefs;
+    typedef hashtable<int, DynUIRef *> dynuiparams;
+    hashtable<const char *, dynuiparams *> dynuirefmap; // keyed by template then param, there can be one per entity
 
     DynUIRef *finddynuiref(const char *name, int param = -1)
     {
         if(!name || !*name || param < 0) return NULL; // not dynui
-        loopv(dynuirefs) if(dynuirefs[i]->match(name, param)) return dynuirefs[i];
-        return NULL;
+        dynuiparams **p = dynuirefmap.access(name);
+        if(!p) return NULL;
+        DynUIRef **d = (*p)->access(param);
+        return d ? *d : NULL;
+    }
+
+    static void releasedynuiref(const char *name, int param)
+    {   // instances on every surface share the ref
+        DynUIRef *d = finddynuiref(name, param);
+        if(!d) return;
+        loopi(SURFACE_MAX) if(surfaces[i] && surfaces[i]->windows.find(d->ref, NULL)) return;
+        (*dynuirefmap.access(name))->remove(param);
+        delete d;
     }
 
     const char *dynuiref(const char *name, int param = -1, bool create = false)
@@ -2383,7 +2610,10 @@ namespace UI
         {
             if(!create) return NULL;
             d = new DynUIRef(name, param);
-            dynuirefs.add(d);
+            dynuiparams *p = NULL, **found = dynuirefmap.access(name);
+            if(found) p = *found;
+            else dynuirefmap[newstring(name)] = p = new dynuiparams; // one per template, kept for good
+            (*p)[param] = d;
         }
 
         return d ? d->ref : NULL;
@@ -2419,18 +2649,22 @@ namespace UI
         }
 
         if(!m) dynuis.add(m = new DynUI(name));
-        else m->cleanup();
+        else
+        {   // instances rebuild from the new definition the next time they are shown
+            cleardynui(name, -1, m->mapdef);
+            m->cleanup();
+        }
 
-        m->contents = newstring(contents);
-        m->onshow = onshow && *onshow ? newstring(onshow) : NULL;
-        m->onhide = onhide && *onhide ? newstring(onhide) : NULL;
-        m->vistest = vistest && *vistest ? newstring(vistest) : NULL;
-        m->forcetest = forcetest && *forcetest ? newstring(forcetest) : NULL;
+        m->contents = Code::create(contents, mapdef);
+        m->onshow = Code::create(onshow, mapdef);
+        m->onhide = Code::create(onhide, mapdef);
+        m->vistest = Code::create(vistest, mapdef);
+        m->forcetest = Code::create(forcetest, mapdef);
         m->mapdef = mapdef;
     }
 
-    ICOMMAND(0, dynui, "ssssss", (char *name, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), dynui(name, contents, onshow, onhide, vistest, forcetest, (identflags&IDF_MAP) != 0));
-    ICOMMAND(0, mapdynui, "ssssss", (char *name, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), dynui(name, contents, onshow, onhide, vistest, forcetest, true));
+    ICOMMAND(IDF_SAFE, dynui, "ssssss", (char *name, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), dynui(name, contents, onshow, onhide, vistest, forcetest, (identflags&IDF_MAP) != 0));
+    ICOMMAND(IDF_SAFE, mapdynui, "ssssss", (char *name, char *contents, char *onshow, char *onhide, char *vistest, char *forcetest), dynui(name, contents, onshow, onhide, vistest, forcetest, true));
 
     const char *dynuiexec(const char *name, int param)
     {
@@ -2459,14 +2693,12 @@ namespace UI
     }
 
     bool windowvisible(Window *w)
-    {
-        #if 0
+    {   // run before opening, so a window that fails it is never opened and closed again
+        if(w->spent) return false;
         if(!w->vistest) return true;
-        w->setargs();
-        return executebool(w->vistest->code);
-        #else
+        if(!w->runtest(w->vistest)) return false;
+        w->lastvistest = uitotalmillis;
         return true;
-        #endif
     }
 
     bool showui(const char *name, int stype, int param, const vec &origin, float maxdist, float yaw, float pitch, float scale, float detentyaw, float detentpitch)
@@ -2483,19 +2715,20 @@ namespace UI
         return ret;
     }
 
-    // poke UI's don't display unless they are poked every frame
-    bool pokeui(const char *name, int stype, int param, const vec &origin, float maxdist, float yaw, float pitch, float scale, float detentyaw, float detentpitch)
+    // poke UI's don't display unless they are poked every frame, returns the window when it is open
+    static Window *pokewindow(const char *name, int stype, int param, const vec &origin, float maxdist, float yaw, float pitch, float scale, float detentyaw, float detentpitch)
     {
-        if(!engineready || !pushsurface(stype)) return false;
+        if(!engineready || !pushsurface(stype)) return NULL;
 
         Window *w = dynuirefwin(name, param);
 
-        if(w && surface->children.find(w) >= 0)
+        if(w && w->shown) // tracked rather than searched for, a surface can hold a window per entity
         {
             if(!windowvisible(w))
             {
                 surface->hide(w);
-                return false;
+                popsurface();
+                return NULL;
             }
 
             w->origin = origin;
@@ -2508,21 +2741,26 @@ namespace UI
             w->lastpoke = uitotalmillis;
 
             popsurface();
-            return true;
+            return w;
         }
 
         if(!w) w = dynuicreate(name, param);
 
-        bool ret = false;
+        Window *ret = NULL;
         if(w && windowvisible(w) && surface->show(w, origin, maxdist, yaw, pitch, scale, detentyaw, detentpitch))
         {
             w->lastpoke = uitotalmillis;
-            ret = true;
+            ret = w;
         }
 
         popsurface();
 
         return ret;
+    }
+
+    bool pokeui(const char *name, int stype, int param, const vec &origin, float maxdist, float yaw, float pitch, float scale, float detentyaw, float detentpitch)
+    {
+        return pokewindow(name, stype, param, origin, maxdist, yaw, pitch, scale, detentyaw, detentpitch) != NULL;
     }
 
     bool hideui(const char *name, int stype, int param)
@@ -2604,29 +2842,47 @@ namespace UI
         }
 
         Window *w = dynuirefwin(name, param);
-        bool ret = w && surface->children.find(w) >= 0;
+        bool ret = w && w->shown;
 
         popsurface();
 
         return ret;
     }
 
-    ICOMMAND(IDF_NOECHO, showui, "sbbgggfgffff", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch), intret(showui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch) ? 1 : 0));
-    ICOMMAND(IDF_NOECHO, pokeui, "sbbgggfgffff", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch), intret(pokeui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch) ? 1 : 0));
-    ICOMMAND(IDF_NOECHO, hideui, "sbb", (char *name, int *sf, int *param), intret(hideui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) ? 1 : 0));
-    ICOMMAND(IDF_NOECHO, toggleui, "sbbgggfgffff", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch), intret(toggleui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch) ? 1 : 0));
-    ICOMMAND(IDF_NOECHO, holdui, "sbbgggfgffffD", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch, int *down), holdui(name, *down!=0, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch));
-    ICOMMAND(IDF_NOECHO, pressui, "sbbgggfgffffD", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch, int *down), pressui(name, *down!=0, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch));
-    ICOMMAND(IDF_NOECHO, uitest, "sbb", (char *name, int *sf, int *param), intret(uitest(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) ? 1 : 0));
+    // Map script may only show, hide or poke the map's own windows
+    static bool mapwindow(const char *name, int stype, int param)
+    {
+        if((identflags&(IDF_MAP|IDF_LIFTED)) != IDF_MAP) return true;
+        bool mapdef = false;
+        if(name && *name && pushsurface(stype))
+        {
+            Window *w = dynuirefwin(name, param);
+            if(w) mapdef = w->mapdef;
+            else if(param >= 0)
+            {
+                DynUI *d = finddynui(name);
+                mapdef = d && d->mapdef;
+            }
+            popsurface();
+        }
+        if(!mapdef) sandboxdeny(name && *name ? name : "every window", "show or hide");
+        return mapdef;
+    }
+
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, showui, "sbbgggfgffff", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch), intret(mapwindow(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) && showui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch) ? 1 : 0));
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, pokeui, "sbbgggfgffff", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch), intret(mapwindow(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) && pokeui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch) ? 1 : 0));
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, hideui, "sbb", (char *name, int *sf, int *param), intret(mapwindow(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) && hideui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) ? 1 : 0));
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, toggleui, "sbbgggfgffff", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch), intret(mapwindow(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) && toggleui(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch) ? 1 : 0));
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, holdui, "sbbgggfgffffD", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch, int *down), if(mapwindow(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param)) holdui(name, *down!=0, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch));
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, pressui, "sbbgggfgffffD", (char *name, int *sf, int *param, float *x, float *y, float *z, float *maxdist, float *yaw, float *pitch, float *scale, float *detentyaw, float *detentpitch, int *down), if(mapwindow(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param)) pressui(name, *down!=0, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param, vec(*x, *y, *z), *maxdist, *yaw, *pitch, *scale, *detentyaw, *detentpitch));
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, uitest, "sbb", (char *name, int *sf, int *param), intret(uitest(name, *sf >= 0 && *sf < SURFACE_MAX ? *sf : int(SURFACE_FOREGROUND), *param) ? 1 : 0));
 
     #define SURFACEOP(idx)  Surface *s = (idx) >= 0 && (idx) < SURFACE_MAX ? surfaces[(idx)] : (surface ? surface : surfaces[SURFACE_FOREGROUND]);
 
     ICOMMAND(IDF_NOECHO, hidetopui, "b", (int *sf), SURFACEOP(*sf); intret(s && s->hidetop() ? 1 : 0));
     ICOMMAND(IDF_NOECHO, hideallui, "bii", (int *sf, int *n), SURFACEOP(*sf); intret(s ? s->hideall(*n != 0) : 0));
-    ICOMMAND(IDF_NOECHO, uitopwindow, "b", (int *sf), SURFACEOP(*sf); result(s ? s->topname() : ""));
-    ICOMMANDVS(0, uitopname, surface ? surface->topname() : (surfaces[SURFACE_FOREGROUND] ? surfaces[SURFACE_FOREGROUND]->topname() : ""));
-
-    ICOMMANDVS(0, uiname, window ? window->name : "")
+    ICOMMAND(IDF_NOECHO|IDF_SAFE, uitopwindow, "b", (int *sf), SURFACEOP(*sf); result(s ? s->topname() : ""));
+    ICOMMANDVS(IDF_SAFE, uitopname, surface ? surface->topname() : (surfaces[SURFACE_FOREGROUND] ? surfaces[SURFACE_FOREGROUND]->topname() : ""));
 
     struct HorizontalList : Object
     {
@@ -2674,7 +2930,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uihlist, "fe", (float *space, uint *children),
+    ICOMMAND(IDF_SAFE, uihlist, "fe", (float *space, uint *children),
         BUILD(HorizontalList, o, o->setup(*space*uiscale), children));
 
     UIARGSCALED(HorizontalList, hlist, space, "f", float, 0.f, FVAR_MAX);
@@ -2724,12 +2980,12 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uivlist, "fe", (float *space, uint *children),
+    ICOMMAND(IDF_SAFE, uivlist, "fe", (float *space, uint *children),
         BUILD(VerticalList, o, o->setup(*space*uiscale), children));
 
     UIARGSCALED(VerticalList, vlist, space, "f", float, 0.f, FVAR_MAX);
 
-    ICOMMAND(0, uilist, "fe", (float *space, uint *children),
+    ICOMMAND(IDF_SAFE, uilist, "fe", (float *space, uint *children),
     {
         for(Object *parent = buildparent; parent && !parent->istype<VerticalList>(); parent = parent->parent)
         {
@@ -2814,7 +3070,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uigrid, "iffe", (int *columns, float *spacew, float *spaceh, uint *children),
+    ICOMMAND(IDF_SAFE, uigrid, "iffe", (int *columns, float *spacew, float *spaceh, uint *children),
         BUILD(Grid, o, o->setup(*columns, *spacew*uiscale, *spaceh*uiscale), children));
 
     UIARGSCALED(Grid, grid, spacew, "f", float, 0.f, FVAR_MAX);
@@ -2890,7 +3146,7 @@ namespace UI
         } \
     } while(0)
 
-    ICOMMAND(0, uitableheader, "ee", (uint *columndata, uint *children),
+    ICOMMAND(IDF_SAFE, uitableheader, "ee", (uint *columndata, uint *children),
         BUILDCOLUMNS(TableHeader, o, o->setup(), columndata, children));
 
     struct TableRow : TableHeader
@@ -2904,7 +3160,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uitablerow, "ee", (uint *columndata, uint *children),
+    ICOMMAND(IDF_SAFE, uitablerow, "ee", (uint *columndata, uint *children),
         BUILDCOLUMNS(TableRow, o, o->setup(), columndata, children));
 
     struct Table : Object
@@ -3020,7 +3276,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uitable, "ffe", (float *spacew, float *spaceh, uint *children),
+    ICOMMAND(IDF_SAFE, uitable, "ffe", (float *spacew, float *spaceh, uint *children),
         BUILD(Table, o, o->setup(*spacew*uiscale, *spaceh*uiscale), children));
 
     UIARGSCALED(Table, table, spacew, "f", float, 0.f, FVAR_MAX);
@@ -3065,10 +3321,10 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uipad, "ffffe", (float *left, float *right, float *top, float *bottom, uint *children),
+    ICOMMAND(IDF_SAFE, uipad, "ffffe", (float *left, float *right, float *top, float *bottom, uint *children),
         BUILD(Padder, o, o->setup(*left*uiscale, *right*uiscale, *top*uiscale, *bottom*uiscale), children));
 
-    ICOMMAND(0, uispace, "ffe", (float *spacew, float *spaceh, uint *children),
+    ICOMMAND(IDF_SAFE, uispace, "ffe", (float *spacew, float *spaceh, uint *children),
         BUILD(Padder, o, o->setup(*spacew*uiscale, *spacew*uiscale, *spaceh*uiscale, *spaceh*uiscale), children));
 
     UIARGSCALED(Padder, pad, left, "f", float, 0.f, FVAR_MAX);
@@ -3110,7 +3366,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uioffset, "ffe", (float *offsetx, float *offsety, uint *children),
+    ICOMMAND(IDF_SAFE, uioffset, "ffe", (float *offsetx, float *offsety, uint *children),
         BUILD(Offsetter, o, o->setup(*offsetx*uiscale, *offsety*uiscale), children));
 
     UIARGSCALED(Offsetter, offset, x, "f", float, FVAR_MIN, FVAR_MAX);
@@ -3333,7 +3589,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uifill, "ffe", (float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uifill, "ffe", (float *minw, float *minh, uint *children),
         BUILD(Filler, o, o->setup(*minw*uiscale, *minh*uiscale), children));
 
     UIARGSCALEDT(Filler, fill, minw, "f", float, 0.f, FVAR_MAX);
@@ -3362,7 +3618,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uitarget, "ffe", (float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uitarget, "ffe", (float *minw, float *minh, uint *children),
         BUILD(Target, o, o->setup(*minw*uiscale, *minh*uiscale), children));
 
     struct FillColor : Target
@@ -3441,10 +3697,10 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uicolour, "iffe", (int *c, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uicolour, "iffe", (int *c, float *minw, float *minh, uint *children),
         BUILD(FillColor, o, o->setup(Color(*c), *minw*uiscale, *minh*uiscale), children));
 
-    ICOMMAND(0, uimodcolour, "iffe", (int *c, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uimodcolour, "iffe", (int *c, float *minw, float *minh, uint *children),
         BUILD(FillColor, o, o->setup(Color(*c), *minw*uiscale, *minh*uiscale, Colored::MODULATE), children));
 
     struct Gradient : FillColor
@@ -3459,16 +3715,16 @@ namespace UI
         const char *gettype() const { return typestr(); }
     };
 
-    ICOMMAND(0, uivgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uivgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
         BUILD(Gradient, o, o->setup(Color(*c), Color(*c2), *minw*uiscale, *minh*uiscale), children));
 
-    ICOMMAND(0, uimodvgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uimodvgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
         BUILD(Gradient, o, o->setup(Color(*c), Color(*c2), *minw*uiscale, *minh*uiscale, Gradient::MODULATE), children));
 
-    ICOMMAND(0, uihgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uihgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
         BUILD(Gradient, o, o->setup(Color(*c), Color(*c2), *minw*uiscale, *minh*uiscale, -1, Gradient::HORIZONTAL), children));
 
-    ICOMMAND(0, uimodhgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uimodhgradient, "iiffe", (int *c, int *c2, float *minw, float *minh, uint *children),
         BUILD(Gradient, o, o->setup(Color(*c), Color(*c2), *minw*uiscale, *minh*uiscale, Gradient::MODULATE, Gradient::HORIZONTAL), children));
 
     struct Line : Target
@@ -3506,10 +3762,53 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiline, "iffe", (int *c, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uiline, "iffe", (int *c, float *minw, float *minh, uint *children),
         BUILD(Line, o, o->setup(*minw*uiscale, *minh*uiscale, Color(*c)), children));
 
     UIARG(Line, line, width, "f", float, FVAR_NONZERO, FVAR_MAX);
+
+    // the outline of a grass blade shape, as seen cut across the blade with its front up
+    struct GrassBladeShape : Target
+    {
+        int shape;
+
+        void setup(int shape_, float size, const Color &color_)
+        {
+            Target::setup(size, size, color_);
+            shape = shape_;
+        }
+
+        static const char *typestr() { return "#GrassBladeShape"; }
+        const char *gettype() const { return typestr(); }
+
+        void startdraw()
+        {
+            hudnotextureshader->set();
+            gle::defvertex(2);
+        }
+
+        void draw(float sx, float sy)
+        {
+            setupdraw(CHANGE_SHADER);
+
+            colors[0].init();
+            loopi(getgrassbladeshapeparts(shape))
+            {
+                const vec2 *points = NULL;
+                int num = 0;
+                bool open = false;
+                if(!getgrassbladeshapepart(shape, i, points, num, open)) continue;
+                gle::begin(open ? GL_LINE_STRIP : GL_LINE_LOOP);
+                loopj(num) gle::attribf(sx + (points[j].x*0.5f + 0.5f)*w, sy + (0.5f - points[j].y*0.5f)*h);
+                gle::end();
+            }
+
+            Object::draw(sx, sy);
+        }
+    };
+
+    ICOMMAND(IDF_SAFE, uigrassbladeshape, "iife", (int *shape, int *c, float *size, uint *children),
+        BUILD(GrassBladeShape, o, o->setup(*shape, *size*uiscale, Color(*c)), children));
 
     struct Outline : Target
     {
@@ -3549,7 +3848,7 @@ namespace UI
     };
     UIARG(Outline, outline, width, "f", float, FVAR_NONZERO, FVAR_MAX);
 
-    ICOMMAND(0, uioutline, "iffe", (int *c, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uioutline, "iffe", (int *c, float *minw, float *minh, uint *children),
         BUILD(Outline, o, o->setup(*minw*uiscale, *minh*uiscale, Color(*c)), children));
 
     static inline bool checkalphamask(Texture *tex, float x, float y)
@@ -3613,7 +3912,7 @@ namespace UI
 
             LOCALPARAMF(curmillis, uilastmillis / 1000.0f, uitotalmillis / 1000.0f, lastmillis / 1000.0f, totalmillis / 1000.0f);
             LOCALPARAMF(curticks, uiclockticks / 1000.0f, uiclockmillis / 1000.0f, getclockticks() / 1000.0f, getclockmillis() / 1000.0f);
-            LOCALPARAMF(viewsize, hudw * w, hudh * h, 1.0f / (hudw * w), 1.0f / (hudh * h));
+            LOCALPARAMF(renderpixels, hudw * w, hudh * h, 1.0f / (hudw * w), 1.0f / (hudh * h));
             
             LOCALPARAMF(rendersize, sx, sy, w, h);
 
@@ -3656,7 +3955,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uirender, "sffe", (char *name, float *minw, float *minh, uint *children), \
+    ICOMMAND(IDF_SAFE, uirender, "sffe", (char *name, float *minw, float *minh, uint *children), \
         BUILD(Render, o, o->setup(name, *minw*uiscale, *minh*uiscale), children));
 
     UICMD(Render, render, param, "sffff", (char *name, float *x, float *y, float *z, float *w),
@@ -3699,7 +3998,7 @@ namespace UI
         o->texs.add(textureload(name, *tclamp >= 0 ? *tclamp : 3, *mipit != 0, false, *tgc >= 0 ? *tgc != 0 : texgc));
     });
 
-    VAR(IDF_PERSIST, viewportsize, 0, 256, VAR_MAX); // limit size to this much
+    VAR(IDF_PERSIST, viewportsize, 2, 256, VAR_MAX); // limit size to this much
     VAR(IDF_PERSIST, viewportuprate, 0, 50, VAR_MAX); // limit updates to this ms
     VAR(IDF_PERSIST, viewportlimit, 0, 1, VAR_MAX); // limit updates to this count per cycle
 
@@ -3740,7 +4039,7 @@ namespace UI
 
     int processviewports()
     {
-        if(viewports.empty()) return 0;
+        if(viewports.empty() || hasnoview()) return 0;
 
         if(viewportlimit) viewports.sort(vpsort);
 
@@ -3769,7 +4068,15 @@ namespace UI
                 if(uiclockticks - vp->lastrender < max(vp->uprate, viewportuprate)) continue;
             }
 
-            vp->ready = vp->surf.render(min(vp->width, viewportsize), min(vp->height, viewportsize));
+            int w = vp->width, h = vp->height;
+            if(w > viewportsize || h > viewportsize)
+            {   // keep the aspect when limiting the size, the image is stretched over the element
+                float scale = viewportsize / float(max(w, h));
+                w = max(int(w * scale), 1);
+                h = max(int(h * scale), 1);
+            }
+
+            vp->ready = vp->surf.render(w, h);
             processed++;
 
             if(vp->ready)
@@ -3873,7 +4180,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiviewport, "sfffffffe", (char *s, float *x, float *y, float *z, float *yaw, float *pitch, float *minw, float *minh, uint *children), \
+    ICOMMAND(IDF_SAFE, uiviewport, "sfffffffe", (char *s, float *x, float *y, float *z, float *yaw, float *pitch, float *minw, float *minh, uint *children), \
         BUILD(ViewPort, o, o->setup(s, *x, *y, *z, *yaw, *pitch, *minw*uiscale, *minh*uiscale), children));
 
     UICMD(ViewPort, viewport, pos, "fff", (float *x, float *y, float *z), o->worldpos = vec(*x, *y, *z));
@@ -3888,19 +4195,28 @@ namespace UI
     UIARGT(ViewPort, viewport, width, "i", int, 2, VAR_MAX);
     UIARGT(ViewPort, viewport, height, "i", int, 2, VAR_MAX);
 
+    #define IMAGE_OUTLINESOFT 0.03f // half the blend across an outline's edges, in a distance field's units
+
     struct Image : Target
     {
         static Texture *lasttex;
         static Color lastcolor;
         static GLenum lastmode;
+        static float lastoutline; // -3 = unknown, -2 = no outline, -1 = the soft default, otherwise the band's width
+        static Color lastoutlinecolour;
+        static bool laststreak;
 
         enum { CO_TL = 0, CO_TR, CO_TC, CO_BL, CO_BR, CO_BC, CO_ML, CO_MR, CO_MC, CO_MAX };
 
         Texture *tex;
         bool alphatarget, outline, aspect;
         int shadowtype;
-        float shadowsize;
-        Color shadowcolor;
+        float shadowsize, outlinesize;
+        Color shadowcolor, outlinecolour;
+        // a line of light sweeping across an outlined image from left to right on screen, as a streak sweeps across a model
+        Color streakcolour;
+        float streakprogress, streakbright, streaksharp, streakglow, streakx, streakw;
+        float outlinepad; // drawn this much bigger, when it's an outline copy with room around the image it stands for
 
         void setup(Texture *tex_, const Color &color_, bool alphatarget_ = false, float minw_ = 0, float minh_ = 0, bool outline_ = false, float shadowsize_ = 0.f, bool aspect_ = false)
         {
@@ -3908,6 +4224,13 @@ namespace UI
             tex = tex_;
             alphatarget = alphatarget_;
             outline = outline_;
+            outlinesize = -1;
+            outlinecolour = Color(0, 0, 0, 255);
+            streakcolour = Color(255, 255, 255, 255);
+            streakprogress = streakbright = streakx = streakw = 0;
+            streaksharp = 4;
+            streakglow = 0.5f;
+            outlinepad = 1;
             shadowsize = shadowsize_;
             shadowcolor = Color(0, 0, 0, 255);
             shadowtype = 0;
@@ -3921,6 +4244,13 @@ namespace UI
             tex = tex_;
             alphatarget = alphatarget_;
             outline = outline_;
+            outlinesize = -1;
+            outlinecolour = Color(0, 0, 0, 255);
+            streakcolour = Color(255, 255, 255, 255);
+            streakprogress = streakbright = streakx = streakw = 0;
+            streaksharp = 4;
+            streakglow = 0.5f;
+            outlinepad = 1;
             shadowsize = shadowsize_;
             shadowcolor = Color(0, 0, 0, 255);
             shadowtype = 0;
@@ -3956,6 +4286,8 @@ namespace UI
             lasttex = NULL;
             lastcolor = Color(0, 0, 0, 0);
             lastmode = GL_POINTS; // force mode change in bindtex
+            lastoutline = -3; // force shader change in bindtex
+            laststreak = false;
         }
 
         void enddraw()
@@ -3965,15 +4297,35 @@ namespace UI
 
         void bindtex(GLenum mode = GL_QUADS, int colstart = 0, bool forced = false, bool oline = false)
         {
-            int flags = 0;
-            if(oline)
-            {
-                flags = CHANGE_SHADER;
-                hudoutlineshader->set();
-                LOCALPARAMF(textparams, 0.15f, 0.35f, 0.35f, 0.55f);
-            }
+            setupdraw(CHANGE_SHADER);
 
-            setupdraw(flags);
+            // images with and without outlines, and with different widths, can follow each other, so each change flushes
+            float wantoutline = oline ? outlinesize : -2;
+            bool wantstreak = oline && streakbright > 0 && streakw > 0;
+            if(wantoutline != lastoutline || (wantoutline >= -1 && outlinecolour != lastoutlinecolour) || wantstreak || (oline && laststreak))
+            {
+                if(lastmode != GL_POINTS)
+                {
+                    gle::end();
+                    lastmode = GL_POINTS;
+                }
+                if(wantoutline < -1) hudshader->set();
+                else
+                {
+                    hudoutlineshader->set();
+                    LOCALPARAMF(hudoutlinecolour, outlinecolour.val.r/255.f, outlinecolour.val.g/255.f, outlinecolour.val.b/255.f);
+                    // a set width draws a crisp dark band that wide outside the distance field's edge
+                    if(wantoutline >= 0) LOCALPARAMF(textparams, 0.5f - wantoutline - IMAGE_OUTLINESOFT, 0.5f - wantoutline + IMAGE_OUTLINESOFT, 0.5f - IMAGE_OUTLINESOFT, 0.5f + IMAGE_OUTLINESOFT);
+                    else LOCALPARAMF(textparams, 0.15f, 0.35f, 0.35f, 0.55f);
+                    // each streaking image sets its own, which the next one without clears
+                    float bright = wantstreak ? streakbright : 0.f;
+                    LOCALPARAMF(hudstreakcolour, streakcolour.val.r/255.f*bright, streakcolour.val.g/255.f*bright, streakcolour.val.b/255.f*bright, streakprogress);
+                    LOCALPARAMF(hudstreakshape, streaksharp, streakglow, streakx, wantstreak ? 1.f/streakw : 0.f);
+                }
+                lastoutline = wantoutline;
+                lastoutlinecolour = outlinecolour;
+                laststreak = wantstreak;
+            }
 
             int col = clamp(colstart, -1, colors.length()-1);
             Color c = colors.inrange(col) ? colors[col] : colors[0];
@@ -4093,6 +4445,8 @@ namespace UI
         {
             if(tex == notexture) { Object::draw(sx, sy); return; }
 
+            streakx = sx + w*0.5f*(1 - outlinepad);
+            streakw = w*outlinepad;
             float gs = fabs(shadowsize), gw = max(w-(shadowsize != 0 ? float(gs) : 0.f), 0.f), gh = max(h-(shadowsize != 0 ? float(gs) : 0.f), 0.f);
             loopk(shadowsize != 0 ? 2 : 1)
             {
@@ -4106,7 +4460,9 @@ namespace UI
                 vec2 coordmap[FC_MAX], tcoordmap[FC_MAX];
                 loopi(FC_MAX) loopj(2)
                 {
-                    coordmap[i][j] = getcoord(i, j)*(j ? gh : gw);
+                    float size = j ? gh : gw;
+                    // an outline copy spreads out around the middle, so the image inside it keeps its place and size
+                    coordmap[i][j] = (getcoord(i, j) - 0.5f)*size*outlinepad + size*0.5f;
                     tcoordmap[i][j] = defcoords[i][j];
                 }
                 drawmapped(gx, gy, coordmap, tcoordmap, shading ? -1 : 0, 0, false, shading);
@@ -4117,15 +4473,18 @@ namespace UI
     };
 
     Texture *Image::lasttex = NULL;
+    float Image::lastoutline = -3;
+    Color Image::lastoutlinecolour(0, 0, 0);
+    bool Image::laststreak = false;
     Color Image::lastcolor(255, 255, 255);
     GLenum Image::lastmode = GL_POINTS; // something we don't use
 
     #define UIIMGCMDS(name, value) \
-        ICOMMAND(0, uiimage##name, "siiffe", (char *texname, int *c, int *a, float *minw, float *minh, uint *children), \
+        ICOMMAND(IDF_SAFE, uiimage##name, "siiffe", (char *texname, int *c, int *a, float *minw, float *minh, uint *children), \
             BUILD(Image, o, o->setup(textureload(texname, value, true, false, texgc), Color(*c), *a!=0, *minw*uiscale, *minh*uiscale), children)); \
-        ICOMMAND(0, uiimagevgradient##name, "siiiffe", (char *texname, int *c, int *c2, int *a, float *minw, float *minh, uint *children), \
+        ICOMMAND(IDF_SAFE, uiimagevgradient##name, "siiiffe", (char *texname, int *c, int *c2, int *a, float *minw, float *minh, uint *children), \
             BUILD(Image, o, o->setup(textureload(texname, value, true, false, texgc), Color(*c), Color(*c2), *a!=0, *minw*uiscale, *minh*uiscale), children)); \
-        ICOMMAND(0, uiimagehgradient##name, "siiiffe", (char *texname, int *c, int *c2, int *a, float *minw, float *minh, uint *children), \
+        ICOMMAND(IDF_SAFE, uiimagehgradient##name, "siiiffe", (char *texname, int *c, int *c2, int *a, float *minw, float *minh, uint *children), \
             BUILD(Image, o, o->setup(textureload(texname, value, true, false, texgc), Color(*c), Color(*c2), *a!=0, *minw*uiscale, *minh*uiscale, Image::HORIZONTAL), children)); \
         UICMDT(Image, image, tex##name, "s", (char *texname), if(texname && *texname) o->tex = textureload(texname, value, true, false, texgc)); \
         UICMDT(Image, image, alttex##name, "s", (char *texname), if(texname && *texname && o->tex == notexture) o->tex = textureload(texname, value, true, false, texgc));
@@ -4134,6 +4493,31 @@ namespace UI
     UIIMGCMDS(clamped, 0x7000);
     UIARGTB(Image, image, alphatarget);
     UIARGTB(Image, image, outline);
+    UIARGT(Image, image, outlinesize, "f", float, -1.0f, 0.45f); // the dark band's width in a distance field's units, crisp from 0 = no band, -1 = the soft default
+    UICMDT(Image, image, outlinecolour, "i", (int *c), o->outlinecolour = Color(*c)); // the outline's colour, black by default
+    // a plain image or radar blip with an outline copy swaps to it and is outlined, 1:the outline's width, as uiimageoutlinesize;
+    // run on everything in a panel with uipropagate, leaving alone images with no copy and any already outlined
+    UICMDT(Image, image, outlineauto, "f", (float *size),
+    {
+        // RadarBlip is defined further on, so it is matched by its name
+        if(o->outline || (o->gettype() != Image::typestr() && strcmp(o->gettype(), "#RadarBlip"))) return;
+        Texture *t = outlinetexture(o->tex);
+        if(!t) return;
+        o->tex = t;
+        o->outline = true;
+        o->outlinesize = clamp(*size, -1.0f, 0.45f);
+        o->outlinepad = OUTLINECOPY_PAD;
+        o->shadowsize = 0; // the outline stands in for the shadow
+    });
+    // a streak across an outlined image, 1:colour 2:how far across it has swept, from 0 to 1 3:strength, 0 = none 4:how thin it is 5:how far it brightens to white
+    UICMDT(Image, image, streak, "iffff", (int *c, float *progress, float *bright, float *sharp, float *glow),
+    {
+        o->streakcolour = Color(*c);
+        o->streakprogress = clamp(*progress, 0.f, 1.f);
+        o->streakbright = clamp(*bright, 0.f, 4.f);
+        o->streaksharp = clamp(*sharp, 0.5f, 64.f);
+        o->streakglow = clamp(*glow, 0.f, 1.f);
+    });
     UIARGTB(Image, image, aspect);
     UICMDT(Image, image, shadow, "fii", (float *s, int *c, int *t),
     {
@@ -4170,6 +4554,8 @@ namespace UI
         {
             if(tex == notexture) { Object::draw(sx, sy); return; }
 
+            streakx = sx;
+            streakw = w;
             float gs = fabs(shadowsize), gw = max(w-(shadowsize != 0 ? float(gs) : 0.f), 0.f), gh = max(h-(shadowsize != 0 ? float(gs) : 0.f), 0.f);
             loopk(shadowsize != 0 ? 2 : 1)
             {
@@ -4212,7 +4598,7 @@ namespace UI
     }
 
     #define UICIMGCMDS(name, value) \
-        ICOMMAND(0, uicroppedimage##name, "siifftttte", (char *texname, int *c, int *a, float *minw, float *minh, tagval *cropx, tagval *cropy, tagval *cropw, tagval *croph, uint *children), \
+        ICOMMAND(IDF_SAFE, uicroppedimage##name, "siifftttte", (char *texname, int *c, int *a, float *minw, float *minh, tagval *cropx, tagval *cropy, tagval *cropw, tagval *croph, uint *children), \
             BUILD(CroppedImage, o, { \
                 Texture *tex = textureload(texname, value, true, false, texgc); \
                 o->setup(tex, Color(*c), *a!=0, *minw*uiscale, *minh*uiscale, \
@@ -4253,6 +4639,8 @@ namespace UI
         {
             if(tex == notexture) { Object::draw(sx, sy); return; }
 
+            streakx = sx;
+            streakw = w;
             float gs = fabs(shadowsize), gw = max(w-(shadowsize != 0 ? float(gs) : 0.f), 0.f), gh = max(h-(shadowsize != 0 ? float(gs) : 0.f), 0.f);
             loopk(shadowsize != 0 ? 2 : 1)
             {
@@ -4303,7 +4691,7 @@ namespace UI
     };
 
     #define UISIMGCMDS(name, value) \
-        ICOMMAND(0, uistretchedimage##name, "siiffe", (char *texname, int *c, int *a, float *minw, float *minh, uint *children), \
+        ICOMMAND(IDF_SAFE, uistretchedimage##name, "siiffe", (char *texname, int *c, int *a, float *minw, float *minh, uint *children), \
             BUILD(StretchedImage, o, o->setup(textureload(texname, value, true, false, texgc), Color(*c), *a!=0, *minw*uiscale, *minh*uiscale), children));
 
     UISIMGCMDS(, 3);
@@ -4342,6 +4730,8 @@ namespace UI
         {
             if(tex == notexture) { Object::draw(sx, sy); return; }
 
+            streakx = sx;
+            streakw = w;
             float gs = fabs(shadowsize), gw = max(w-(shadowsize != 0 ? float(gs) : 0.f), 0.f), gh = max(h-(shadowsize != 0 ? float(gs) : 0.f), 0.f);
             loopk(shadowsize != 0 ? 2 : 1)
             {
@@ -4478,7 +4868,7 @@ namespace UI
     };
 
     #define UIBIMGCMDS(name, value) \
-        ICOMMAND(0, uiborderedimage##name, "siitfffe", (char *texname, int *c, int *a, tagval *texborder, float *screenborder, float *minw, float *minh, uint *children), \
+        ICOMMAND(IDF_SAFE, uiborderedimage##name, "siitfffe", (char *texname, int *c, int *a, tagval *texborder, float *screenborder, float *minw, float *minh, uint *children), \
             BUILD(BorderedImage, o, { \
                 Texture *tex = textureload(texname, value, true, false, texgc); \
                 o->setup(tex, Color(*c), *a!=0, \
@@ -4515,6 +4905,8 @@ namespace UI
         {
             if(tex == notexture) { Object::draw(sx, sy); return; }
 
+            streakx = sx;
+            streakw = w;
             float gs = fabs(shadowsize), gw = max(w-(shadowsize != 0 ? float(gs) : 0.f), 0.f), gh = max(h-(shadowsize != 0 ? float(gs) : 0.f), 0.f);
             loopk(shadowsize != 0 ? 2 : 1)
             {
@@ -4546,7 +4938,7 @@ namespace UI
     };
 
     #define UITIMGCMDS(name, value) \
-        ICOMMAND(0, uitiledimage##name, "siiffffe", (char *texname, int *c, int *a, float *tilew, float *tileh, float *minw, float *minh, uint *children), \
+        ICOMMAND(IDF_SAFE, uitiledimage##name, "siiffffe", (char *texname, int *c, int *a, float *tilew, float *tileh, float *minw, float *minh, uint *children), \
             BUILD(TiledImage, o, o->setup(textureload(texname, value, true, false, texgc), Color(*c), *a!=0, *minw*uiscale, *minh*uiscale, *tilew <= 0 ? 1 : *tilew, *tileh <= 0 ? 1 : *tileh), children));
 
     UITIMGCMDS(, 3);
@@ -4606,19 +4998,19 @@ namespace UI
 
     Color Thumbnail::lastcolor(255, 255, 255);
 
-    ICOMMAND(0, uithumbnailunclamped, "sffe", (char *texname, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uithumbnailunclamped, "sffe", (char *texname, float *minw, float *minh, uint *children),
     {
         Texture *t = loadthumbnail(texname, 0);
         BUILD(Thumbnail, o, o->setup(t, *minw*uiscale, *minh*uiscale), children);
     });
 
-    ICOMMAND(0, uithumbnail, "sffe", (char *texname, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uithumbnail, "sffe", (char *texname, float *minw, float *minh, uint *children),
     {
         Texture *t = loadthumbnail(texname, 3);
         BUILD(Thumbnail, o, o->setup(t, *minw*uiscale, *minh*uiscale), children);
     });
 
-    ICOMMAND(0, uithumbnailclamped, "sffe", (char *texname, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uithumbnailclamped, "sffe", (char *texname, float *minw, float *minh, uint *children),
     {
         Texture *t = loadthumbnail(texname, 0x7000);
         BUILD(Thumbnail, o, o->setup(t, *minw*uiscale, *minh*uiscale), children);
@@ -4689,13 +5081,13 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uitriangle, "iffie", (int *c, float *minw, float *minh, int *angle, uint *children),
+    ICOMMAND(IDF_SAFE, uitriangle, "iffie", (int *c, float *minw, float *minh, int *angle, uint *children),
         BUILD(Triangle, o, o->setup(Color(*c), *minw*uiscale, *minh*uiscale, *angle), children));
 
-    ICOMMAND(0, uitriangleoutline, "iffie", (int *c, float *minw, float *minh, int *angle, uint *children),
+    ICOMMAND(IDF_SAFE, uitriangleoutline, "iffie", (int *c, float *minw, float *minh, int *angle, uint *children),
         BUILD(Triangle, o, o->setup(Color(*c), *minw*uiscale, *minh*uiscale, *angle, Triangle::OUTLINED), children));
 
-    ICOMMAND(0, uimodtriangle, "iffie", (int *c, float *minw, float *minh, int *angle, uint *children),
+    ICOMMAND(IDF_SAFE, uimodtriangle, "iffie", (int *c, float *minw, float *minh, int *angle, uint *children),
         BUILD(Triangle, o, o->setup(Color(*c), *minw*uiscale, *minh*uiscale, *angle, Triangle::MODULATE), children));
 
     struct Circle : Shape
@@ -4752,22 +5144,24 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uicircle, "ife", (int *c, float *size, uint *children),
+    ICOMMAND(IDF_SAFE, uicircle, "ife", (int *c, float *size, uint *children),
         BUILD(Circle, o, o->setup(Color(*c), *size*uiscale), children));
 
-    ICOMMAND(0, uicircleoutline, "ife", (int *c, float *size, uint *children),
+    ICOMMAND(IDF_SAFE, uicircleoutline, "ife", (int *c, float *size, uint *children),
         BUILD(Circle, o, o->setup(Color(*c), *size*uiscale, Circle::OUTLINED), children));
 
-    ICOMMAND(0, uimodcircle, "ife", (int *c, float *size, uint *children),
+    ICOMMAND(IDF_SAFE, uimodcircle, "ife", (int *c, float *size, uint *children),
         BUILD(Circle, o, o->setup(Color(*c), *size*uiscale, Circle::MODULATE), children));
+
+    #define TEXT_FITSTEP 0.95f // how much text that wraps to fit its lines shrinks each try
 
     struct Text : Colored
     {
         float scale, wrap, tw, th, wlen, limit, rescale, growth;
-        int align, pos, rotate;
-        bool modcol;
+        int align, pos, rotate, lines;
+        bool modcol, bold, italic, mono, noparse, strike, underline, fitted;
 
-        void setup(float scale_ = 1, const Color &color_ = Color(colourwhite), float wrap_ = 0, float limit_ = 0, int align_ = 0, int pos_ = -1, float growth_ = 1, int rotate_ = 0, bool modcol_ = false)
+        void setup(float scale_ = 1, const Color &color_ = Color(colourwhite), float wrap_ = 0, float limit_ = 0, int align_ = 0, int pos_ = -1, float growth_ = 1, int rotate_ = 0, bool modcol_ = false, bool bold_ = false, bool italic_ = false, bool mono_ = false, bool noparse_ = false, bool strike_ = false, bool underline_ = false)
         {
             Colored::setup(color_);
             tw = th = wlen = 0;
@@ -4779,7 +5173,28 @@ namespace UI
             pos = pos_;
             growth = growth_;
             rotate = rotate_;
+            lines = 0;
+            fitted = false;
             modcol = modcol_;
+            bold = bold_;
+            italic = italic_;
+            mono = mono_;
+            noparse = noparse_;
+            strike = strike_;
+            underline = underline_;
+        }
+
+        int textflags() const
+        {
+            int flags = (modcol ? TEXT_MODCOL : 0)
+                | (bold ? TEXT_BOLD : 0)
+                | (italic ? TEXT_ITALIC : 0)
+                | (mono ? TEXT_MONO : 0)
+                | (noparse ? TEXT_NO_PARSE : 0)
+                | (strike ? TEXT_STRIKE : 0)
+                | (underline ? TEXT_UNDERLINE : 0)
+                | (lines > 0 ? TEXT_NO_INDENT : 0); // lines fitted to a limit read as one block
+            return flags;
         }
 
         static const char *typestr() { return "#Text"; }
@@ -4795,7 +5210,7 @@ namespace UI
             setupdraw(CHANGE_SHADER);
 
             float k = drawscale(rescale), left = sx/k, top = sy/k;
-            int flags = modcol ? TEXT_MODCOL : 0;
+            int flags = textflags();
             switch(align)
             {
                 case -2:    flags |= TEXT_NO_INDENT|TEXT_LEFT_JUSTIFY; break;
@@ -4804,7 +5219,7 @@ namespace UI
                 case 1:     flags |= TEXT_RIGHT_JUSTIFY; left += tw*k; break;
                 case 2:     flags |= TEXT_NO_INDENT|TEXT_RIGHT_JUSTIFY; left += tw*k; break;
             }
-            if(rescale != 1) top += (((th*drawscale())-(th*k))*0.5f)/k;
+            if(rescale != 1 && !fitted) top += (((th*drawscale())-(th*k))*0.5f)/k;
             //if(rescale != 1) top += (th-(th*rescale))*0.5f;
             if(growth < 0) top += th-(th/(0-growth));
             if(rotate == 1 || rotate == 2) left += tw;
@@ -4861,7 +5276,7 @@ namespace UI
                 }
             }
             else wlen = 0;
-            int flags = modcol ? TEXT_MODCOL : 0;
+            int flags = textflags();
             switch(align)
             {
                 case -2:    flags |= TEXT_NO_INDENT|TEXT_LEFT_JUSTIFY; break;
@@ -4899,20 +5314,63 @@ namespace UI
                     if(o->istype<Window>()) break;
                 }
             }
+            fitted = false;
+            if(lines > 0 && rescale < 1 && !rotate && wrap == 0) fit(k, tw*k*rescale, flags);
             if(growth != 1) th *= growth > 0 ? growth : 0-growth;
             w = max(w, tw*k*min(rescale, 1.f));
-            h = max(h, th*k);
+            h = max(h, fitted ? th*k*rescale : th*k);
+        }
+
+        // text too wide for its limit wraps there to no more than its lines, shrinking only as far as it must, as tall as its fill allows
+        void fit(float k, float limitw, int flags)
+        {
+            float maxh = FONTH*k*lines, pad = 0;
+            for(Object *o = this->parent; o != NULL; o = o->parent)
+            {
+                if(o->istype<Padder>())
+                {
+                    pad += ((Padder *)o)->top + ((Padder *)o)->bottom;
+                    continue;
+                }
+                if(o->isfill() && ((Filler *)o)->minh > 0)
+                {
+                    maxh = ((Filler *)o)->minh - pad;
+                    break;
+                }
+                if(o->istype<Window>()) break;
+            }
+            float best = rescale, bw = 0, bh = 0, bl = 0;
+            for(float s = 1; s > rescale; s *= TEXT_FITSTEP)
+            {
+                float ww = limitw/(k*s), fw = 0, fh = 0;
+                text_boundsf(getstr(), fw, fh, 0, 0, ww, flags);
+                if(fh > FONTH*lines + FONTH*0.5f || fh*k*s > maxh) continue;
+                best = s; bw = fw; bh = fh; bl = ww;
+                break;
+            }
+            if(best <= rescale) return;
+            rescale = best;
+            tw = bw;
+            th = bh;
+            wlen = bl;
+            fitted = true;
         }
     };
 
-    UIARGTK(Text, text, scale, "f", float, 0.f, FVAR_MAX, *val*uiscale*uitextscale);
     UIARGTK(Text, text, wrap, "f", float, FVAR_MIN, FVAR_MAX, *val >= 0 ? *val*uiscale : *val);
     UIARGTK(Text, text, limit, "f", float, FVAR_MIN, FVAR_MAX, *val >= 0 ? *val : *val*uiscale);
     UIARGT(Text, text, growth, "f", float, FVAR_MIN, FVAR_MAX);
     UIARGT(Text, text, align, "i", int, -2, 2);
     UIARGT(Text, text, pos, "i", int, -1, VAR_MAX);
     UIARGT(Text, text, rotate, "i", int, 0, 3);
+    UIARGT(Text, text, lines, "i", int, 0, VAR_MAX);
     UIARGTB(Text, text, modcol);
+    UIARGTB(Text, text, bold);
+    UIARGTB(Text, text, italic);
+    UIARGTB(Text, text, mono);
+    UIARGTB(Text, text, noparse);
+    UIARGTB(Text, text, strike);
+    UIARGTB(Text, text, underline);
 
     struct TextString : Text
     {
@@ -5004,10 +5462,10 @@ namespace UI
         }
     }
 
-    ICOMMAND(0, uitext, "tfe", (tagval *text, float *scale, uint *children),
+    ICOMMAND(IDF_SAFE, uitext, "tfe", (tagval *text, float *scale, uint *children),
         buildtext(*text, *scale, uitextscale, Color(colourwhite), children));
 
-    ICOMMAND(0, uicolourtext, "tife", (tagval *text, int *c, float *scale, uint *children),
+    ICOMMAND(IDF_SAFE, uicolourtext, "tife", (tagval *text, int *c, float *scale, uint *children),
         buildtext(*text, *scale, uitextscale, Color(*c), children));
 
     struct TexGC : Object
@@ -5091,7 +5549,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uitexgc, "e", (uint *children),
+    ICOMMAND(IDF_SAFE, uitexgc, "e", (uint *children),
         BUILD(TexGC, o, o->setup(), children));
 
     struct Clipper : Object
@@ -5134,6 +5592,8 @@ namespace UI
 
         void adjustchildren()
         {
+            // stretched wider than its content, by not clipping across or by clamping, so the content gets the width
+            if((!sizew && !forced) || adjust&(CLAMP_LEFT|CLAMP_RIGHT)) virtw = max(virtw, w);
             adjustchildrento(0, 0, virtw, virth);
         }
 
@@ -5190,7 +5650,7 @@ namespace UI
         void setvscroll(float vscroll) { offsety = clamp(vscroll, 0.0f, vlimit()); }
     };
 
-    ICOMMAND(0, uiclip, "ffffe", (float *sizew, float *sizeh, float *offsetx, float *offsety, uint *children),
+    ICOMMAND(IDF_SAFE, uiclip, "ffffe", (float *sizew, float *sizeh, float *offsetx, float *offsety, uint *children),
         BUILD(Clipper, o, o->setup(*sizew*uiscale, *sizeh*uiscale, *offsetx*uiscale, *offsety*uiscale, true), children));
 
     UIARGSCALEDT(Clipper, clip, sizew, "f", float, 0.f, FVAR_MAX);
@@ -5221,9 +5681,126 @@ namespace UI
         bool canscroll() const { return !disabled && !surface->lockscroll; }
     };
 
-    ICOMMAND(0, uiscroll, "ffe", (float *sizew, float *sizeh, uint *children),
+    ICOMMAND(IDF_SAFE, uiscroll, "ffe", (float *sizew, float *sizeh, uint *children),
         BUILD(Scroller, o, o->setup(*sizew*uiscale, *sizeh*uiscale), children));
     UIARGB(Scroller, scroll, disabled);
+
+    // a page of the player docs, laid out once per width and drawn only where it's visible
+    struct Document : Target
+    {
+        docs::layout *doc;
+        char *path, *pendinganchor;
+        float width, scale, pendingscroll;
+        int hoverlink, drawhover, navkey;
+
+        Document() : doc(docs::newlayout()), path(NULL), pendinganchor(NULL), width(0), scale(0), pendingscroll(-1), hoverlink(-1), drawhover(-1), navkey(0) {}
+        ~Document()
+        {
+            docs::freelayout(doc);
+            delete[] path;
+            delete[] pendinganchor;
+        }
+
+        void setup(const char *path_, float width_, float scale_)
+        {
+            Target::setup(0, 0);
+            SETSTR(path, path_);
+            width = width_;
+            scale = scale_;
+        }
+
+        static const char *typestr() { return "#Document"; }
+        const char *gettype() const { return typestr(); }
+
+        Clipper *getclipper() const
+        {
+            for(Object *o = parent; o; o = o->parent)
+            {
+                if(o->isclip()) return (Clipper *)o;
+                if(o->istype<Window>()) break;
+            }
+            return NULL;
+        }
+
+        void layout()
+        {
+            Object::layout();
+            float dh = docs::update(doc, path, width, scale);
+            w = max(w, width);
+            h = max(h, dh);
+            if(pendinganchor || pendingscroll >= 0)
+            {
+                float y = pendingscroll;
+                if(pendinganchor) y = docs::anchory(doc, pendinganchor);
+                Clipper *c = getclipper();
+                if(c && y >= 0) c->offsety = y;
+                DELETEA(pendinganchor);
+                pendingscroll = -1;
+            }
+        }
+
+        void buildchildren(uint *contents)
+        {
+            Object::buildchildren(contents);
+            drawhover = hoverlink;
+            hoverlink = -1;
+        }
+
+        void draw(float sx, float sy)
+        {
+            setupdraw(CHANGE_SHADER);
+            float y1 = 0, y2 = h;
+            if(!clipstack.empty())
+            {
+                ClipArea &c = clipstack.last();
+                y1 = max(c.y1 - sy, 0.f);
+                y2 = min(c.y2 - sy, h);
+            }
+            docs::draw(doc, sx, sy, y1, y2, drawhover);
+            Object::draw(sx, sy);
+        }
+
+        void hover(float cx, float cy, bool inside)
+        {
+            hoverlink = docs::hittest(doc, cx, cy);
+        }
+
+        // back and forward: the mouse's side buttons, Alt with the arrows, and Backspace when nothing is being typed
+        bool key(int code, bool isdown)
+        {
+            if(Object::key(code, isdown)) return true;
+            static bool altheld = false; // scripted input doesn't reach SDL's modifier state
+            if(code == SDLK_LALT || code == SDLK_RALT) { altheld = isdown; return false; }
+            int dir = 0;
+            if(code == -6) dir = -1;
+            else if(code == -7) dir = 1;
+            else if((code == SDLK_LEFT || code == SDLK_RIGHT) && (altheld || getmodstate()&KMOD_ALT)) dir = code == SDLK_LEFT ? -1 : 1;
+            else if(code == SDLK_BACKSPACE && !inputsteal && !textfocus) dir = -1;
+            if(!dir) return false;
+            if(isdown) navkey = dir;
+            return true;
+        }
+    };
+
+    // the docs aren't for map scripts, so these aren't IDF_SAFE
+    ICOMMAND(0, uidocument, "sffe", (char *path, float *width, float *scale, uint *children),
+        BUILD(Document, o, o->setup(path, *width*uiscale, (*scale > 0 ? *scale : 1)*uiscale*uitextscale), children));
+
+    #define UIDOCCMD(vname, valtype, args, body) \
+        ICOMMAND(0, uidocument##vname, valtype, args, { \
+            if(buildparent && buildparent->istype<Document>()) \
+            { \
+                Document *o = (Document *)buildparent; \
+                body; \
+            } \
+        });
+
+    UIDOCCMD(link, "", (), result(o->hoverlink >= 0 ? docs::linkhref(o->doc, o->hoverlink) : ""));
+    UIDOCCMD(found, "", (), intret(docs::found(o->doc) ? 1 : 0));
+    UIDOCCMD(nav, "", (), { intret(o->navkey); o->navkey = 0; });
+    UIDOCCMD(anchor, "s", (char *name), { DELETEA(o->pendinganchor); o->pendinganchor = newstring(name); });
+    UIDOCCMD(scroll, "f", (float *y), o->pendingscroll = max(*y, 0.f)*uiscale);
+    UIDOCCMD(offset, "", (), { Clipper *c = o->getclipper(); floatret(c ? c->offsety/uiscale : 0.f); });
 
     struct ScrollButton : Object
     {
@@ -5231,7 +5808,7 @@ namespace UI
         const char *gettype() const { return typestr(); }
     };
 
-    ICOMMAND(0, uiscrollbutton, "e", (uint *children),
+    ICOMMAND(IDF_SAFE, uiscrollbutton, "e", (uint *children),
         BUILD(ScrollButton, o, o->setup(), children));
 
     struct ScrollBar : Object
@@ -5266,9 +5843,11 @@ namespace UI
 
         virtual void addscroll(Scroller *scroller, float dir) = 0;
 
+        Scroller *getscroller() const { return (Scroller *)findsibling(Scroller::typestr()); }
+
         void addscroll(float dir)
         {
-            Scroller *scroller = (Scroller *)findsibling(Scroller::typestr());
+            Scroller *scroller = getscroller();
             if(scroller && scroller->canscroll()) addscroll(scroller, dir);
         }
 
@@ -5286,14 +5865,14 @@ namespace UI
     {
         if(!canscroll()) return;
         ScrollBar *scrollbar = (ScrollBar *)findsibling(ScrollBar::typestr());
-        if(scrollbar) scrollbar->wheelscroll(-scrollbar->wheelscrolldirection());
+        if(scrollbar && scrollbar->getscroller() == this) scrollbar->wheelscroll(-scrollbar->wheelscrolldirection()); // not another list's bar
     }
 
     void Scroller::scrolldown(float cx, float cy, bool inside)
     {
         if(!canscroll()) return;
         ScrollBar *scrollbar = (ScrollBar *)findsibling(ScrollBar::typestr());
-        if(scrollbar) scrollbar->wheelscroll(scrollbar->wheelscrolldirection());
+        if(scrollbar && scrollbar->getscroller() == this) scrollbar->wheelscroll(scrollbar->wheelscrolldirection()); // not another list's bar
     }
 
     struct ScrollArrow : Object
@@ -5316,7 +5895,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiscrollarrow, "fe", (float *dir, uint *children),
+    ICOMMAND(IDF_SAFE, uiscrollarrow, "fe", (float *dir, uint *children),
         BUILD(ScrollArrow, o, o->setup(*dir), children));
 
     UIARG(ScrollArrow, scrollarrow, speed, "f", float, FVAR_MIN, FVAR_MAX);
@@ -5374,7 +5953,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uihscrollbar, "e", (uint *children),
+    ICOMMAND(IDF_SAFE, uihscrollbar, "e", (uint *children),
         BUILD(HorizontalScrollBar, o, o->setup(), children));
 
     struct VerticalScrollBar : ScrollBar
@@ -5426,7 +6005,7 @@ namespace UI
         int wheelscrolldirection() const { return -1; }
     };
 
-    ICOMMAND(0, uivscrollbar, "e", (uint *children),
+    ICOMMAND(IDF_SAFE, uivscrollbar, "e", (uint *children),
         BUILD(VerticalScrollBar, o, o->setup(), children));
 
     struct SliderButton : Object
@@ -5435,7 +6014,7 @@ namespace UI
         const char *gettype() const { return typestr(); }
     };
 
-    ICOMMAND(0, uisliderbutton, "e", (uint *children),
+    ICOMMAND(IDF_SAFE, uisliderbutton, "e", (uint *children),
         BUILD(SliderButton, o, o->setup(), children));
 
     static double getfval(ident *id, double val = 0)
@@ -5460,12 +6039,13 @@ namespace UI
 
     static void setfval(ident *id, double val, uint *onchange = NULL)
     {
+        scriptscope scope(SCRIPT_UI, window ? window->name : NULL, "on-change");
         switch(id->type)
         {
             case ID_VAR: setvarchecked(id, int(clamp(val, double(INT_MIN), double(INT_MAX)))); break;
             case ID_FVAR: setfvarchecked(id, val); break;
             case ID_SVAR: setsvarchecked(id, numberstr(val)); break;
-            case ID_ALIAS: alias(id->name, numberstr(val)); break;
+            case ID_ALIAS: alias(id->name, numberstr(val), (identflags&IDF_MAP) != 0); break;
             case ID_COMMAND:
             {
                 tagval t;
@@ -5592,7 +6172,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uisliderarrow, "fe", (float *dir, uint *children),
+    ICOMMAND(IDF_SAFE, uisliderarrow, "fe", (float *dir, uint *children),
         BUILD(SliderArrow, o, o->setup(*dir), children));
 
     void Slider::wheelscroll(float step)
@@ -5630,7 +6210,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uihslider, "rfffee", (ident *var, float *vmin, float *vmax, float *vstep, uint *onchange, uint *children),
+    ICOMMAND(IDF_SAFE, uihslider, "rfffee", (ident *var, float *vmin, float *vmax, float *vstep, uint *onchange, uint *children),
         BUILD(HorizontalSlider, o, o->setup(var, *vmin, *vmax, *vstep, onchange), children));
 
     struct VerticalSlider : Slider
@@ -5663,229 +6243,8 @@ namespace UI
         int wheelscrolldirection() const { return -1; }
     };
 
-    ICOMMAND(0, uivslider, "rfffee", (ident *var, float *vmin, float *vmax, float *vstep, uint *onchange, uint *children),
+    ICOMMAND(IDF_SAFE, uivslider, "rfffee", (ident *var, float *vmin, float *vmax, float *vstep, uint *onchange, uint *children),
         BUILD(VerticalSlider, o, o->setup(var, *vmin, *vmax, *vstep, onchange), children));
-
-    struct TextEditor : Colored
-    {
-        float scale, offsetx, offsety;
-        editor *edit;
-        char *keyfilter;
-        bool canfocus, allowlines, wasfocus;
-
-        TextEditor() : edit(NULL), keyfilter(NULL), canfocus(true), allowlines(true) {}
-
-        bool iseditor() const { return true; }
-
-        void setup(const char *name, int length, int height, float scale_ = 1, const char *initval = NULL, int mode = EDITORUSED, const char *keyfilter_ = NULL, bool allowlines_ = true, int limit_ = 0)
-        {
-            Colored::setup(Color(colourwhite));
-            edit = useeditor(name, mode, false, initval);
-            if(initval && edit->mode == EDITORFOCUSED && !isfocus()) edit->clear(initval);
-            edit->active = true;
-            edit->linewrap = length < 0;
-            edit->maxx = edit->linewrap ? -1 : length;
-            edit->maxy = height <= 0 ? 1 : -1;
-            edit->pixelwidth = abs(length)*FONTW;
-            edit->limit = limit_;
-            if(edit->linewrap && edit->maxy == 1) edit->updateheight();
-            else edit->pixelheight = FONTH*max(height, 1);
-            scale = scale_;
-            if(keyfilter_ && *keyfilter_) SETSTR(keyfilter, keyfilter_);
-            else DELETEA(keyfilter);
-            allowlines = allowlines_;
-            wasfocus = false;
-        }
-
-        ~TextEditor()
-        {
-            if(inputsteal == this) inputsteal = NULL;
-            DELETEA(keyfilter);
-        }
-
-        void prepare()
-        {
-            if(!inputsteal && isfocus())
-                inputsteal = this;
-            else if(wasfocus)
-            {
-                wasfocus = false;
-                if(!textfocus)
-                {
-                    ::textinput(false, TI_UI);
-                    ::keyrepeat(false, KR_UI);
-                }
-            }
-
-            Object::prepare();
-        }
-
-        void setfocus()
-        {
-            if(isfocus()) return;
-            textfocus = edit;
-            wasfocus = true;
-            ::textinput(true, TI_UI);
-            ::keyrepeat(true, KR_UI);
-        }
-
-        void setfocusable(bool focusable) { canfocus = focusable; }
-
-        void clearfocus(bool force = false)
-        {
-            if(!isfocus()) return;
-            textfocus = NULL;
-            wasfocus = false;
-            ::textinput(false, TI_UI);
-            ::keyrepeat(false, KR_UI);
-        }
-
-        bool isfocus() const { return edit && textfocus == edit; }
-
-        static const char *typestr() { return "#TextEditor"; }
-        const char *gettype() const { return typestr(); }
-
-        bool target(float cx, float cy)
-        {
-            return true;
-        }
-
-        float drawscale() const { return scale / FONTH; }
-
-        void draw(float sx, float sy)
-        {
-            setupdraw(CHANGE_SHADER);
-
-            edit->rendered = true;
-
-            float k = drawscale();
-            pushhudtranslate(sx, sy, k);
-
-            textshader = hudtextshader;
-            edit->draw(FONTW/2, 0, colors[0].val.tohexcolor(), colors[0].val.a, isfocus());
-            textshader = NULL;
-
-            pophudmatrix();
-
-            Object::draw(sx, sy);
-        }
-
-        void layout()
-        {
-            Object::layout();
-
-            float k = drawscale();
-            w = max(w, (edit->pixelwidth + FONTW)*k);
-            h = max(h, edit->pixelheight*k);
-        }
-
-        virtual void resetmark(float cx, float cy)
-        {
-            edit->mark(false);
-            offsetx = cx;
-            offsety = cy;
-        }
-
-        void press(float cx, float cy, bool inside)
-        {
-            if(!canfocus) return;
-
-            setfocus();
-            resetmark(cx, cy);
-        }
-
-        void release(float cx, float cy, bool inside)
-        {
-            if(isfocus() && !inside) cancel();
-        }
-
-        void hold(float cx, float cy, bool inside)
-        {
-            if(isfocus())
-            {
-                float k = drawscale();
-                bool dragged = max(fabs(cx - offsetx), fabs(cy - offsety)) > (FONTH/8.0f)*k;
-                edit->hit(int(floor(cx/k - FONTW/2)), int(floor(cy/k)), dragged);
-            }
-        }
-
-        void scrollup(float cx, float cy, bool inside)
-        {
-            edit->scrollup();
-        }
-
-        void scrolldown(float cx, float cy, bool inside)
-        {
-            edit->scrolldown();
-        }
-
-        virtual void cancel()
-        {
-            clearfocus();
-        }
-
-        virtual void commit()
-        {
-            clearfocus();
-        }
-
-        void escrelease(float cx, float cy, bool inside)
-        {
-            cancel();
-        }
-
-        bool key(int code, bool isdown)
-        {
-            if(Object::key(code, isdown)) return true;
-            if(!isfocus()) return false;
-            switch(code)
-            {
-                case SDLK_ESCAPE:
-                    if(!isdown) cancel();
-                    return true;
-                case SDLK_RETURN:
-                case SDLK_TAB:
-                    if(edit->maxy != 1 && allowlines) break;
-                    // fall-through
-                case SDLK_KP_ENTER:
-                    if(isdown) commit();
-                    return true;
-            }
-            if(isdown) edit->key(code);
-            return true;
-        }
-
-        virtual bool allowtextinput() const { return true; }
-
-        bool textinput(const char *str, int len)
-        {
-            if(Object::textinput(str, len)) return true;
-            if(!isfocus() || !allowtextinput()) return false;
-            if(!keyfilter) edit->input(str, len);
-            else while(len > 0)
-            {
-                int accept = min(len, (int)strspn(str, keyfilter));
-                if(accept > 0) edit->input(str, accept);
-                str += accept + 1;
-                len -= accept + 1;
-                if(len <= 0) break;
-                int reject = (int)strcspn(str, keyfilter);
-                str += reject;
-                str -= reject;
-            }
-            return true;
-        }
-
-        int count() const { return isfocus() && edit ? edit->len : -1; }
-    };
-
-    ICOMMAND(0, uitexteditor, "siifsies", (char *name, int *length, int *height, float *scale, char *initval, int *mode, uint *children, char *keyfilter),
-        BUILD(TextEditor, o, o->setup(name, *length, *height, (*scale <= 0 ? 1 : *scale)*uiscale * uitextscale, initval, *mode <= 0 ? EDITORFOREVER : *mode, keyfilter), children));
-
-    UICMDT(TextEditor, editor, isfocus, "", (), intret(o->isfocus()));
-    UICMDT(TextEditor, editor, setfocus, "", (), o->setfocus());
-    UICMDT(TextEditor, editor, setfocusable, "i", (int *focusable), o->setfocusable(*focusable));
-    UICMDT(TextEditor, editor, getcount, "", (), intret(o->count()));
 
     static const char *getsval(ident *id, bool &shouldfree, const char *val = "")
     {
@@ -5902,12 +6261,13 @@ namespace UI
 
     static void setsval(ident *id, const char *val, uint *onchange = NULL)
     {
+        scriptscope scope(SCRIPT_UI, window ? window->name : NULL, "on-change");
         switch(id->type)
         {
             case ID_VAR: setvarchecked(id, parseint(val)); break;
             case ID_FVAR: setfvarchecked(id, parsefloat(val)); break;
             case ID_SVAR: setsvarchecked(id, val); break;
-            case ID_ALIAS: alias(id->name, val); break;
+            case ID_ALIAS: alias(id->name, val, (identflags&IDF_MAP) != 0); break;
             case ID_COMMAND:
             {
                 tagval t;
@@ -5919,56 +6279,655 @@ namespace UI
         if(onchange && (*onchange&CODE_OP_MASK) != CODE_EXIT) execute(onchange);
     }
 
-    struct Field : TextEditor
+    static bool validsval(ident *id, const char *val)
+    {   // a number variable only takes a whole number, anything else is put back
+        if(id->type != ID_VAR && id->type != ID_FVAR) return true;
+        while(iscubespace(*val)) val++;
+        if(!*val) return false;
+        char *end = NULL;
+        if(id->type == ID_VAR) strtol(val, &end, 0);
+        else strtod(val, &end);
+        if(end == val) return false;
+        while(iscubespace(*end)) end++;
+        return !*end;
+    }
+
+    #define TEXTFIELD_FLAGS (TEXT_NO_INDENT|TEXT_NO_PARSE)
+    #define TEXTFIELD_DOUBLECLICK 400 // most milliseconds between the clicks of a double or triple click
+
+    VAR(IDF_PERSIST, uitextcaretblink, 0, 500, VAR_MAX); // how long the text caret stays on and off, 0 = solid
+
+    static bool textfieldpressed = false;
+    static int textbuildframe = 0;
+    static vector<TextField *> textpending;
+
+    // a box the player types text into, bound to a variable: it holds the keyboard once clicked until the text is
+    // confirmed or cancelled, whatever the mouse does, and an enclosing uiclip or uiscroll follows its caret
+    struct TextField : Colored
     {
+        enum { FLAG_MASKED = 1<<0, FLAG_TABS = 1<<1, FLAG_NOWRAP = 1<<2, FLAG_NOLINES = 1<<3 };
+        enum { ENDED_NONE = 0, ENDED_RETURN, ENDED_ESCAPE, ENDED_AWAY }; // how the field last let go of the keyboard
+
+        TextBuffer ownbuf, &buf; // the console's field edits the console's buffer, every other its own
         ident *id;
-        bool changed;
+        uint *onchange;
+        char *origval;
+        font *fieldfont;
+        float fieldtextscale, scale, minw, minh, k, pad, wrapw, textw, texth, goalx;
+        float rectx, recty, recth;
+        int flags, stype, lastbuild, clicks, lastclick, lastclickpos, caretmillis, revision, followed, pendingrows, endingby, ended, endedframe;
+        bool area, multiline, immediate, canfocus, edited, pending, dragging, mapdef, pendingextend;
+        Color selcolour, caretcolour;
+        vector<char> display;
 
-        Field() : id(NULL), changed(false) {}
+        TextField(TextBuffer *external = NULL) : buf(external ? *external : ownbuf), id(NULL), onchange(NULL), origval(NULL), fieldfont(NULL), fieldtextscale(1), scale(1), minw(0), minh(0), k(1), pad(0), wrapw(0), textw(0), texth(0), goalx(-1),
+            rectx(-1), recty(-1), recth(-1), flags(0), stype(-1), lastbuild(-1), clicks(0), lastclick(0), lastclickpos(-1), caretmillis(0), revision(0), followed(0), pendingrows(0), endingby(ENDED_NONE), ended(ENDED_NONE), endedframe(-1),
+            area(false), multiline(false), immediate(false), canfocus(true), edited(false), pending(false), dragging(false), mapdef(false), pendingextend(false),
+            selcolour(0x4040C0), caretcolour(colourwhite) {}
 
-        void setup(ident *id_, int length, uint *onchange, float scale = 1, const char *keyfilter_ = NULL, bool immediate = false, int height = 0, int limit = 0)
+        ~TextField()
         {
-            if(isfocus() && immediate && edit && id == id_)
-            {
-                bool shouldfree = false;
-                const char *curval = getsval(id, shouldfree);
-                if(strcmp(edit->lines[0].text, curval)) changed = true;
-                if(shouldfree) delete[] curval;
+            if(isfocus()) clearfocus();
+            textpending.removeobj(this);
+            freecode(onchange);
+            DELETEA(origval);
+        }
+
+        static const char *typestr() { return "#TextField"; }
+        const char *gettype() const { return typestr(); }
+        bool istextfield() const { return true; }
+        bool isfocus() const { return textfocus == this; }
+        virtual bool holdsfocus() const { return false; } // keeps the keyboard however it is asked to let go
+
+        void setup(ident *id_, float minw_, float minh_, uint *onchange_, float scale_, bool immediate_, const char *filter, int limit, int flags_, bool area_)
+        {
+            Colored::setup(Color(colourwhite));
+            if(id && id != id_)
+            {   // the same element bound to another variable, as happens when a list is rebuilt
+                if(isfocus()) clearfocus();
+                pending = false;
+                textpending.removeobj(this);
             }
-            if(changed)
+            id = id_;
+            keepcode(onchange_);
+            freecode(onchange);
+            onchange = onchange_;
+            minw = minw_;
+            minh = minh_;
+            scale = scale_;
+            immediate = immediate_;
+            flags = flags_;
+            area = area_;
+            multiline = area && !(flags&FLAG_NOLINES); // a text area can also be one line wrapped across rows
+            stype = surfacetype;
+            mapdef = buildingmap();
+            lastbuild = textbuildframe;
+            buf.setup(multiline, limit, filter);
+            if(pending) writeback();
+            if(!isfocus() || !edited) sync();
+        }
+
+        void sync()
+        {
+            if(!id) return;
+            bool shouldfree = false;
+            const char *val = getsval(id, shouldfree);
+            if(!buf.equals(val))
             {
-                if(id == id_) setsval(id, edit->lines[0].text, onchange);
-                changed = false;
+                buf.set(val);
+                if(!isfocus()) buf.setcaret(buf.length());
+                bump();
+            }
+            if(shouldfree) delete[] val;
+        }
+
+        void writeback()
+        {
+            pending = false;
+            textpending.removeobj(this);
+            if(!id) return;
+            if(!validsval(id, buf.str()))
+            {
+                if(!isfocus()) sync();
+                return;
             }
             bool shouldfree = false;
-            const char *initval = id != id_ || !isfocus() ? getsval(id_, shouldfree) : NULL;
-            TextEditor::setup(id_->name, length, height, scale, initval, EDITORFOCUSED, keyfilter_, false, limit);
-            if(shouldfree) delete[] initval;
-            id = id_;
-            edit->linewrapmark = false;
+            const char *val = getsval(id, shouldfree);
+            bool same = buf.equals(val);
+            if(shouldfree) delete[] val;
+            if(same) return;
+            DOMAP(mapdef, setsval(id, buf.str(), onchange));
         }
 
-        static const char *typestr() { return "#Field"; }
-        const char *gettype() const { return typestr(); }
-
-        void commit()
+        void queuewrite()
         {
-            TextEditor::commit();
-            changed = true;
+            if(pending) return;
+            pending = true;
+            textpending.add(this);
         }
 
-        void cancel()
+        void bump()
         {
-            TextEditor::cancel();
-            changed = false;
+            revision++;
+            caretmillis = uitotalmillis;
         }
+
+        void changed()
+        {
+            edited = true;
+            goalx = -1;
+            bump();
+            if(immediate) queuewrite();
+        }
+
+        void moved()
+        {
+            goalx = -1;
+            bump();
+        }
+
+        void setfocus()
+        {
+            if(isfocus() || (textfocus && textfocus->holdsfocus())) return;
+            if(textfocus) textfocus->commit();
+            textfocus = this;
+            edited = dragging = false;
+            pendingrows = 0;
+            buf.clearhistory();
+            SETSTR(origval, buf.str());
+            rectx = recty = recth = -1;
+            ::textinput(true, TI_UI);
+            ::keyrepeat(true, KR_UI);
+            moved();
+        }
+
+        void clearfocus()
+        {
+            if(!isfocus()) return;
+            textfocus = NULL;
+            dragging = false;
+            ended = endingby != ENDED_NONE ? endingby : ENDED_AWAY;
+            endingby = ENDED_NONE;
+            endedframe = textbuildframe;
+            buf.setcaret(buf.caret);
+            if(!area)
+            {   // show a line from its start again once it's done with
+                Clipper *c = getclipper();
+                if(c && c->sizew) c->offsetx = 0;
+            }
+            ::textinput(false, TI_UI);
+            ::keyrepeat(false, KR_UI);
+        }
+
+        void setfocusable(bool focusable) { canfocus = focusable; }
+
+        virtual void commit()
+        {
+            if(!isfocus()) return;
+            clearfocus();
+            queuewrite();
+        }
+
+        virtual void cancel()
+        {
+            if(!isfocus()) return;
+            clearfocus();
+            if(origval) buf.set(origval);
+            queuewrite(); // an immediate field has written as it went
+        }
+
+        const char *shown()
+        {
+            int len = buf.length();
+            bool masked = (flags&FLAG_MASKED) != 0, trailing = multiline && len > 0 && buf.str()[len-1] == '\n';
+            if(!masked && !trailing) return buf.str();
+            display.setsize(0);
+            if(masked) loopi(len) display.add('*');
+            else display.put(buf.str(), len);
+            if(trailing) display.add(' '); // the text renderer only starts the last line once something is on it
+            display.add('\0');
+            return display.getbuf();
+        }
+
+        struct fontscope
+        {
+            float oldscale;
+            bool pushed;
+
+            fontscope(TextField *f) : oldscale(curtextscale), pushed(f->fieldfont && pushfont(f->fieldfont)) { if(f->fieldfont) curtextscale = f->fieldtextscale; }
+            ~fontscope()
+            {
+                if(pushed) popfont();
+                curtextscale = oldscale;
+            }
+        };
+
+        int indexat(float fx, float fy)
+        {   // the caret position nearest a point, in font units
+            const char *str = shown();
+            int len = buf.length(), pos = text_visible(str, fx, fy, wrapw, TEXTFIELD_FLAGS, 1);
+            if(pos < len)
+            {
+                float x1, y1, x2, y2;
+                text_posf(str, pos, x1, y1, wrapw, TEXTFIELD_FLAGS, 1);
+                text_posf(str, pos+1, x2, y2, wrapw, TEXTFIELD_FLAGS, 1);
+                if(y1 == y2 && fx > (x1 + x2)*0.5f) pos++;
+            }
+            return clamp(pos, 0, len);
+        }
+
+        int hit(float cx, float cy)
+        {
+            fontscope fs(this);
+            return indexat(cx/k - pad, cy/k);
+        }
+
+        void caretpos(float &cx, float &cy)
+        {
+            text_posf(shown(), buf.caret, cx, cy, wrapw, TEXTFIELD_FLAGS, 1);
+        }
+
+        Clipper *getclipper() const
+        {
+            for(Object *o = parent; o; o = o->parent)
+            {
+                if(o->isclip()) return (Clipper *)o;
+                if(o->istype<Window>()) break;
+            }
+            return NULL;
+        }
+
+        void verticalmove()
+        {   // up and down go by the rows as they are drawn, so wrapped lines are stepped through
+            int rows = pendingrows;
+            pendingrows = 0;
+            float cx, cy;
+            caretpos(cx, cy);
+            if(goalx < 0) goalx = cx;
+            float ty = cy + rows*FONTH;
+            int pos;
+            if(ty < 0) pos = 0;
+            else if(ty >= texth) pos = buf.length();
+            else pos = indexat(goalx, ty + FONTH*0.5f);
+            buf.setcaret(pos, pendingextend);
+            bump();
+        }
+
+        void followcaret()
+        {   // nudge the enclosing clipper just enough to keep the caret in view
+            Clipper *c = getclipper();
+            if(!c || c->inverted) return;
+            float ox = 0, oy = 0;
+            for(Object *o = this; o && o != c; o = o->parent)
+            {
+                ox += o->lastx;
+                oy += o->lasty;
+            }
+            float cx, cy;
+            caretpos(cx, cy);
+            cx = ox + (cx + pad)*k;
+            cy = oy + cy*k;
+            float rowh = FONTH*k, margin = min(FONTW*2*k, c->lastw*0.25f);
+            if(c->sizeh || c->forced)
+            {
+                if(cy < c->offsety) c->offsety = max(cy, 0.f);
+                else if(cy + rowh > c->offsety + c->lasth) c->offsety = cy + rowh - c->lasth;
+            }
+            if(c->sizew || c->forced)
+            {
+                if(cx - margin < c->offsetx) c->offsetx = max(cx - margin, 0.f);
+                else if(cx + margin > c->offsetx + c->lastw) c->offsetx = cx + margin - c->lastw;
+            }
+        }
+
+        int visiblerows()
+        {
+            Clipper *c = getclipper();
+            float rowh = FONTH*k;
+            return c && rowh > 0 ? max(int(c->lasth/rowh) - 1, 1) : 1;
+        }
+
+        void layout()
+        {
+            Object::layout();
+
+            fieldfont = curfont;
+            fieldtextscale = curtextscale;
+            k = scale/FONTH;
+            pad = FONTW/2;
+            wrapw = area && !(flags&FLAG_NOWRAP) ? max(max(minw, lastw)/k - pad*2, FONTW) : 0;
+            text_boundsf(shown(), textw, texth, 0, 0, wrapw, TEXTFIELD_FLAGS, 1);
+            texth = max(texth, FONTH);
+
+            if(isfocus())
+            {
+                if(pendingrows) verticalmove();
+                if(followed != revision)
+                {
+                    followed = revision;
+                    followcaret();
+                }
+            }
+
+            w = max(w, max(minw, wrapw > 0 ? 0.f : (textw + pad*2)*k));
+            h = max(h, max(minh, texth*k));
+        }
+
+        void drawrect(float x1, float y1, float x2, float y2)
+        {
+            gle::attribf(x1, y1);
+            gle::attribf(x2, y1);
+            gle::attribf(x2, y2);
+            gle::attribf(x1, y2);
+        }
+
+        void drawselection(const char *str)
+        {
+            float x1, y1, x2, y2;
+            text_posf(str, buf.selstart(), x1, y1, wrapw, TEXTFIELD_FLAGS, 1);
+            text_posf(str, buf.selend(), x2, y2, wrapw, TEXTFIELD_FLAGS, 1);
+            float right = max(textw, wrapw), rowh = FONTH;
+            Shader *oldshader = Shader::lastshader;
+            hudnotextureshader->set();
+            gle::colorf(selcolour.val.r/255.f, selcolour.val.g/255.f, selcolour.val.b/255.f, selcolour.val.a/255.f * colors[0].val.a/255.f);
+            gle::defvertex(2);
+            gle::begin(GL_QUADS);
+            if(y1 == y2) drawrect(pad + x1, y1, pad + x2, y1 + rowh);
+            else
+            {
+                drawrect(pad + x1, y1, pad + max(right, x1), y1 + rowh);
+                if(y2 > y1 + rowh) drawrect(pad, y1 + rowh, pad + right, y2);
+                drawrect(pad, y2, pad + x2, y2 + rowh);
+            }
+            gle::end();
+            (oldshader ? oldshader : hudshader)->set();
+        }
+
+        void drawcaret(const char *str)
+        {
+            if(uitextcaretblink && ((uitotalmillis - caretmillis)/uitextcaretblink)%2) return;
+            float cx, cy;
+            text_posf(str, buf.caret, cx, cy, wrapw, TEXTFIELD_FLAGS, 1);
+            float cw = max(FONTH/16, 1/(k*hudh));
+            Shader *oldshader = Shader::lastshader;
+            hudnotextureshader->set();
+            gle::colorf(caretcolour.val.r/255.f, caretcolour.val.g/255.f, caretcolour.val.b/255.f, caretcolour.val.a/255.f * colors[0].val.a/255.f);
+            gle::defvertex(2);
+            gle::begin(GL_QUADS);
+            drawrect(pad + cx - cw*0.5f, cy, pad + cx + cw*0.5f, cy + FONTH);
+            gle::end();
+            (oldshader ? oldshader : hudshader)->set();
+        }
+
+        void settextrect(float sx, float sy)
+        {   // where the OS puts its input window, such as an on-screen keyboard
+            if(stype != SURFACE_FOREGROUND && stype != SURFACE_BACKGROUND) return;
+            float cx, cy;
+            caretpos(cx, cy);
+            float aspect = hudw/float(hudh), x = (sx + (pad + cx)*k)/aspect*screenw, y = (sy + cy*k)*screenh, ch = FONTH*k*screenh;
+            if(x == rectx && y == recty && ch == recth) return;
+            rectx = x;
+            recty = y;
+            recth = ch;
+            SDL_Rect r = { int(x), int(y), 1, max(int(ch), 1) };
+            SDL_SetTextInputRect(&r);
+        }
+
+        void draw(float sx, float sy)
+        {
+            setupdraw(CHANGE_SHADER);
+
+            pushhudtranslate(sx, sy, k);
+
+            const char *str = shown();
+            bool focus = isfocus();
+            if(focus && buf.hasselection()) drawselection(str);
+
+            textshader = hudtextshader;
+            draw_text(str, pad, 0, colors[0].val.r, colors[0].val.g, colors[0].val.b, colors[0].val.a, TEXTFIELD_FLAGS, -1, wrapw, 1);
+            textshader = NULL;
+
+            if(focus) drawcaret(str);
+
+            pophudmatrix();
+
+            if(focus) settextrect(sx, sy);
+
+            Object::draw(sx, sy);
+        }
+
+        bool target(float cx, float cy) { return true; }
+
+        void press(float cx, float cy, bool inside)
+        {
+            if(!canfocus && !isfocus()) return;
+            textfieldpressed = true;
+            if(textfocus && textfocus != this && textfocus->holdsfocus()) return;
+            int pos = hit(cx, cy);
+            if(uitotalmillis - lastclick <= TEXTFIELD_DOUBLECLICK && abs(pos - lastclickpos) <= 1) clicks = clicks%3 + 1;
+            else clicks = 1;
+            lastclick = uitotalmillis;
+            lastclickpos = pos;
+            bool wasfocus = isfocus();
+            setfocus();
+            if(wasfocus && clicks == 1 && getmodstate()&MOD_SHIFTS) buf.setcaret(pos, true);
+            else switch(clicks)
+            {
+                case 2: buf.selectword(pos); break;
+                case 3: buf.selectline(pos); break;
+                default: buf.setcaret(pos); break;
+            }
+            dragging = clicks == 1;
+            moved();
+        }
+
+        void hold(float cx, float cy, bool inside)
+        {
+            if(!dragging || !isfocus()) return;
+            int pos = hit(cx, cy);
+            if(pos == buf.caret) return;
+            buf.setcaret(pos, true);
+            moved();
+        }
+
+        void release(float cx, float cy, bool inside)
+        {
+            dragging = false;
+        }
+
+        void copy(bool cut)
+        {
+            if(!buf.hasselection() || flags&FLAG_MASKED) return;
+            vector<char> sel;
+            buf.getselection(sel);
+            uchar *utf = new uchar[sel.length()*4 + 1];
+            size_t len = encodeutf8(utf, sel.length()*4, (const uchar *)sel.getbuf(), sel.length());
+            utf[len] = '\0';
+            SDL_SetClipboardText((const char *)utf);
+            delete[] utf;
+            if(cut && buf.erase(TextBuffer::EDIT_BACK, false, uitotalmillis)) changed();
+        }
+
+        void paste()
+        {
+            char *str = pastetext();
+            if(!str) return;
+            if(buf.insert(str, -1, TextBuffer::EDIT_OTHER, uitotalmillis)) changed();
+            delete[] str;
+        }
+
+        void tabto(int dir)
+        {   // Tab confirms and moves to the next text field in the window
+            Object *win = parent;
+            while(win && !win->istype<Window>()) win = win->parent;
+            static vector<TextField *> fields;
+            fields.setsize(0);
+            if(win) collectfields(win, fields);
+            int idx = fields.find(this);
+            commit();
+            if(fields.length() < 2 || idx < 0) return;
+            TextField *next = fields[(idx + dir + fields.length())%fields.length()];
+            next->setfocus();
+            next->buf.selectall();
+        }
+
+        static void collectfields(Object *o, vector<TextField *> &fields)
+        {
+            loopv(o->children)
+            {
+                Object *c = o->children[i];
+                if(c->istype<TextField>())
+                {
+                    TextField *f = (TextField *)c;
+                    if(f->canfocus && f->lastbuild == textbuildframe) fields.add(f);
+                }
+                collectfields(c, fields);
+            }
+        }
+
+        virtual bool handlekey(int code, bool isdown)
+        {
+            if(code < 0) return false; // mouse buttons go through the usual state handling
+            if(!isdown) return true;
+            int mods = getmodstate(), millis = uitotalmillis;
+            bool shift = (mods&MOD_SHIFTS) != 0, cmd = (mods&MOD_KEYS) != 0, skip = (mods&SKIP_KEYS) != 0;
+            switch(code)
+            {
+                case SDLK_ESCAPE:
+                    endingby = ENDED_ESCAPE;
+                    if(multiline) commit();
+                    else cancel();
+                    endingby = ENDED_NONE;
+                    break;
+                case SDLK_KP_ENTER: endingby = ENDED_RETURN; commit(); endingby = ENDED_NONE; break;
+                case SDLK_RETURN:
+                    if(multiline && !cmd) { if(buf.insert("\n", 1, TextBuffer::EDIT_OTHER, millis)) changed(); }
+                    else { endingby = ENDED_RETURN; commit(); endingby = ENDED_NONE; }
+                    break;
+                case SDLK_TAB:
+                    if(multiline && flags&FLAG_TABS) { if(shift ? buf.unindent(millis) : buf.indent(millis)) changed(); }
+                    else tabto(shift ? -1 : 1);
+                    break;
+                case SDLK_LEFT: case SDLK_RIGHT:
+                    buf.move(skip ? TextBuffer::MOVE_WORD : TextBuffer::MOVE_CHAR, code == SDLK_LEFT ? -1 : 1, shift);
+                    moved();
+                    break;
+                case SDLK_UP: case SDLK_DOWN: case SDLK_PAGEUP: case SDLK_PAGEDOWN:
+                {
+                    int dir = code == SDLK_UP || code == SDLK_PAGEUP ? -1 : 1;
+                    if(!area)
+                    {
+                        buf.move(TextBuffer::MOVE_ALL, dir, shift);
+                        moved();
+                        break;
+                    }
+                    if(code == SDLK_PAGEUP || code == SDLK_PAGEDOWN) { fontscope fs(this); dir *= visiblerows(); }
+                    pendingrows += dir;
+                    pendingextend = shift;
+                    break;
+                }
+                case SDLK_HOME: case SDLK_END:
+                    buf.move(cmd ? TextBuffer::MOVE_ALL : TextBuffer::MOVE_LINE, code == SDLK_HOME ? -1 : 1, shift);
+                    moved();
+                    break;
+                case SDLK_BACKSPACE: case SDLK_DELETE:
+                    if(buf.erase(code == SDLK_BACKSPACE ? TextBuffer::EDIT_BACK : TextBuffer::EDIT_DELETE, skip, millis)) changed();
+                    break;
+                case SDLK_a: if(cmd) { buf.selectall(); moved(); } break;
+                case SDLK_c: if(cmd) copy(false); break;
+                case SDLK_x: if(cmd) copy(true); break;
+                case SDLK_v: if(cmd) paste(); break;
+                case SDLK_z: if(cmd && (shift ? buf.redo() : buf.undo())) changed(); break;
+                case SDLK_y: if(cmd && buf.redo()) changed(); break;
+            }
+            return true;
+        }
+
+        virtual bool handletext(const char *str, int len)
+        {
+            if(buf.insert(str, len, TextBuffer::EDIT_TYPE, uitotalmillis)) changed();
+            return true;
+        }
+
+        int count() const { return isfocus() ? buf.length() : -1; }
+
+        // how the field let go of the keyboard, given only in the build after it did
+        int endedhow() const { return endedframe >= 0 && endedframe == textbuildframe - 1 ? ended : ENDED_NONE; }
     };
 
-    ICOMMAND(0, uifield, "riefies", (ident *var, int *length, uint *onchange, float *scale, int *immediate, uint *children, char *keyfilter),
-        BUILD(Field, o, o->setup(var, *length, onchange, (*scale <= 0 ? 1 : *scale)*uiscale * uitextscale, keyfilter, *immediate!=0), children));
+    ICOMMAND(IDF_SAFE, uitextfield, "rfefiesii", (ident *var, float *minw, uint *onchange, float *scale, int *immediate, uint *children, char *keyfilter, int *limit, int *flags),
+        BUILD(TextField, o, o->setup(var, *minw*uiscale, 0, onchange, (*scale <= 0 ? 1 : *scale)*uiscale*uitextscale, *immediate != 0, keyfilter, *limit, *flags, false), children));
 
-    ICOMMAND(0, uimlfield, "riiiefies", (ident *var, int *length, int *height, int *limit, uint *onchange, float *scale, int *immediate, uint *children, char *keyfilter),
-        BUILD(Field, o, o->setup(var, *length, onchange, (*scale <= 0 ? 1 : *scale)*uiscale * uitextscale, keyfilter, *immediate!=0, *height, *limit), children));
+    ICOMMAND(IDF_SAFE, uitextarea, "rffiefiesi", (ident *var, float *minw, float *minh, int *limit, uint *onchange, float *scale, int *immediate, uint *children, char *keyfilter, int *flags),
+        BUILD(TextField, o, o->setup(var, *minw*uiscale, *minh*uiscale, onchange, (*scale <= 0 ? 1 : *scale)*uiscale*uitextscale, *immediate != 0, keyfilter, *limit, *flags, true), children));
+
+    // the Console's line: a text field over the console's own buffer, which holds the keyboard while the console is open
+    struct ConsoleField : TextField
+    {
+        int seenrevision;
+
+        ConsoleField() : TextField(&consoleline), seenrevision(-1) {}
+
+        static const char *typestr() { return "#ConsoleField"; }
+        const char *gettype() const { return typestr(); }
+
+        void setup(float minw_, float scale_)
+        {
+            TextField::setup(NULL, minw_, 0, NULL, scale_, false, NULL, 0, FLAG_NOLINES, true);
+            canfocus = consolemillis > 0; // not while it's closing, or the keyboard would go to a line nobody runs
+            if(!canfocus && isfocus()) clearfocus();
+            if(seenrevision != consolerevision)
+            {   // the console replaced the line, such as from the history
+                seenrevision = consolerevision;
+                moved();
+            }
+            if(consolemillis > 0 && !isfocus()) setfocus();
+        }
+
+        bool holdsfocus() const { return consolemillis > 0; }
+        void commit() { if(!holdsfocus()) clearfocus(); }
+        void cancel() { if(!holdsfocus()) clearfocus(); }
+    };
+
+    ICOMMAND(0, uiconsolefield, "ffe", (float *minw, float *scale, uint *children),
+        BUILD(ConsoleField, o, o->setup(*minw*uiscale, (*scale <= 0 ? 1 : *scale)*uiscale*uitextscale), children));
+
+    static inline bool consolefocused() { return textfocus && textfocus->istype<ConsoleField>(); }
+
+    // opening the console confirms any other text field, closing it lets the keyboard go
+    void consolefocus(bool on)
+    {
+        if(on) { if(textfocus && !consolefocused()) textfocus->commit(); }
+        else if(consolefocused()) textfocus->clearfocus();
+    }
+
+    void consolekey(int code, bool isdown)
+    {
+        if(consolefocused()) textfocus->handlekey(code, isdown);
+    }
+
+    UICMDT(TextField, textfield, isfocus, "", (), intret(o->isfocus()));
+    UICMDT(TextField, textfield, setfocus, "", (), o->setfocus());
+    UICMDT(TextField, textfield, setfocusable, "i", (int *focusable), o->setfocusable(*focusable != 0));
+    UICMDT(TextField, textfield, getcount, "", (), intret(o->count()));
+    UICMDT(TextField, textfield, ended, "", (), intret(o->endedhow()));
+    UICMDT(TextField, textfield, selectall, "", (), { if(o->isfocus()) { o->buf.selectall(); o->moved(); } });
+    UICMDT(TextField, textfield, selcolour, "i", (int *c), o->selcolour = Color(*c));
+    UICMDT(TextField, textfield, caretcolour, "i", (int *c), o->caretcolour = Color(*c));
+
+    static int textfocussurface() { return textfocus ? textfocus->stype : -1; }
+
+    // after building: a focused field that wasn't built this time has lost its window, and writes are flushed for fields not built
+    static void checktextfields()
+    {
+        if(textfocus && textfocus->lastbuild != textbuildframe) textfocus->commit();
+        loopvrev(textpending)
+        {
+            if(!textpending.inrange(i)) continue;
+            TextField *f = textpending[i];
+            if(f->lastbuild != textbuildframe) f->writeback();
+        }
+    }
 
     struct KeyCatcher : Target
     {
@@ -6056,14 +7015,15 @@ namespace UI
     };
 
     KeyCatcher *KeyCatcher::focus = NULL;
-    ICOMMAND(0, uikeycatcher, "rffee", (ident *var, float *minw, float *minh, uint *onkey,
+    ICOMMAND(IDF_SAFE, uikeycatcher, "rffee", (ident *var, float *minw, float *minh, uint *onkey,
         uint *children),
         BUILD(KeyCatcher, o, o->setup(var, *minw, *minh, onkey), children));
 
     UICMDT(KeyCatcher, keycatcher, isfocus, "", (), intret(o->isfocus()));
     UICMDT(KeyCatcher, keycatcher, setfocus, "", (), o->setfocus());
 
-    struct KeyField : Field
+    // a text field that takes the names of the keys pressed instead of typing
+    struct KeyField : TextField
     {
         enum { MODE_MULTI = 0, MODE_COMBO };
 
@@ -6072,79 +7032,71 @@ namespace UI
 
         int fieldmode;
 
-        void setup(ident *id_, int length, uint *onchange, float scale = 1,
-            const char *keyfilter_ = NULL, bool immediate = false, int mode = MODE_MULTI)
+        KeyField() : fieldmode(MODE_MULTI) {}
+
+        void setup(ident *id_, float minw_, uint *onchange_, float scale_, int mode)
         {
-            Field::setup(id_, length, onchange, scale, keyfilter_, immediate);
+            TextField::setup(id_, minw_, 0, onchange_, scale_, false, NULL, 0, 0, false);
             fieldmode = mode;
         }
 
-        void resetmark(float cx, float cy)
+        void press(float cx, float cy, bool inside)
         {
-            edit->clear();
-            Field::resetmark(cx, cy);
+            if(!canfocus && !isfocus()) return;
+            textfieldpressed = true;
+            if(isfocus()) return;
+            setfocus();
+            buf.set("");
+            changed();
         }
+
+        void hold(float cx, float cy, bool inside) {}
 
         void insertkey(int code)
         {
-            bool ctrl = false, shift = false, alt = false;
-
-            ctrl = code == SDLK_LCTRL || code == SDLK_RCTRL;
-            alt = code == SDLK_LALT || code == SDLK_RALT;
-            shift = code == SDLK_LSHIFT || code == SDLK_RSHIFT;
-
-            // Do not insert the modifiers themselves
-            if(fieldmode == MODE_COMBO && (ctrl || shift || alt))
-                return;
+            int mods = getmodstate();
+            bool modifier = code == SDLK_LCTRL || code == SDLK_RCTRL || code == SDLK_LALT || code == SDLK_RALT || code == SDLK_LSHIFT || code == SDLK_RSHIFT;
+            if(fieldmode == MODE_COMBO && modifier) return; // a combination waits for the key the modifiers go with
 
             const char *keyname = getkeyname(code);
-            if(keyname)
+            if(!keyname) return;
+
+            if(!buf.empty())
             {
-                if(!edit->empty())
-                {
-                    if(fieldmode == MODE_MULTI) edit->insert(" ");
-                    else edit->clear();
-                }
-
-                if(fieldmode == MODE_COMBO)
-                {
-                    if(SDL_GetModState()&MOD_KEYS) edit->insert("CTRL+");
-                    if(SDL_GetModState()&MOD_ALTS) edit->insert("ALT+");
-                    if(SDL_GetModState()&MOD_SHIFTS) edit->insert("SHIFT+");
-                }
-
-                edit->insert(keyname);
-
-                if(fieldmode == MODE_COMBO) commit();
+                if(fieldmode == MODE_MULTI) buf.move(TextBuffer::MOVE_ALL, 1);
+                else buf.selectall();
+                if(fieldmode == MODE_MULTI) buf.insert(" ");
             }
+            else buf.selectall();
+
+            if(fieldmode == MODE_COMBO)
+            {
+                if(mods&MOD_KEYS) buf.insert("CTRL+");
+                if(mods&MOD_ALTS) buf.insert("ALT+");
+                if(mods&MOD_SHIFTS) buf.insert("SHIFT+");
+            }
+            buf.insert(keyname);
+            changed();
+
+            if(fieldmode == MODE_COMBO) commit();
         }
 
-        bool rawkey(int code, bool isdown)
+        bool handlekey(int code, bool isdown)
         {
-            if(Object::rawkey(code, isdown)) return true;
-            if(!isfocus() || !isdown) return false;
+            if(!isdown) return true;
             if(code == SDLK_ESCAPE) commit();
             else insertkey(code);
             return true;
         }
 
-        bool allowtextinput() const { return false; }
+        bool handletext(const char *str, int len) { return true; }
     };
 
-    ICOMMAND(0, uikeyfield, "riefe", (ident *var, int *length, uint *onchange, float *scale,
-        uint *children),
-    {
-        float s = (*scale <= 0 ? 1 : *scale)*uiscale * uitextscale;
-        BUILD(KeyField, o, o->setup(var, *length, onchange, s, NULL, false), children);
-    });
+    ICOMMAND(IDF_SAFE, uikeyfield, "rfefe", (ident *var, float *minw, uint *onchange, float *scale, uint *children),
+        BUILD(KeyField, o, o->setup(var, *minw*uiscale, onchange, (*scale <= 0 ? 1 : *scale)*uiscale*uitextscale, KeyField::MODE_MULTI), children));
 
-    ICOMMAND(0, uicombokeyfield, "riefe", (ident *var, int *length, uint *onchange, float *scale,
-        uint *children),
-    {
-        float s = (*scale <= 0 ? 1 : *scale)*uiscale * uitextscale;
-        BUILD(KeyField, o, o->setup(var, *length, onchange, s, NULL, false, KeyField::MODE_COMBO),
-            children);
-    });
+    ICOMMAND(IDF_SAFE, uicombokeyfield, "rfefe", (ident *var, float *minw, uint *onchange, float *scale, uint *children),
+        BUILD(KeyField, o, o->setup(var, *minw*uiscale, onchange, (*scale <= 0 ? 1 : *scale)*uiscale*uitextscale, KeyField::MODE_COMBO), children));
 
     struct AxisView : Filler
     {
@@ -6214,54 +7166,15 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiaxisview, "ffe", (float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uiaxisview, "ffe", (float *minw, float *minh, uint *children),
         BUILD(AxisView, o, o->setup(*minw*uiscale, *minh*uiscale), children));
-
-    struct AmmoClip : Target
-    {
-        int weap;
-
-        void setup(float weap_, float minw_, float minh_)
-        {
-            Target::setup(minw_, minh_);
-            weap = int(weap_);
-        }
-
-        void startdraw()
-        {
-            hudshader->set();
-
-            gle::defvertex();
-            gle::defcolor();
-
-            gle::colorf(1, 1, 1);
-        }
-
-        void draw(float sx, float sy)
-        {
-            setupdraw(CHANGE_SHADER);
-
-            pushhudmatrix();
-            hudmatrix.ortho(0, hud::hudwidth, hud::hudheight, 0, -1, 1);
-            flushhudmatrix();
-
-            hud::drawclip(weap, (sx / (float(hud::hudwidth)/hud::hudheight)) * hud::hudwidth, sy * hud::hudheight, hud::hudsize, true);
-
-            pophudmatrix();
-
-            Object::draw(sx, sy);
-        }
-    };
-
-    ICOMMAND(0, uiammoclip, "iffe", (int *weap, float *minw, float *minh, uint *children),
-        BUILD(AmmoClip, o, o->setup(*weap, *minw*uiscale, *minh*uiscale), children));
 
     struct Preview : Target
     {
         float yaw, pitch, roll, fov;
-        vec skycol, suncol, sundir, excol, exdir, translate;
-        float offsetx, offsety, offsetyaw, offsetpitch;
-        bool dragging, interact;
+        vec skycol, suncol, sundir, excol, exdir, translate, rimcol;
+        float offsetx, offsety, offsetyaw, offsetpitch, rimsharp, glow, viewlightpitch;
+        bool dragging, interact, viewlight;
 
         Preview() { resetoffset(); }
 
@@ -6279,11 +7192,28 @@ namespace UI
             sundir = sundir_;
             excol = excol_;
             exdir = exdir_;
-            interact = false;
+            interact = viewlight = false;
+            viewlightpitch = 0;
             translate = vec(0, 0, 0);
+            rimcol = vec(0, 0, 0);
+            rimsharp = 3;
+            glow = 0;
         }
 
         bool ispreview() const { return true; }
+
+        // a world light direction, or with viewlight, the direction a camera at viewlightpitch sees it from, kept as the preview's camera turns
+        // called between modelpreview::start and end, while cammatrix is the preview camera's
+        vec lightdir(const vec &dir) const
+        {
+            if(!viewlight || dir.iszero()) return dir;
+            matrix4 anchor = viewmatrix;
+            anchor.rotate_around_x(viewlightpitch*-RAD);
+            vec view, world;
+            anchor.transformnormal(dir, view);
+            cammatrix.transposedtransformnormal(view, world);
+            return world;
+        }
 
         void startdraw()
         {
@@ -6329,21 +7259,47 @@ namespace UI
     UICMDT(Preview, preview, sundir, "fff", (float *x, float *y, float *z), o->sundir = vec(*x, *y, *z));
     UICMDT(Preview, preview, excol, "i", (int *c), o->excol = vec::fromcolor(*c));
     UICMDT(Preview, preview, exdir, "fff", (float *x, float *y, float *z), o->exdir = vec(*x, *y, *z));
+    UICMDT(Preview, preview, rim, "if", (int *c, float *n), { o->rimcol = vec::fromcolor(*c); o->rimsharp = *n > 0 ? *n : 3; });
+    UICMDT(Preview, preview, glow, "f", (float *n), o->glow = max(*n, 0.0f));
     UICMDT(Preview, preview, yaw, "f", (float *n), o->yaw = *n);
     UICMDT(Preview, preview, pitch, "f", (float *n), o->pitch = *n);
     UICMDT(Preview, preview, roll, "f", (float *n), o->roll = *n);
     UICMDT(Preview, preview, fov, "f", (float *n), o->fov = *n);
     UICMDT(Preview, preview, interact, "i", (int *c), o->interact = *c != 0);
+    UICMDT(Preview, preview, viewlight, "f", (float *n), { o->viewlight = true; o->viewlightpitch = *n; });
     UICMDT(Preview, preview, resetoffset, "", (void), o->resetoffset());
     UICMDT(Preview, preview, translate, "fff", (float *x, float *y, float *z), o->translate = vec(*x, *y, *z));
 
+    #define MAXPREVIEWATTACH 16
+
     struct ModelPreview : Preview
     {
+        struct attachment
+        {
+            char *tag, *name;
+
+            attachment() : tag(NULL), name(NULL) {}
+            ~attachment() { DELETEA(tag); DELETEA(name); }
+        };
+
         char *name;
         modelstate mdl;
+        vector<attachment> attached; // given again each time the UI is built
+        float zoom, panx, panz, hudfov;
+        float panfromx, panfromy;
+        bool panning;
+        int animtime;
 
         ModelPreview() : name(NULL) { resetoffset(); }
         ~ModelPreview() { delete[] name; }
+
+        void resetoffset()
+        {
+            Preview::resetoffset();
+            zoom = 1;
+            panx = panz = 0;
+            panning = false;
+        }
 
         void setup(const char *name_, const char *animspec, float scale_, float blend_, float minw_, float minh_, float yaw_ = -1, float pitch_ = -15, float roll_ = 0, float fov_ = 20, const vec &skycol_ = vec(0.1f, 0.1f, 0.1f), const vec &suncol_ = vec(0.6f, 0.6f, 0.6f), const vec &sundir_ = vec(0, -1, 2), const vec &excol_ = vec(0.f, 0.f, 0.f), const vec &exdir_ = vec(0, 0, 0))
         {
@@ -6355,7 +7311,39 @@ namespace UI
             setanim(animspec);
             mdl.size = scale_;
             mdl.color = vec4(1, 1, 1, blend_);
+            attached.setsize(0);
+            hudfov = 0;
+            animtime = -1;
         }
+
+        void attach(const char *tag, const char *name_)
+        {
+            if(!*tag || !*name_ || attached.length() >= MAXPREVIEWATTACH) return;
+            attachment &a = attached.add();
+            a.tag = newstring(tag);
+            a.name = newstring(name_);
+        }
+
+        void scrollup(float cx, float cy, bool inside) { if(interact) zoom = max(zoom/1.1f, 0.05f); }
+        void scrolldown(float cx, float cy, bool inside) { if(interact) zoom = min(zoom*1.1f, 20.0f); }
+
+        // dragging with the other button slides the model across the view
+        void althold(float cx, float cy, bool inside)
+        {
+            if(!interact) return;
+            float rx = (cx - x) / w, ry = (cy - y) / h;
+            if(rx < 0 || rx > 1 || ry < 0 || ry > 1) return;
+            if(panning)
+            {   // the camera looks along y, so moving right on screen is towards -x
+                panx -= rx - panfromx;
+                panz -= ry - panfromy;
+            }
+            panfromx = rx;
+            panfromy = ry;
+            panning = true;
+        }
+
+        void altrelease(float cx, float cy, bool inside) { panning = false; }
 
         static const char *typestr() { return "#ModelPreview"; }
         const char *gettype() const { return typestr(); }
@@ -6391,28 +7379,54 @@ namespace UI
             int sx1, sy1, sx2, sy2;
             bool hasclipstack = clipstack.length() > 0;
             window->calcscissor(sx, sy, sx+w, sy+h, sx1, sy1, sx2, sy2, false);
-            modelpreview::start(sx1, sy1, sx2-sx1, sy2-sy1, pitch+offsetpitch, roll, fov, false, hasclipstack, translate);
+            // seen as the first person camera sees it, from where the model is drawn and through its horizontal field of view
+            float viewfov = hudfov > 0 ? 2*atan2f(tanf(hudfov/2*RAD), (sx2-sx1)/float(max(sy2-sy1, 1)))/RAD : fov,
+                  viewpitch = hudfov > 0 ? pitch : pitch+offsetpitch;
+            modelpreview::start(sx1, sy1, sx2-sx1, sy2-sy1, viewpitch, roll, viewfov, false, hasclipstack, translate);
             model *m = loadmodel(name);
             if(m)
             {
                 vec center, radius;
                 m->boundbox(center, radius);
-                if(yaw >= 0) mdl.yaw = yaw;
-                mdl.o = calcmodelpreviewpos(radius, mdl.yaw).sub(center);
-                mdl.yaw += offsetyaw;
+                float span = max(radius.magnitude(), 1.0f)*2*zoom;
+                vec pan = vec(panx*span, 0, panz*span).rotate_around_x(viewpitch*RAD);
+                if(hudfov > 0)
+                {
+                    mdl.o = pan;
+                    mdl.yaw = 0;
+                    mdl.pitch = viewpitch;
+                }
+                else
+                {
+                    if(yaw >= 0) mdl.yaw = yaw;
+                    mdl.o = calcmodelpreviewpos(radius, mdl.yaw).mul(zoom).sub(center).add(pan);
+                    mdl.yaw += offsetyaw;
+                }
+                if(animtime >= 0)
+                {   // held at a time into the animation
+                    mdl.anim = (mdl.anim&~ANIM_LOOP)|ANIM_SETTIME;
+                    mdl.basetime = animtime;
+                }
+                modelattach a[MAXPREVIEWATTACH+1];
+                loopv(attached) a[i] = modelattach(attached[i].tag, attached[i].name, mdl.anim, mdl.basetime);
+                mdl.attached = attached.length() ? a : NULL;
                 rendermodel(name, mdl);
+                mdl.attached = NULL;
             }
             if(hasclipstack) clipstack.last().scissor();
-            modelpreview::end(renderfbo, skycol, suncol, sundir, excol, exdir);
+            modelpreview::end(renderfbo, skycol, suncol, lightdir(sundir), excol, lightdir(exdir), 1, vec4(rimcol, rimsharp), glow);
 
             Object::draw(sx, sy);
         }
     };
 
-    ICOMMAND(0, uimodelpreview, "ssffffe", (char *model, char *animspec, float *scale, float *blend, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uimodelpreview, "ssffffe", (char *model, char *animspec, float *scale, float *blend, float *minw, float *minh, uint *children),
         BUILD(ModelPreview, o, o->setup(model, animspec, *scale, *blend, *minw*uiscale, *minh*uiscale), children));
 
     UICMDT(ModelPreview, modelpreview, file, "s", (const char *s), SETSTR(o->name, s));
+    UICMDT(ModelPreview, modelpreview, attach, "ss", (const char *tag, const char *s), o->attach(tag, s));
+    UICMDT(ModelPreview, modelpreview, hudview, "f", (float *n), o->hudfov = clamp(*n, 0.0f, 150.0f));
+    UICMDT(ModelPreview, modelpreview, animtime, "i", (int *n), o->animtime = *n);
     UICMDT(ModelPreview, modelpreview, anim, "s", (const char *s), o->setanim(s));
     UICMDT(ModelPreview, modelpreview, scale, "f", (float *n), o->mdl.size = *n);
     UICMDT(ModelPreview, modelpreview, skycol, "i", (int *c), o->skycol = vec::fromcolor(*c));
@@ -6430,19 +7444,20 @@ namespace UI
     UICMDT(ModelPreview, modelpreview, basetime, "bb", (int *b, int *c), o->mdl.basetime = *b >= 0 ? *b : uilastmillis; o->mdl.basetime2 = *c >= 0 ? *c : 0);
     UICMDT(ModelPreview, modelpreview, material, "iiii", (int *mat, int *r, int *g, int *b), if(*mat >= 0 && *mat < MAXMDLMATERIALS) o->mdl.material[*mat] = bvec(*r, *g, *b));
     UICMDT(ModelPreview, modelpreview, materialcol, "ii", (int *mat, int *c), if(*mat >= 0 && *mat < MAXMDLMATERIALS) o->mdl.material[*mat] = bvec::fromcolor(*c));
-    UICMDT(ModelPreview, modelpreview, effectparams, "ffff", (float *r, float *g, float *b, float *a), o->mdl.effectparams = vec4(*r, *g, *b, *a));
+    UICMDT(ModelPreview, modelpreview, streak, "fffffff", (float *r, float *g, float *b, float *progress, float *bright, float *sharp, float *glow), o->mdl.streak = vec4(*r, *g, *b, *bright); o->mdl.streakprogress = *progress; o->mdl.streakshape = vec2(*sharp, *glow));
     UICMDT(ModelPreview, modelpreview, matbright, "ffff", (float *x, float *y, float *z, float *w), o->mdl.matbright = vec4(*x, *y, *z, *w));
-    UICMDT(ModelPreview, modelpreview, matsplit, "f", (float *n), o->mdl.matsplit = clamp(*n, 0.0f, 0.5f));
     UICMDT(ModelPreview, modelpreview, mixer, "s", (const char *texname), o->mdl.mixer = textureload(texname, 3, true, false));
-    UICMDT(ModelPreview, modelpreview, mixerscale, "f", (float *n), o->mdl.mixerscale = *n);
 
     struct PlayerPreview : Preview
     {
         float scale, blend;
         char *actions;
         matrix4 lastmatrix;
+        animinterpinfo animinterp[MAXANIMPARTS];
+        vector<vec> tags;
+        vec origin;
 
-        PlayerPreview() : actions(NULL) { resetoffset(); }
+        PlayerPreview() : actions(NULL), origin(0, 0, 0) { resetoffset(); }
         ~PlayerPreview() { delete[] actions; }
 
         void setup(float scale_, float blend_, float minw_, float minh_, const char *actions_, float yaw_ = -1, float pitch_ = -15, float roll_ = 0, float fov_ = 20, const vec &skycol_ = vec(0.1f, 0.1f, 0.1f), const vec &suncol_ = vec(0.6f, 0.6f, 0.6f), const vec &sundir_ = vec(0, -1, 2), const vec &excol_ = vec(0.f, 0.f, 0.f), const vec &exdir_ = vec(0, 0, 0))
@@ -6466,23 +7481,37 @@ namespace UI
             bool hasclipstack = clipstack.length() > 0;
             window->calcscissor(sx, sy, sx+w, sy+h, sx1, sy1, sx2, sy2, false);
 
-            modelpreview::start(sx1, sy1, sx2-sx1, sy2-sy1, pitch+offsetpitch, roll, fov, false, hasclipstack, translate);
+            // load everything up front even while invisible, so it doesn't stall the frame it appears
+            game::prepareplayerpreview(actions);
 
-            colors[0].val.a = uchar(colors[0].val.a*blend);
-            game::renderplayerpreview(scale, colors[0].val.tocolor4(), actions, yaw, offsetyaw);
+            // previews can't draw transparent models, so the blend fades the composited result instead
+            float opacity = colors[0].val.a/255.0f*blend;
+            if(opacity <= 0) { Object::draw(sx, sy); return; }
+
+            modelpreview::start(sx1, sy1, sx2-sx1, sy2-sy1, pitch+offsetpitch, roll, fov, false, hasclipstack, translate);
+            vec4 color = colors[0].val.tocolor4();
+            color.a = 1;
+            game::renderplayerpreview(scale, color, actions, yaw, offsetyaw, animinterp);
             if(hasclipstack) clipstack.last().scissor();
             // Steal the matrix for calculating positions on the model
             lastmatrix = camprojmatrix;
 
-            modelpreview::end(renderfbo, skycol, suncol, sundir, excol, exdir);
+            modelpreview::end(renderfbo, skycol, suncol, lightdir(sundir), excol, lightdir(exdir), opacity, vec4(rimcol, rimsharp), glow);
+            game::endplayerpreview(animinterp, tags, origin);
 
             Object::draw(sx, sy);
+        }
+
+        vec tagpos(int tag, bool relative = false)
+        {
+            if(!tags.inrange(tag)) return vec(0, 0, 0);
+            return relative ? vec(origin).sub(tags[tag]) : tags[tag];
         }
 
         vec2 vanityscreenpos(int vanity)
         {
             vec pos2d;
-            lastmatrix.transform(game::playerpreviewvanitypos(vanity), pos2d);
+            lastmatrix.transform(tagpos(vanity), pos2d);
             if(pos2d.z <= 0) return vec2(0, 0);
 
             pos2d.div(pos2d.z);
@@ -6500,10 +7529,10 @@ namespace UI
             return vec2(pos2d.x, pos2d.y);
         }
 
-        vec vanitypos(int vanity) { return game::playerpreviewvanitypos(vanity, true); }
+        vec vanitypos(int vanity) { return tagpos(vanity, true); }
     };
 
-    ICOMMAND(0, uiplayerpreview, "ffffse", (float *scale, float *blend, float *minw, float *minh, char *actions, uint *children),
+    ICOMMAND(IDF_SAFE, uiplayerpreview, "ffffse", (float *scale, float *blend, float *minw, float *minh, char *actions, uint *children),
         BUILD(PlayerPreview, o, o->setup(*scale, *blend, *minw*uiscale, *minh*uiscale, actions), children));
 
     UICMD(PlayerPreview, playerpreview, vanityscreenpos, "i", (int *vanity),
@@ -6519,6 +7548,33 @@ namespace UI
         defformatbigstring(str, "%f %f %f", pos.x, pos.y, pos.z);
         result(str);
     });
+
+    // draws the mist around one of the menu background's figures at this point in the draw order, just after that figure
+    struct BackgroundMist : Object
+    {
+        int figure;
+
+        void setup(int figure_)
+        {
+            Object::setup();
+            figure = figure_;
+        }
+
+        static const char *typestr() { return "#BackgroundMist"; }
+        const char *gettype() const { return typestr(); }
+
+        void startdraw() { disableclip(); }
+        void enddraw() { enableclip(); setblend(blendtype, blendsep, true); }
+
+        void draw(float sx, float sy)
+        {
+            changedraw(CHANGE_SHADER);
+            drawbackgroundmist(figure);
+            Object::draw(sx, sy);
+        }
+    };
+
+    ICOMMAND(IDF_SAFE, uibackgroundmist, "ie", (int *figure, uint *children), BUILD(BackgroundMist, o, o->setup(*figure), children));
 
     struct PrefabPreview : Preview
     {
@@ -6551,7 +7607,7 @@ namespace UI
             modelpreview::start(sx1, sy1, sx2-sx1, sy2-sy1, pitch, roll, fov, false, hasclipstack);
             previewprefab(name, colors[0].val.tocolor(), blend*(colors[0].val.a/255.f), yaw, offsetyaw);
             if(hasclipstack) clipstack.last().scissor();
-            modelpreview::end(renderfbo, skycol, suncol, sundir, excol, exdir);
+            modelpreview::end(renderfbo, skycol, suncol, lightdir(sundir), excol, lightdir(exdir), 1, vec4(rimcol, rimsharp), glow);
         }
     };
 
@@ -6659,7 +7715,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uislotview, "iffe", (int *index, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uislotview, "iffe", (int *index, float *minw, float *minh, uint *children),
         BUILD(SlotViewer, o, o->setup(*index, *minw*uiscale, *minh*uiscale), children));
 
     struct VSlotViewer : SlotViewer
@@ -6679,7 +7735,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uivslotview, "iffe", (int *index, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uivslotview, "iffe", (int *index, float *minw, float *minh, uint *children),
         BUILD(VSlotViewer, o, o->setup(*index, *minw*uiscale, *minh*uiscale), children));
 
     struct DecalSlotViewer : SlotViewer
@@ -6762,7 +7818,7 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uidecalslotview, "iffe", (int *index, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uidecalslotview, "iffe", (int *index, float *minw, float *minh, uint *children),
         BUILD(DecalSlotViewer, o, o->setup(*index, *minw*uiscale, *minh*uiscale), children));
 
     struct MiniMap : Target
@@ -6874,9 +7930,9 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiminimap, "siffffe", (char *texname, int *c, float *dist, float *border, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uiminimap, "siffffe", (char *texname, int *c, float *dist, float *border, float *minw, float *minh, uint *children),
         BUILD(MiniMap, o, o->setup(textureload(texname, 0x7000, true, false, texgc), Color(*c), *dist, *border, *minw*uiscale, *minh*uiscale), children));
-    ICOMMAND(0, uiminimapcolour, "siiffffe", (char *texname, int *c, int *c2, float *dist, float *border, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uiminimapcolour, "siiffffe", (char *texname, int *c, int *c2, float *dist, float *border, float *minw, float *minh, uint *children),
         BUILD(MiniMap, o, o->setup(textureload(texname, 0x7000, true, false, texgc), Color(*c), Color(*c2), *dist, *border, *minw*uiscale, *minh*uiscale), children));
 
     UIARG(MiniMap, minimap, dist, "f", float, 0.0f, FVAR_MAX);
@@ -6887,19 +7943,28 @@ namespace UI
     {
         enum { ELLIPSE = 0, SQUARE, BEARING };
 
-        float dist, offset, border, maxdist;
+        float dist, offset, border, maxdist, band;
         int shape;
 
         void setup(float dist_ = 1, float offset_ = 0, float border_ = 0, float minw_ = 0, float minh_ = 0)
         {
             Target::setup(minw_, minh_);
             dist = dist_;
-            offset = clamp(offset_, 0.f, 1.f);
+            offset = max(offset_, 0.f); // past 1 when the blips have to clear something in the middle
             border = clamp(border_, 0.f, 1.f);
             maxdist = 0.0f;
+            band = 0.0f; // the width of the ring at the outer edge kept for blips placed by direction alone
             shape = ELLIPSE;
         }
         bool isradar() const { return true; }
+
+        void layout()
+        {
+            Target::layout();
+            // blips are placed by the radar, so however big they grow they never make it bigger than it's given
+            if(minw > 0) w = minw;
+            if(minh > 0) h = minh;
+        }
 
         static const char *typestr() { return "#Radar"; }
         const char *gettype() const { return typestr(); }
@@ -6915,14 +7980,15 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiradar, "fffffe", (float *dist, float *offset, float *border, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uiradar, "fffffe", (float *dist, float *offset, float *border, float *minw, float *minh, uint *children),
         BUILD(Radar, o, o->setup(*dist, *offset, *border, *minw*uiscale, *minh*uiscale), children));
 
     UIARG(Radar, radar, dist, "f", float, 0.0f, FVAR_MAX);
     UIARG(Radar, radar, maxdist, "f", float, 0.0f, FVAR_MAX);
     UIARG(Radar, radar, border, "f", float, 0.0f, 1.0f);
-    UIARG(Radar, radar, offset, "f", float, 0.0f, 1.0f);
+    UIARG(Radar, radar, offset, "f", float, 0.0f, FVAR_MAX);
     UIARG(Radar, radar, shape, "i", int, Radar::ELLIPSE, Radar::BEARING);
+    UICMD(Radar, radar, band, "f", (float *b), o->band = max(*b, 0.f)*uiscale);
 
     void radarfade(Object *o, float alpha)
     {
@@ -6934,6 +8000,7 @@ namespace UI
         loopv(o->children) radarfade(o->children[i], alpha);
     }
 
+    // a blip's priority bits: 1 = no fading past the radar's range, 2 and 4 = the bearing's handling of what's behind, 8 = ignore the border, 16 = in the radar's band
     struct RadarBlip : Image
     {
         float yaw, blipx, blipy, texx, texy, dist, heading, maxdist;
@@ -7003,7 +8070,8 @@ namespace UI
             Radar *r = getradar();
             if(r)
             {
-                if(dist > r->dist && !(priority&1))
+                bool inband = priority&16 && r->band > 0 && r->shape != Radar::BEARING;
+                if(dist > r->dist && !(priority&1) && !inband)
                 {
                     float md = max(r->maxdist, maxdist);
 
@@ -7044,16 +8112,37 @@ namespace UI
                     }
 
                     case Radar::SQUARE:
-                    {
-                        rx = clamp(blipx * gw * dist / rd, -gw, gw);
-                        ry = clamp(blipy * gh * dist / rd, -gh, gh);
+                    {   // the band keeps the outer edge, so everything else spans what's left inside it, all of each blip clear of it
+                        float sw = max(gw - r->band, 0.f), sh = max(gh - r->band, 0.f),
+                              iw = r->band > 0 ? max(sw - bw, 0.f) : sw, ih = r->band > 0 ? max(sh - bh, 0.f) : sh;
+                        if(inband)
+                        {   // out along its direction to the middle of the band
+                            float edge = 1.f / max(max(fabsf(blipx), fabsf(blipy)), 1e-3f);
+                            rx = blipx * edge * (sw + r->band * 0.5f);
+                            ry = blipy * edge * (sh + r->band * 0.5f);
+                        }
+                        else
+                        {
+                            rx = clamp(blipx * iw * dist / rd, -iw, iw);
+                            ry = clamp(blipy * ih * dist / rd, -ih, ih);
+                        }
                         break;
                     }
 
                     default:
                     {
-                        rx = blipx * gw * clamp(dist / rd, 0.f, 1.f);
-                        ry = blipy * gh * clamp(dist / rd, 0.f, 1.f);
+                        float sw = max(gw - r->band, 0.f), sh = max(gh - r->band, 0.f),
+                              iw = r->band > 0 ? max(sw - bw, 0.f) : sw, ih = r->band > 0 ? max(sh - bh, 0.f) : sh;
+                        if(inband)
+                        {
+                            rx = blipx * (sw + r->band * 0.5f);
+                            ry = blipy * (sh + r->band * 0.5f);
+                        }
+                        else
+                        {
+                            rx = blipx * iw * clamp(dist / rd, 0.f, 1.f);
+                            ry = blipy * ih * clamp(dist / rd, 0.f, 1.f);
+                        }
                         break;
                     }
                 }
@@ -7110,26 +8199,35 @@ namespace UI
                 float bbx = blipx, bby = blipy;
                 if(tex != notexture)
                 {
-                    bindtex();
-
                     bbx = texx;
                     bby = texy;
 
+                    vec2 corners[4];
+                    float minx = FLT_MAX, maxx = -FLT_MAX;
                     loopk(4)
                     {
-                        vec2 norm(0, 0);
-                        float tx = 0, ty = 0;
                         switch(k)
                         {
-                            case 0: vecfromyaw(heading, -1, -1, norm);  tx = 0; ty = 0; break;
-                            case 1: vecfromyaw(heading, -1, 1, norm);   tx = 1; ty = 0; break;
-                            case 2: vecfromyaw(heading, 1, 1, norm);    tx = 1; ty = 1; break;
-                            case 3: vecfromyaw(heading, 1, -1, norm);   tx = 0; ty = 1; break;
+                            case 0: vecfromyaw(heading, -1, -1, corners[k]); break;
+                            case 1: vecfromyaw(heading, -1, 1, corners[k]); break;
+                            case 2: vecfromyaw(heading, 1, 1, corners[k]); break;
+                            case 3: vecfromyaw(heading, 1, -1, corners[k]); break;
                         }
-                        norm.mul(vec2(bw, bh)).add(vec2(rx + bw, ry + bh));
+                        corners[k].mul(vec2(bw, bh).mul(outlinepad)).add(vec2(rx + bw, ry + bh)); // an outline copy has room around it
+                        minx = min(minx, corners[k].x);
+                        maxx = max(maxx, corners[k].x);
+                    }
 
-                        gle::attrib(norm);
-                        gle::attribf(tx, ty);
+                    // the streak sweeps across the blip as it lies on screen, however it's turned
+                    streakx = minx;
+                    streakw = maxx - minx;
+                    bindtex(GL_QUADS, 0, false, outline);
+
+                    static const float tcoords[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+                    loopk(4)
+                    {
+                        gle::attrib(corners[k]);
+                        gle::attribf(tcoords[k][0], tcoords[k][1]);
                     }
                 }
                 Object::draw(rx + bbx * w * RAD, ry + bby * h * RAD); // don't descend unless we process the blip
@@ -7137,73 +8235,81 @@ namespace UI
         }
     };
 
-    ICOMMAND(0, uiradarblip, "sifffffe", (char *texname, int *c, float *yaw, float *heading, float *dist, float *minw, float *minh, uint *children),
+    ICOMMAND(IDF_SAFE, uiradarblip, "sifffffe", (char *texname, int *c, float *yaw, float *heading, float *dist, float *minw, float *minh, uint *children),
         BUILD(RadarBlip, o, o->setup(texname && texname[0] ? textureload(texname, 3, true, false, texgc) : NULL, Color(*c), *yaw, *heading, *dist, *minw*uiscale, *minh*uiscale), children));
 
-    UIARG(RadarBlip, radarblip, priority, "i", int, 0, 15);
+    UIARG(RadarBlip, radarblip, priority, "i", int, 0, 31);
     UIARG(RadarBlip, radarblip, yaw, "f", float, FVAR_MIN, FVAR_MAX);
     UIARG(RadarBlip, radarblip, dist, "f", float, 0.0f, FVAR_MAX);
     UIARG(RadarBlip, radarblip, heading, "f", float, FVAR_MIN, FVAR_MAX);
     UIARG(RadarBlip, radarblip, maxdist, "f", float, 0.0f, FVAR_MAX);
 
+    // code a held state runs is labelled with the command that ran it, for the script trace
+    static void runstate(bool state, uint *t, uint *f, const char *action)
+    {
+        if(!state) { executeret(f); return; }
+        scriptscope scope(SCRIPT_UI, window ? window->name : NULL, action);
+        executeret(t);
+    }
+
     #define IFSTATEVAL(state,t,f) { if(state) { if(t->type == VAL_NULL) intret(1); else result(*t); } else if(f->type == VAL_NULL) intret(0); else result(*f); }
     #define DOSTATE(chkflags, func) \
-        ICOMMANDNS(0, "ui!" #func, uinot##func##_, "ee", (uint *t, uint *f), \
-            executeret(buildparent && buildparent->hasstate(chkflags) ? t : f)); \
-        ICOMMANDNS(0, "ui" #func, ui##func##_, "ee", (uint *t, uint *f), \
-            executeret(buildparent && buildparent->haschildstate(chkflags) ? t : f)); \
-        ICOMMANDNS(0, "ui!" #func "?", uinot##func##__, "tt", (tagval *t, tagval *f), \
+        ICOMMANDNS(IDF_SAFE, "ui!" #func, uinot##func##_, "ee", (uint *t, uint *f), \
+            runstate(buildparent && buildparent->hasstate(chkflags), t, f, "ui!" #func)); \
+        ICOMMANDNS(IDF_SAFE, "ui" #func, ui##func##_, "ee", (uint *t, uint *f), \
+            runstate(buildparent && buildparent->haschildstate(chkflags), t, f, "ui" #func)); \
+        ICOMMANDNS(IDF_SAFE, "ui!" #func "?", uinot##func##__, "tt", (tagval *t, tagval *f), \
             IFSTATEVAL(buildparent && buildparent->hasstate(chkflags), t, f)); \
-        ICOMMANDNS(0, "ui" #func "?", ui##func##__, "tt", (tagval *t, tagval *f), \
+        ICOMMANDNS(IDF_SAFE, "ui" #func "?", ui##func##__, "tt", (tagval *t, tagval *f), \
             IFSTATEVAL(buildparent && buildparent->haschildstate(chkflags), t, f)); \
-        ICOMMANDNS(0, "ui!" #func "+", uinextnot##func##_, "ee", (uint *t, uint *f), \
-            executeret(buildparent && buildparent->children.inrange(buildparent->buildchild) && buildparent->children[buildparent->buildchild]->hasstate(chkflags) ? t : f)); \
-        ICOMMANDNS(0, "ui" #func "+", uinext##func##_, "ee", (uint *t, uint *f), \
-            executeret(buildparent && buildparent->children.inrange(buildparent->buildchild) && buildparent->children[buildparent->buildchild]->haschildstate(chkflags) ? t : f)); \
-        ICOMMANDNS(0, "ui!" #func "+?", uinextnot##func##__, "tt", (tagval *t, tagval *f), \
+        ICOMMANDNS(IDF_SAFE, "ui!" #func "+", uinextnot##func##_, "ee", (uint *t, uint *f), \
+            runstate(buildparent && buildparent->children.inrange(buildparent->buildchild) && buildparent->children[buildparent->buildchild]->hasstate(chkflags), t, f, "ui!" #func "+")); \
+        ICOMMANDNS(IDF_SAFE, "ui" #func "+", uinext##func##_, "ee", (uint *t, uint *f), \
+            runstate(buildparent && buildparent->children.inrange(buildparent->buildchild) && buildparent->children[buildparent->buildchild]->haschildstate(chkflags), t, f, "ui" #func "+")); \
+        ICOMMANDNS(IDF_SAFE, "ui!" #func "+?", uinextnot##func##__, "tt", (tagval *t, tagval *f), \
             IFSTATEVAL(buildparent && buildparent->children.inrange(buildparent->buildchild) && buildparent->children[buildparent->buildchild]->hasstate(chkflags), t, f)); \
-        ICOMMANDNS(0, "ui" #func "+?", uinext##func##__, "tt", (tagval *t, tagval *f), \
+        ICOMMANDNS(IDF_SAFE, "ui" #func "+?", uinext##func##__, "tt", (tagval *t, tagval *f), \
             IFSTATEVAL(buildparent && buildparent->children.inrange(buildparent->buildchild) && buildparent->children[buildparent->buildchild]->haschildstate(chkflags), t, f));
     DOSTATES
     #undef DOSTATE
 
-    ICOMMANDNS(0, "uianyfocus", uifocus_, "", (), intret(textfocus != NULL));
+    ICOMMANDNS(IDF_SAFE, "uianyfocus", uifocus_, "", (), intret(textfocus != NULL));
 
-    #define TEXTEDITOR(chk, obj) TextEditor *e = chk && obj->iseditor() ? (TextEditor *)obj : NULL
-    #define TEXTEDITTF e && e->edit && e->edit == textfocus
+    #define TEXTEDITOR(chk, obj) Object *e = chk && obj->istextfield() ? obj : NULL
+    #define TEXTEDITTF e && (Object *)textfocus == e
 
-    ICOMMANDNS(0, "uifocus", uifocus_, "ee", (uint *t, uint *f),
+    ICOMMANDNS(IDF_SAFE, "uifocus", uifocus_, "ee", (uint *t, uint *f),
     {
         TEXTEDITOR(buildparent, buildparent);
         executeret(TEXTEDITTF ? t : f);
     });
-    ICOMMANDNS(0, "uifocus?", uifocus__, "tt", (tagval *t, tagval *f),
+    ICOMMANDNS(IDF_SAFE, "uifocus?", uifocus__, "tt", (tagval *t, tagval *f),
     {
         TEXTEDITOR(buildparent, buildparent);
         IFSTATEVAL(TEXTEDITTF, t, f)
     });
-    ICOMMANDNS(0, "uifocus+", uinextfocus_, "ee", (uint *t, uint *f),
+    ICOMMANDNS(IDF_SAFE, "uifocus+", uinextfocus_, "ee", (uint *t, uint *f),
     {
         TEXTEDITOR(buildparent && buildparent->children.inrange(buildparent->buildchild), buildparent->children[buildparent->buildchild]);
         executeret(TEXTEDITTF ? t : f);
     });
-    ICOMMANDNS(0, "uifocus+?", uinextfocus__, "tt", (tagval *t, tagval *f),
+    ICOMMANDNS(IDF_SAFE, "uifocus+?", uinextfocus__, "tt", (tagval *t, tagval *f),
     {
         TEXTEDITOR(buildparent && buildparent->children.inrange(buildparent->buildchild), buildparent->children[buildparent->buildchild]);
         IFSTATEVAL(TEXTEDITTF, t, f)
     });
-    ICOMMANDNS(0, "uifocus-", uinextfocus_, "ee", (uint *t, uint *f),
+    ICOMMANDNS(IDF_SAFE, "uifocus-", uinextfocus_, "ee", (uint *t, uint *f),
     {
         TEXTEDITOR(buildparent && buildparent->buildchild > 0 && buildparent->children.inrange(buildparent->buildchild-1), buildparent->children[buildparent->buildchild-1]);
         executeret(TEXTEDITTF ? t : f);
     });
-    ICOMMANDNS(0, "uifocus-?", uinextfocus__, "tt", (tagval *t, tagval *f),
+    ICOMMANDNS(IDF_SAFE, "uifocus-?", uinextfocus__, "tt", (tagval *t, tagval *f),
     {
         TEXTEDITOR(buildparent && buildparent->buildchild > 0 && buildparent->children.inrange(buildparent->buildchild-1), buildparent->children[buildparent->buildchild-1]);
         IFSTATEVAL(TEXTEDITTF, t, f);
     });
 
-    ICOMMAND(0, uiprev, "e", (uint *code),
+    ICOMMAND(IDF_SAFE, uiprev, "e", (uint *code),
     {
         if(!buildparent || buildparent->buildchild <= 0) return;
         Object *oldparent = buildparent;
@@ -7212,7 +8318,7 @@ namespace UI
         buildparent = oldparent;
     });
 
-    ICOMMAND(0, uipropchild, "e", (uint *code),
+    ICOMMAND(IDF_SAFE, uipropchild, "e", (uint *code),
     {
         if(!buildparent) return;
         bool oldprop = propagating;
@@ -7242,9 +8348,9 @@ namespace UI
         propagating = oldprop;
         buildparent = oldparent;
     }
-    ICOMMAND(0, uipropagate, "e", (uint *code), uichildren(code));
+    ICOMMAND(IDF_SAFE, uipropagate, "e", (uint *code), uichildren(code));
 
-    ICOMMAND(0, uiproproot, "e", (uint *code),
+    ICOMMAND(IDF_SAFE, uiproproot, "e", (uint *code),
     {
         if(!buildparent) return;
         Object *oldparent = buildparent;
@@ -7253,16 +8359,16 @@ namespace UI
         buildparent = oldparent;
     });
 
-    ICOMMAND(0, uialign, "ii", (int *xalign, int *yalign), if(buildparent) buildparent->setalign(*xalign, *yalign));
-    ICOMMAND(0, uiclamp, "iiii", (int *left, int *right, int *top, int *bottom), if(buildparent) buildparent->setclamp(*left, *right, *top, *bottom));
-    ICOMMAND(0, uiposition, "ff", (float *x, float *y), if(buildparent) buildparent->setpos(*x, *y));
+    ICOMMAND(IDF_SAFE, uialign, "ii", (int *xalign, int *yalign), if(buildparent) buildparent->setalign(*xalign, *yalign));
+    ICOMMAND(IDF_SAFE, uiclamp, "iiii", (int *left, int *right, int *top, int *bottom), if(buildparent) buildparent->setclamp(*left, *right, *top, *bottom));
+    ICOMMAND(IDF_SAFE, uiposition, "ff", (float *x, float *y), if(buildparent) buildparent->setpos(*x, *y));
 
     #define UIGETFVAL(vname) \
-        ICOMMAND(0, ui##vname, "N$", (int *numargs, ident *id), { \
+        ICOMMAND(IDF_SAFE, ui##vname, "N$", (int *numargs, ident *id), { \
             if(*numargs != 0) floatret(buildparent ? buildparent->vname : 0.f); \
             else printvar(id, buildparent ? buildparent->vname : 0.f); \
         }); \
-        ICOMMAND(0, ui##vname##prev, "N$", (int *numargs, ident *id), { \
+        ICOMMAND(IDF_SAFE, ui##vname##prev, "N$", (int *numargs, ident *id), { \
             if(*numargs != 0) floatret(buildparent && buildparent->buildchild > 0 ? buildparent->children[buildparent->buildchild-1]->vname : 0.f); \
             else printvar(id, buildparent && buildparent->buildchild > 0 ? buildparent->children[buildparent->buildchild-1]->vname : 0.f); \
         });
@@ -7285,8 +8391,8 @@ namespace UI
         return ret;
     }
 
-    ICOMMANDV(0, uihasinput, hasinput());
-    ICOMMAND(0, uigetinput, "ib", (int *cursor, int *stype), intret(hasinput(*cursor != 0, *stype >= 0 ? *stype : -1)));
+    ICOMMANDV(IDF_SAFE, uihasinput, hasinput());
+    ICOMMAND(IDF_SAFE, uigetinput, "ib", (int *cursor, int *stype), intret(hasinput(*cursor != 0, *stype >= 0 ? *stype : -1)));
 
     bool hasmenu(bool pass, int stype)
     {
@@ -7295,17 +8401,46 @@ namespace UI
         return ret;
     }
 
-    ICOMMANDV(0, uihasmenu, hasmenu());
-    ICOMMAND(0, uigetmenu, "ib", (int *pass, int *stype), intret(hasmenu(*pass != 0, *stype >= 0 ? *stype : -1)));
+    ICOMMANDV(IDF_SAFE, uihasmenu, hasmenu());
+    ICOMMAND(IDF_SAFE, uigetmenu, "ib", (int *pass, int *stype), intret(hasmenu(*pass != 0, *stype >= 0 ? *stype : -1)));
 
     bool keypress(int code, bool isdown)
     {
+        static vector<int> keystaken; // keys whose press a window took, see uikeypress, so their release doesn't reach the bind
+        if(!isdown && keystaken.find(code) >= 0)
+        {
+            keystaken.removeobj(code);
+            return true;
+        }
+
+        if(textfocus && textfocus->handlekey(code, isdown)) return true;
+
         if(!pushsurface(surfaceinput)) return false;
 
         if(surface->rawkey(code, isdown))
         {
             popsurface();
             return true;
+        }
+
+        if(isdown && code > 0)
+        {
+            Window *w = surface->findkey(code);
+            if(w)
+            {
+                Code *action = Code::share(w->getkey(code)->action);
+                string name;
+                copystring(name, w->name);
+                popsurface();
+                if(keystaken.find(code) < 0) keystaken.add(code);
+                if(action)
+                {   // held on to, as the action may close the window or build it again
+                    scriptscope scope(SCRIPT_UI, name, "keypress");
+                    execute(action->code);
+                    Code::release(action);
+                }
+                return true;
+            }
         }
 
         int action = 0, hold = 0;
@@ -7325,8 +8460,12 @@ namespace UI
         {
             if(isdown)
             {
+                bool clicking = code < 0 && code >= -3;
+                if(clicking) textfieldpressed = false;
                 if(hold) surface->clearstate(hold);
-                if(surface->setstate(action, getuicursorx(false), getuicursory(), 0, setmode, action|hold))
+                bool handled = surface->setstate(action, getuicursorx(false), getuicursory(), 0, setmode, action|hold);
+                if(clicking && textfocus && !textfieldpressed) textfocus->commit(); // a click anywhere else confirms the text
+                if(handled)
                 {
                     popsurface();
                     return true;
@@ -7352,6 +8491,8 @@ namespace UI
 
     bool textinput(const char *str, int len)
     {
+        if(textfocus) return textfocus->handletext(str, len);
+
         if(!pushsurface(surfaceinput)) return false;
 
         bool ret = surface->textinput(str, len);
@@ -7384,14 +8525,15 @@ namespace UI
         int oldflags = identflags;
         identflags |= IDF_MAP;
 
+        physent *player = (physent *)game::focusedent(true);
+        if(!player) player = camera1;
+
         vector<extentity *> &ents = entities::getents();
         loopenti(ET_MAPUI)
         {
             extentity &e = *ents[i];
             if(e.type != ET_MAPUI || !entities::isallowed(e)) continue;
 
-            physent *player = (physent *)game::focusedent(true);
-            if(!player) player = camera1;
             bool inside = e.attrs[4] > 0 && e.attrs[1]&MAPUI_PROXIMITY ? player->o.dist(e.o) <= e.attrs[4] : true;
 
             if(!inside && e.attrs[1]&MAPUI_SHOWPROX) continue;
@@ -7411,30 +8553,25 @@ namespace UI
                     if(yaw < 0.0f) yaw = 360.0f - fmodf(-yaw, 360.0f);
                     else if(yaw >= 360.0f) yaw = fmodf(yaw, 360.0f);
                 }
+                else yaw = -1; // faces the player
 
-                if(e.attrs[3] <= 180 || e.attrs[3] >= -180)
+                if(e.attrs[3] <= 180 && e.attrs[3] >= -180)
                 {
                     pitch += e.attrs[3];
                     if(pitch < -180.0f) pitch = 180.0f - fmodf(-180.0f - pitch, 360.0f);
                     else if(pitch >= 180.0f) pitch = fmodf(pitch + 180.0f, 360.0f) - 180.0f;
                 }
+                else pitch = e.attrs[3]; // faces the player
             }
             else
-            {
-                yaw = e.attrs[2] >= 0 ? e.attrs[2] : 0;
-                pitch = e.attrs[3] <= 180 && e.attrs[3] >= -180 ? e.attrs[3] : 0;
+            {   // a negative yaw or a pitch past 180 faces the player
+                yaw = e.attrs[2] >= 0 ? e.attrs[2] : -1;
+                pitch = e.attrs[3];
             }
 
             defformatstring(name, "entity_%s%d", e.attrs[0] < 0 ? "builtin_" : "", abs(e.attrs[0]));
-            if(UI::pokeui(name, stype, i, pos, uimapmaxdist, yaw, pitch, e.attrs[5] != 0 ? e.attrs[5]/100.f : 1.f, e.attrs[6] > 0 ? e.attrs[6] : 0.f, e.attrs[7] > 0 ? e.attrs[7] : 0.f))
-            {
-                if(pushsurface(stype))
-                {
-                    Window *w = dynuirefwin(name, i);
-                    if(w) w->allowinput = inside && (e.attrs[1]&MAPUI_INPUTPROX) != 0 ? 1 : 0;
-                    popsurface();
-                }
-            }
+            Window *w = pokewindow(name, stype, i, pos, uimapmaxdist, yaw, pitch, e.attrs[5] != 0 ? e.attrs[5]/100.f : 1.f, e.attrs[6] > 0 ? e.attrs[6] : 0.f, e.attrs[7] > 0 ? e.attrs[7] : 0.f);
+            if(w) w->proxinput = inside && (e.attrs[1]&MAPUI_INPUTPROX) != 0 ? 1 : 0;
         }
 
         identflags = oldflags;
@@ -7450,14 +8587,14 @@ namespace UI
         if(surfaces[surfaceinput]) return surfaces[surfaceinput]->lockcursor;
         return false;
     }
-    ICOMMANDV(0, uigetcursorlock, cursorlock() ? 1 : 0);
+    ICOMMANDV(IDF_SAFE, uigetcursorlock, cursorlock() ? 1 : 0);
 
     bool interactive()
     {
         if(surfaces[surfaceinput]) return surfaces[surfaceinput]->interactive;
         return false;
     }
-    ICOMMANDV(0, uigetinteractive, interactive() ? 1 : 0);
+    ICOMMANDV(IDF_SAFE, uigetinteractive, interactive() ? 1 : 0);
 
     int savemap(stream *h)
     {
@@ -7500,22 +8637,22 @@ namespace UI
             DynUI *d = dynuis[i];
             if(!d->mapdef || !d->contents) continue;
 
-            h->printf("mapdynui %s [%s]", d->name, d->contents);
+            h->printf("mapdynui %s [%s]", d->name, d->contents->body);
 
             if(d->onshow)
-                h->printf(" [%s]", d->onshow);
+                h->printf(" [%s]", d->onshow->body);
             else if(d->onhide || d->vistest || d->forcetest) h->printf(" []");
 
             if(d->onhide)
-                h->printf(" [%s]", d->onhide);
+                h->printf(" [%s]", d->onhide->body);
             else if(d->vistest || d->forcetest) h->printf(" []");
 
             if(d->vistest)
-                h->printf(" [%s]", d->vistest);
+                h->printf(" [%s]", d->vistest->body);
             else if(d->forcetest) h->printf(" []");
 
             if(d->forcetest)
-                h->printf(" [%s]", d->forcetest);
+                h->printf(" [%s]", d->forcetest->body);
 
             h->printf("\n\n");
 
@@ -7533,7 +8670,6 @@ namespace UI
             if(j == SURFACE_COMPOSITE) loopvrev(surface->texs)
             {
                 Texture *t = surface->texs[i];
-                if(!t->rendered) continue;
                 Window *w = surface->windows.find(t->comp, NULL);
                 if(!w || !w->mapdef) continue;
 
@@ -7541,13 +8677,9 @@ namespace UI
                 t->type |= Texture::GC;
                 cleanuptexture(t);
             }
-            enumerate(surface->windows, Window *, w,
-            {
-                if(!w->mapdef) continue;
-                surface->hide(w);
-                surface->windows.remove(w->name);
-                delete w;
-            });
+            vector<Window *> list;
+            enumerate(surface->windows, Window *, w, if(w->mapdef) list.add(w));
+            loopv(list) surface->discard(list[i]);
             popsurface();
         }
 
@@ -7605,113 +8737,57 @@ namespace UI
     }
 
     #define COMPOSITESIZE (1<<8)
+    #define COMPOSITEMAXCURTIME 100
     extern void reloadcomp();
     VARF(IDF_PERSIST, compositesize, 1<<1, COMPOSITESIZE, 1<<12, reloadcomp());
-    VAR(IDF_PERSIST, compositemindelay, 0, 0, VAR_MAX);
-    VAR(IDF_PERSIST, compositerewind, 0, 1, 1);
+    VAR(IDF_PERSIST, compositemindelay, 0, 16, VAR_MAX); // minimum ms between animated composite updates
     VAR(IDF_PERSIST, compositemaxtime, 0, 3, VAR_MAX);
+    VAR(IDF_PERSIST, compositepause, 0, 1000, VAR_MAX); // stop animating composites not drawn for this long
 
-    VAR(IDF_READONLY, compositedebug, 0, 1, 1);
+    VAR(0, compositedebug, 0, 0, 1);
 
-    struct texstats
+    struct compentry
     {
-        uint lastupdate;
-        int updatecount;
+        Texture *t;
+        int wait, elapsed;
     };
-
-    static hashtable<const char *, texstats> compositestats;
-    static vector<Texture *> compositequeue;
-    static uint compositelastschedule = 0;
-    static int compositerotation = 0;
+    static vector<compentry> compositequeue;
 
     static void schedulecomposite(vector<Texture *> &textures, uint ticks)
     {
         compositequeue.setsize(0);
-        
+
         loopv(textures)
         {
             Texture *t = textures[i];
-            if(!t || !(t->type & Texture::COMPOSITE) || t->paused(ticks)) continue;
-            
-            bool needsupdate = false;
-            
-            if(t->delay <= 0) needsupdate = t->rendered < 2; // one-time textures get priority
+            if(!t || !(t->type & Texture::COMPOSITE)) continue;
+
+            int wait = 0, elapsed = -1;
+            if(!t->delay)
+            { // one-time textures get priority
+                if(t->rendered >= 2) continue;
+                elapsed = ticks - t->last;
+            }
             else
             {
-                texstats *ts = compositestats.access(t->name);
-                if(!ts)
-                {
-                    ts = &compositestats[newstring(t->name)];
-                    ts->lastupdate = 0;
-                    ts->updatecount = 0;
-                }
-                
-                int delay = 0;
-                int elapsed = t->update(delay, ticks, compositemindelay);
-                if(elapsed >= 0)
-                {
-                    int interval = ticks - ts->lastupdate;
-                    int expected = max(t->delay, compositemindelay);
-                    needsupdate = interval >= expected;
-                }
+                if(t->used < t->last && compositepause && int(ticks - t->used) >= compositepause) continue;
+                if((elapsed = t->update(wait, ticks, compositemindelay)) < 0) continue;
             }
-            
-            if(needsupdate) compositequeue.add(t);
-        }
-        
-        if(compositequeue.empty()) return;
-        
-        // distribute updates evenly across frames to avoid hitching
-        if(compositequeue.length() > 1)
-        {
-            // sort by priority: one-time textures first, then by age
-            compositequeue.sort([](Texture *a, Texture *b) {
-                bool aonce = a->delay <= 0 && a->rendered < 2;
-                bool bonce = b->delay <= 0 && b->rendered < 2;
-                
-                if(aonce != bonce) return aonce > bonce;
-                return a->last < b->last;
-            });
-            
-            // rotate starting position to distribute load
-            compositerotation = (compositerotation + 1) % compositequeue.length();
-        }
-        
-        compositelastschedule = ticks;
-    }
 
-    static vector<Texture *> &getactivecomposites()
-    {
-        static vector<Texture *> active;
-        active.setsize(0);
-        
-        if(compositequeue.empty()) return active;
-        
-        uint starttime = SDL_GetTicks();
-        
-        // process from rotation point to distribute load
-        for(int i = 0; i < compositequeue.length(); i++)
-        {
-            if(compositemaxtime > 0 && int(SDL_GetTicks() - starttime) >= compositemaxtime) break;
-            
-            int idx = (compositerotation + i) % compositequeue.length();
-            Texture *t = compositequeue[idx];
-            
-            active.add(t);
-            
-            // update stats for animated textures
-            if(t->delay > 0)
-            {
-                texstats *ts = compositestats.access(t->name);
-                if(ts)
-                {
-                    ts->lastupdate = compositelastschedule;
-                    ts->updatecount++;
-                }
-            }
+            compentry &e = compositequeue.add();
+            e.t = t;
+            e.wait = wait;
+            e.elapsed = elapsed;
         }
-        
-        return active;
+
+        // one-time textures first, then those on a fixed schedule, then oldest first so budget-skipped textures catch up
+        compositequeue.sort([](const compentry &a, const compentry &b) {
+            bool aonce = !a.t->delay, bonce = !b.t->delay;
+            if(aonce != bonce) return aonce > bonce;
+            bool afixed = a.t->delay < 0, bfixed = b.t->delay < 0;
+            if(afixed != bfixed) return afixed > bfixed;
+            return a.t->last < b.t->last;
+        });
     }
 
     GLenum compformat(int format = -1)
@@ -7745,8 +8821,7 @@ namespace UI
     {
         if(!name || !*name || !pushsurface(SURFACE_COMPOSITE))
         {
-            if(msg || compositedebug) conoutf(colourred, "Cannot create null composite texture: %s", name);
-            popsurface();
+            if(msg || compositedebug) conoutf(colourred, "Cannot create null composite texture: %s", name ? name : "<null>");
             return notexture; // need a name
         }
 
@@ -7755,6 +8830,7 @@ namespace UI
         {
             // Strip GC flag with gc=false
             if(!gc && t->type&Texture::GC) t->type &= ~Texture::GC;
+            if(identflags&IDF_MAP) t->mapdef = true;
             popsurface();
             return t;
         }
@@ -7793,7 +8869,7 @@ namespace UI
                 }
                 if(matchstring(cmd, len, "comp"))
                 {
-                    if(*arg[0]) delay = max(atoi(arg[0]), 0);
+                    if(*arg[0]) delay = atoi(arg[0]); // negative is a fixed rate that ignores compositemindelay
                     if(*arg[1]) ssize = atof(arg[1]);
                     if(*arg[2]) bpp = clamp(atoi(arg[2]), 0, 4);
                     iscomposite = true;
@@ -7826,7 +8902,7 @@ namespace UI
             argidx = 2;
             delay = max(atoi(list[1]), 0);
             if(list.length() >= 4) ssize = atof(list[3]);
-            if(list.length() >= 5) bpp = clamp(atoi(list[3]), 0, 4);
+            if(list.length() >= 5) bpp = clamp(atoi(list[4]), 0, 4);
         }
 
         char *cname = list[0], *args = list.length() >= (argidx + 1) ? list[argidx] : NULL;
@@ -7840,33 +8916,31 @@ namespace UI
         Window *w = surface->windows.find(cname, NULL);
         if(!w)
         {
-            if(msg || compositedebug) conoutf(colourred, "Failed to locate composite UI: %s (%s)", cname, name);
             list.deletearrays();
             popsurface();
+            Texture *r = t ? NULL : textureredirect(name, tclamp, mipit, msg, gc, true); // a reload keeps what it had
+            if(r) return r;
+            if(!t) filemissing(name);
+            if(msg || compositedebug) conoutf(colourred, "Failed to locate composite UI: %s", name);
             return notexture;
         }
 
         GLint oldfbo = renderfbo; // necessary as a texture can load at pretty much any point in the frame
-        poke(true);
 
         GLERROR;
-        GLuint fbo = t ? t->fbo : 0;
-        if(fbo)
-        {
-            glDeleteFramebuffers_(1, &fbo);
-            fbo = 0;
+        if(t)
+        { // reloading, don't leave deleted names behind if this fails
+            if(t->fbo) glDeleteFramebuffers_(1, &t->fbo);
+            if(t->id) glDeleteTextures(1, &t->id);
+            t->fbo = t->id = 0;
         }
+        GLuint fbo = 0;
         glGenFramebuffers_(1, &fbo);
         glBindFramebuffer_(GL_FRAMEBUFFER, fbo);
         renderfbo = fbo;
 
         GLenum format = compformat(bpp);
-        GLuint id = t ? t->id : 0;
-        if(id)
-        {
-            glDeleteTextures(1, &id);
-            id = 0;
-        }
+        GLuint id = 0;
         glGenTextures(1, &id);
         createtexture(id, tsize, tsize, NULL, tclamp, mipit ? 3 : 0, format, GL_TEXTURE_2D, 0, 0, 0, true, format, true);
 
@@ -7900,6 +8974,7 @@ namespace UI
             t->args = args ? newstring(args) : NULL;
         }
         t->type = Texture::IMAGE | Texture::COMPOSITE | Texture::ALPHA;
+        if(identflags&IDF_MAP) t->mapdef = true; // stays set, a texture Map script shares with the user keeps its arguments
         t->tclamp = tclamp;
         t->mipmap = mipit;
         if(gc) t->type |= Texture::GC;
@@ -7911,7 +8986,7 @@ namespace UI
         t->delay = delay;
         t->id = id;
         t->fbo = fbo;
-        t->used = t->last = uiclockticks;
+        t->used = t->last = getclockticks();
 
         bool hastex = false;
         loopv(surface->texs)
@@ -7941,6 +9016,12 @@ namespace UI
         return t;
     }
 
+    void removecomposite(Texture *t)
+    {
+        Surface *s = surfaces[SURFACE_COMPOSITE];
+        if(s) s->texs.removeobj(t);
+    }
+
     void reloadcomp()
     {
         enumerate(textures, Texture, t,
@@ -7968,7 +9049,9 @@ namespace UI
 
     void updatetextures()
     {
-        if(!pushsurface(SURFACE_COMPOSITE)) return;
+        static bool updating = false;
+        if(updating || !pushsurface(SURFACE_COMPOSITE)) return; // progress() can call back in while compositing
+        updating = true;
 
         bool found = false;
         int oldhudw = hudw, oldhudh = hudh, oldsf = surfaceformat;
@@ -7977,30 +9060,29 @@ namespace UI
         poke(true);
 
         schedulecomposite(surface->texs, uiclockticks);
-        vector<Texture *> &active = getactivecomposites();
+        CSPERFADD(compqueued, compositequeue.length());
+        Uint64 starttime = SDL_GetPerformanceCounter(), budget = Uint64(compositemaxtime) * SDL_GetPerformanceFrequency() / 1000;
 
-        loopv(active)
-        {
-            Texture *t = active[i];
-            int delay = 0;
-            t->update(delay, uiclockticks, compositemindelay);
+        loopv(compositequeue)
+        {   // always render at least one, skipped textures are older and go first next frame
+            if(i && budget && SDL_GetPerformanceCounter() - starttime >= budget) break;
+
+            Texture *t = compositequeue[i].t;
+            int wait = compositequeue[i].wait, elapsed = compositequeue[i].elapsed;
 
             found = true;
+            CSPERFINC(compdone);
             poke(false);
-
-            if(delay >= 0 && compositerewind)
-            {
-                uicurtime = uiclockticks - t->last;
-                int offset = delay > 1 ? (uiclockticks - t->last) % delay : delay;
-                if(offset > 0)
-                {
-                    uilastmillis -= int(offset * timescale / 100.f);
-                    uitotalmillis -= offset;
-                }
-            }
+            // time since this texture last rendered, bounded after pauses or skips
+            if(t->rendered) uicurtime = clamp(elapsed, 0, COMPOSITEMAXCURTIME);
 
             GLERROR;
-            if(!t->fbo) glGenFramebuffers_(1, &t->fbo);
+            bool created = false;
+            if(!t->fbo)
+            {
+                glGenFramebuffers_(1, &t->fbo);
+                created = true;
+            }
             glBindFramebuffer_(GL_FRAMEBUFFER, t->fbo);
             renderfbo = t->fbo;
 
@@ -8009,13 +9091,18 @@ namespace UI
                 if(!t->format) t->format = compformat();
                 glGenTextures(1, &t->id);
                 createtexture(t->id, t->w, t->w, NULL, t->tclamp, t->mipmap ? 3 : 0, t->format, GL_TEXTURE_2D, 0, 0, 0, true, t->format, true);
-                glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->id, 0);
+                created = true;
             }
 
             GLERROR;
-            if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            if(created) glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->id, 0);
+            if(created && glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
             {
-                conoutf(colourred, "Failed rendering composite texture framebuffer: %s [%u / %u]", t->name, t->id, t->fbo);
+                if(!t->rendered || compositedebug) conoutf(colourred, "Failed rendering composite texture framebuffer: %s [%u / %u]", t->name, t->id, t->fbo);
+                glDeleteFramebuffers_(1, &t->fbo); // recreated and checked again on retry
+                t->fbo = 0;
+                t->rendered = 2; // one-time textures give up, animated ones retry at their own rate
+                t->last = uiclockticks;
                 continue;
             }
 
@@ -8029,6 +9116,7 @@ namespace UI
             if(w)
             {
                 w->setarg(t->args ? t->args : "", -1);
+                compmapdef = t->mapdef;
 
                 surface->show(w);
                 surface->build();
@@ -8042,28 +9130,24 @@ namespace UI
                 }
 
                 surface->hide(w);
+                compmapdef = false;
+                loopvj(uiargs) uiargs[j]->flags &= ~IDF_MAP;
             }
 
-            t->last = uiclockticks;
+            // keep the cadence by carrying over how late this update was
+            t->last = wait > 1 && elapsed >= 0 ? uiclockticks - (elapsed % wait) : uiclockticks;
 
             if(t->rendered < 2) t->rendered++;
-            else if(delay < 0)
-            {
-                if(t->fbo)
-                {
-                    glDeleteFramebuffers_(1, &t->fbo);
-                    t->fbo = 0;
-                }
-                loopvj(surface->texs) if(surface->texs[j] == t)
-                {
-                    surface->texs.remove(j);
-                    break;
-                }
+            if(!t->delay && t->rendered >= 2 && t->fbo)
+            { // one-time textures are finished, recreated on demand when reloaded
+                glDeleteFramebuffers_(1, &t->fbo);
+                t->fbo = 0;
             }
         }
 
         popsurface();
         poke(false);
+        updating = false;
 
         if(found)
         {
@@ -8075,7 +9159,7 @@ namespace UI
             glViewport(0, 0, hudw, hudh);
         }
     }
-    ICOMMANDV(0, compositecount, surfaces[SURFACE_COMPOSITE] ? surfaces[SURFACE_COMPOSITE]->texs.length() : 0);
+    ICOMMANDV(IDF_SAFE, compositecount, surfaces[SURFACE_COMPOSITE] ? surfaces[SURFACE_COMPOSITE]->texs.length() : 0);
 
     static const int surforder[SURFACE_ALL] = { SURFACE_FOREGROUND, SURFACE_VISOR, SURFACE_BACKGROUND, SURFACE_WORLD };
 
@@ -8090,8 +9174,20 @@ namespace UI
         }
         uicurtime = curtime;
 
+        if(pushsurface(SURFACE_WORLD))
+        {   // the World surface only takes input with the cursor over one of its windows, so find where it is first
+            loopv(surface->children)
+            {
+                Window *w = (Window *)surface->children[i];
+                if(w->visible && w->allowinput && !w->attached) w->calchit();
+            }
+            popsurface();
+        }
+
         int oldinput = surfaceinput;
-        loopi(SURFACE_ALL)
+        int textsurface = textfocussurface();
+        if(textsurface >= 0 && surfaces[textsurface]) surfaceinput = textsurface;
+        else loopi(SURFACE_ALL)
         {
             Surface *s = surfaces[surforder[i]];
             if(!s || !s->allowinput(true, true)) continue;
@@ -8108,9 +9204,12 @@ namespace UI
 
     void build(bool noview)
     {
-        if(uihidden) return;
-
-        readyeditors();
+        textbuildframe++;
+        if(uihidden)
+        {
+            checktextfields();
+            return;
+        }
 
         loopi(SURFACE_ALL)
         {
@@ -8123,7 +9222,7 @@ namespace UI
             popsurface();
         }
 
-        flusheditors();
+        checktextfields();
     }
 
     void render(int stype)

@@ -8,48 +8,38 @@ void setlightdir(vec &dir, float yaw, float pitch)
     clearradiancehintscache();
 }
 
-#define PIESKYVARS(name, type) \
-    CVARF(IDF_MAP, sunlight##name, 0xA0A090, \
-    { \
-        if(!checkmapvariant(type)) return; \
-        clearradiancehintscache(); \
-        cleardeferredlightshaders(); \
-        clearshadowcache(); \
-    }); \
-    FVARF(IDF_MAP, sunlightscale##name, 0, 1, 16, if(checkmapvariant(type)) clearradiancehintscache()); \
-    vec sunlightdir##name(0, 0, 1); \
-    extern float sunlightpitch##name; \
-    FVARF(IDF_MAP, sunlightyaw##name, 0, 0, 360, setlightdir(sunlightdir##name, sunlightyaw##name, sunlightpitch##name)); \
-    FVARF(IDF_MAP, sunlightpitch##name, -90, 90, 90, setlightdir(sunlightdir##name, sunlightyaw##name, sunlightpitch##name)); \
+MPVDECL(CVARF, IDF_MAP, sunlight, 0xA0A090,
+{
+    if(!checkmapvariant(id)) return;
+    clearradiancehintscache();
+    cleardeferredlightshaders();
+    clearshadowcache();
+});
+MPVDECL(FVARF, IDF_MAP, sunlightscale, 0, 1, 16, if(checkmapvariant(id)) clearradiancehintscache());
 
-PIESKYVARS(, MPV_DEFAULT);
-PIESKYVARS(alt, MPV_ALTERNATE);
+// each variant's sun direction, from its yaw and pitch
+vec sunlightdir(0, 0, 1), sunlightdiralt(0, 0, 1);
+extern float sunlightyaw, sunlightyawalt, sunlightpitch, sunlightpitchalt;
+static void setsunlightdir(ident *id)
+{
+    if(id->flags&IDF_VARIANTALT) setlightdir(sunlightdiralt, sunlightyawalt, sunlightpitchalt);
+    else setlightdir(sunlightdir, sunlightyaw, sunlightpitch);
+}
+MPVDECL(FVARF, IDF_MAP, sunlightyaw, 0, 0, 360, setsunlightdir(id));
+MPVDECL(FVARF, IDF_MAP, sunlightpitch, -90, 90, 90, setsunlightdir(id));
 
-#define GETSKYPIE(name, type) \
-    type getpie##name() \
-    { \
-        if(checkmapvariant(MPV_ALTERNATE)) return sun##name##alt; \
-        return sun##name; \
-    }
+#define GETSKYPIE(name, type) type getpie##name() { return MPV(sun##name); }
 
-#define GETSKYPIEDARK(name, type) \
-    type getpie##name() \
-    { \
-        static bvec res; \
-        res = checkmapvariant(MPV_ALTERNATE) ? sun##name##alt : sun##name; \
-        res.mul(game::darkness(DARK_SUN)); \
-        return res; \
-    }
-
-GETSKYPIEDARK(light, const bvec &);
+GETSKYPIE(light, const bvec &);
 GETSKYPIE(lightscale, float);
 GETSKYPIE(lightdir, const vec &);
 GETSKYPIE(lightyaw, float);
 GETSKYPIE(lightpitch, float);
 
-bool getlightfx(const extentity &e, int *radius, int *spotlight, vec *color, bool normalize)
+// mapcheck: only whether the map has the light and its effects, not whether this player's settings draw them
+bool getlightfx(const extentity &e, int *radius, int *spotlight, vec *color, bool normalize, bool mapcheck)
 {
-    if(!entities::isallowed(e)) return false;
+    if(!(mapcheck ? entities::isallowedmap(e) : entities::isallowed(e))) return false;
 
     if(color)
     {
@@ -68,7 +58,7 @@ bool getlightfx(const extentity &e, int *radius, int *spotlight, vec *color, boo
     {
         extentity &f = *ents[e.links[i]];
 
-        if(f.type != ET_LIGHTFX || f.attrs[0] < 0 || f.attrs[0] >= LFX_MAX || !entities::isallowed(f)) continue;
+        if(f.type != ET_LIGHTFX || f.attrs[0] < 0 || f.attrs[0] >= LFX_MAX || !(mapcheck ? entities::isallowedmap(f) : entities::isallowed(f))) continue;
 
         bool hastrigger = false;
         loopvk(f.links) if(ents.inrange(f.links[k]) && ents[f.links[k]]->type != ET_LIGHT)
@@ -165,13 +155,6 @@ void brightencube(cube &c)
 {
     if(!c.ext) newcubeext(c, 0, false);
     memcpy(c.ext->surfaces, brightsurfaces, sizeof(brightsurfaces));
-}
-
-void setsurfaces(cube &c, const surfaceinfo *surfs, const vertinfo *verts, int numverts)
-{
-    if(!c.ext || c.ext->maxverts < numverts) newcubeext(c, numverts, false);
-    memcpy(c.ext->surfaces, surfs, sizeof(c.ext->surfaces));
-    memcpy(c.ext->verts(), verts, numverts*sizeof(vertinfo));
 }
 
 void setsurface(cube &c, int orient, const surfaceinfo &src, const vertinfo *srcverts, int numsrcverts)
@@ -397,7 +380,7 @@ void show_calclight_progress()
     progress(amt, "Computing lighting.. (ESC to abort)");
 }
 
-static void calcsurfaces(cube &c, const ivec &co, int size, int usefacemask, int preview = 0)
+static void calcsurfaces(cube &c, const ivec &co, int size, int usefacemask)
 {
     surfaceinfo surfaces[6];
     vertinfo litverts[6*2*MAXFACEVERTS];
@@ -485,32 +468,11 @@ static void calcsurfaces(cube &c, const ivec &co, int size, int usefacemask, int
             numlitverts += numverts;
         }
 
-        if(preview) { surf.numverts |= preview; continue; }
-
         int surflayer = LAYER_TOP;
-        if(vslot.layer)
-        {
-            int x1 = curlitverts[numverts-1].x, y1 = curlitverts[numverts-1].y, x2 = x1, y2 = y1;
-            loopj(numverts-1)
-            {
-                const vertinfo &v = curlitverts[j];
-                x1 = min(x1, int(v.x));
-                y1 = min(y1, int(v.y));
-                x2 = max(x2, int(v.x));
-                y2 = max(y2, int(v.y));
-            }
-            x2 = max(x2, x1+1);
-            y2 = max(y2, y1+1);
-            x1 = (x1>>3) + (co.x&~0xFFF);
-            y1 = (y1>>3) + (co.y&~0xFFF);
-            x2 = ((x2+7)>>3) + (co.x&~0xFFF);
-            y2 = ((y2+7)>>3) + (co.y&~0xFFF);
-            surflayer = calcblendlayer(x1, y1, x2, y2);
-        }
+        if(vslot.layer) surflayer = calcblendlayer(i, pos, numverts);
         surf.numverts |= surflayer;
     }
-    if(preview) setsurfaces(c, surfaces, litverts, numlitverts);
-    else loopk(6)
+    loopk(6)
     {
         surfaceinfo &surf = surfaces[k];
         if(surf.used())
@@ -551,62 +513,65 @@ static void calcsurfaces(cube *c, const ivec &co, int size)
     }
 }
 
-static inline bool previewblends(cube &c, const ivec &o, int size)
+// the layer calclight gives a face, so bringing faces up to date leaves a lit map as it is
+static int faceblendlayer(const cube &c, int orient, const ivec &o, int size)
 {
-    if(isempty(c) || c.material&MAT_ALPHA) return false;
-    int usefacemask = 0;
-    loopj(6) if(c.texture[j] != DEFAULT_SKY && lookupvslot(c.texture[j], false).layer)
-        usefacemask |= visibletris(c, j, o, size)<<(4*j);
-    if(!usefacemask) return false;
-    int layer = calcblendlayer(o.x, o.y, o.x + size, o.y + size);
-    if(!(layer&LAYER_BOTTOM))
-    {
-        if(!c.ext) return false;
-        bool blends = false;
-        loopi(6) if(c.ext->surfaces[i].numverts&LAYER_BOTTOM)
-        {
-            c.ext->surfaces[i].brighten();
-            blends = true;
-        }
-        return blends;
-    }
-    calcsurfaces(c, o, size, usefacemask, layer);
-    return true;
+    if(c.texture[orient] == DEFAULT_SKY || !lookupvslot(c.texture[orient], false).layer) return LAYER_TOP;
+    // a face merged into another is drawn by the face holding the merge
+    if(c.merged&(1<<orient) && !(c.ext && c.ext->surfaces[orient].numverts&MAXFACEVERTS)) return LAYER_TOP;
+    if(!visibletris(c, orient, o, size)) return LAYER_TOP;
+    return calcfaceblendlayer(c, orient, o, size);
 }
 
-static bool previewblends(cube *c, const ivec &co, int size, const ivec &bo, const ivec &bs)
+// updates only the layers of faces whose paint changed, keeping their vertices, normals and merges, so a map whose
+// layers are up to date is left exactly as it was
+static bool previewblends(cube &c, const ivec &o, int size)
+{
+    if(isempty(c)) return false;
+    bool changed = false;
+    loopi(6)
+    {
+        int layer = faceblendlayer(c, i, o, size), cur = c.ext ? c.ext->surfaces[i].numverts&LAYER_BLEND : 0;
+        if(layer == (cur ? cur : LAYER_TOP)) continue;
+        if(!c.ext) brightencube(c);
+        surfaceinfo &surf = c.ext->surfaces[i];
+        surf.numverts = (surf.numverts&MAXFACEVERTS) | layer;
+        changed = true;
+    }
+    return changed;
+}
+
+static bool previewblends(cube *c, const ivec &co, int size, const ivec &bbmin, const ivec &bbmax)
 {
     bool changed = false;
-    loopoctabox(co, size, bo, bs)
+    loopoctabox(co, size, bbmin, bbmax)
     {
         ivec o(i, co, size);
+        if(!(c[i].children ? previewblends(c[i].children, o, size/2, bbmin, bbmax) : previewblends(c[i], o, size))) continue;
+        changed = true;
         cubeext *ext = c[i].ext;
-        if(ext && ext->va && ext->va->hasmerges)
+        if(ext && ext->va)
         {
-            changed = true;
             destroyva(ext->va);
             ext->va = NULL;
-            invalidatemerges(c[i], co, size, true);
-        }
-        if(c[i].children ? previewblends(c[i].children, o, size/2, bo, bs) : previewblends(c[i], o, size))
-        {
-            changed = true;
-            ext = c[i].ext;
-            if(ext && ext->va)
-            {
-                destroyva(ext->va);
-                ext->va = NULL;
-            }
         }
     }
     return changed;
 }
 
-void previewblends(const ivec &bo, const ivec &bs)
+bool calcblendsurfaces(const ivec &bbmin, const ivec &bbmax)
 {
-    updateblendtextures(bo.x, bo.y, bo.x+bs.x, bo.y+bs.y);
-    if(previewblends(worldroot, ivec(0, 0, 0), worldsize/2, bo, bs))
-        commitchanges(true);
+    // merges stay inside their merge node, and the face holding one has the layer for all of it
+    extern int maxmerge;
+    int msize = 1<<maxmerge;
+    ivec lo = ivec(bbmin).mask(~(msize-1)), hi = ivec(bbmax).add(msize-1).mask(~(msize-1)).min(worldsize);
+    return previewblends(worldroot, ivec(0, 0, 0), worldsize/2, lo, hi);
+}
+
+void previewblends(const ivec &bbmin, const ivec &bbmax)
+{
+    updateblendtextures(bbmin, bbmax);
+    if(calcblendsurfaces(bbmin, bbmax)) commitchanges(true);
 }
 
 extern int filltjoints;

@@ -7,7 +7,7 @@
 #define LOG_FILE "log.txt"
 
 extern int version, versioning, versionmajor, versionminor, versionpatch, versionbuild, versionplatform, versionarch, versionisserver, versioncrc, versionsteamid;
-extern char *versionstring, *versionname, *versionfname, *versionuname, *versionvname, *versionrelease, *versionurl, *versioncopy, *versiondesc, *versionmaster, *versionplatname, *versionplatlongname, *versionbranch, *versionrevision, *versiondiscordid;
+extern char *versionstring, *versionname, *versionfname, *versionuname, *versionvname, *versionrelease, *versionurl, *versioncopy, *versionauthors, *versionpublisher, *versionrdns, *versiondesc, *versionmaster, *versionplatname, *versionplatlongname, *versionbranch, *versionrevision, *versiondiscordid;
 #define CUR_VER_MAKE(a,b,c) (((a)<<16) | ((b)<<8) | (c))
 #define CUR_VER CUR_VER_MAKE(VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH)
 #define CUR_VERSION (VERSION_MAJOR*100)+(VERSION_MINOR*10)+VERSION_PATCH
@@ -27,7 +27,7 @@ extern const char *getverstr();
 
 #define sup_platform(a) (a >= 0 && a < MAX_PLATFORMS)
 #define sup_arch(a) (a == 32 || a == 64)
-#define sup_var(a) VERSION_VNAME"_" a
+#define sup_var(a) tempformatstring("%s_%s", versionvname, a)
 
 extern const char *platnames[MAX_PLATFORMS], *platlongnames[MAX_PLATFORMS];
 #define plat_name(a) (sup_platform(a) ? platnames[a] : "unk")
@@ -43,6 +43,18 @@ extern const char *timestr(int dur, int style = 0);
 #else
 #define SI64 "%llu"
 #endif
+namespace joinlink
+{
+    extern int islink(const char *s);
+    extern bool validhost(const char *host, int len = -1);
+    extern bool parse(const char *link, char *host, int &port);
+    extern bool handoff(const char *host, int port);
+    extern bool steamlaunch();
+    extern void queue(const char *host, int port);
+    extern void start();
+    extern void update();
+}
+
 namespace cdpi
 {
     enum { NONE = 0, SWCLIENT = 1<<0, SWSERVER = 1<<1, DISCORD = 1<<2, ALL = SWCLIENT|SWSERVER|DISCORD, STEAM = SWCLIENT|SWSERVER };
@@ -76,37 +88,66 @@ extern void cleanupserver();
 extern void serverslice(uint timeout = 0);
 extern int updatetimer(bool limit);
 
-extern void setupmaster();
-extern void checkmaster();
-extern void cleanupmaster();
-extern void reloadmaster();
-extern int masterserver, masterport;
-extern char *masterip;
-extern int nextcontrolversion();
+namespace master
+{
+    extern void setup();
+    extern void check();
+    extern void cleanup();
+    extern void reload();
+    extern void loadfiles();
+    extern int nextcontrolversion();
+    extern int getcontrolversion();
+    extern int getcontrolchanges();
+    extern int controlchanged(int type);
+    extern int masterserver, masterport;
+    extern char *masterip;
+    extern void recheckviewers();
+}
 
+#include "json.h"
 #include "http.h"
 #include "irc.h"
+
+// select's fd_set holds socket numbers below FD_SETSIZE, Windows counts sockets instead
+#ifdef WIN32
+#define SOCKETSETVALID(sock) true
+#else
+#define SOCKETSETVALID(sock) ((sock) < FD_SETSIZE)
+#endif
 
 extern const char * const disc_reasons[];
 struct ipinfo
 {
-    enum { ALLOW = 0, BAN, MUTE, LIMIT, EXCEPT, SYNCTYPES, TRUST = SYNCTYPES, MAXTYPES };
+    enum { ALLOW = 0, BAN, MUTE, LIMIT, EXCEPT, SYNCTYPES, TRUST = SYNCTYPES, REAP, BLOCK, WATCH, PROXY, MAXTYPES }; // BLOCK: shut out of the master, which is all it does; PROXY: a reverse proxy whose X-Forwarded-For is believed, only ever from the server's own config
     enum { TEMPORARY = 0, INTERNAL, LOCAL, GLOBAL };
-    enet_uint32 ip, mask;
-    int type, flag, time, version;
+    enum { SRC_SERVER = 0, SRC_PLAYER, SRC_AUTO, SRC_MASTER, SRC_MAX }; // what added it, only players have an adder name
+    enet_uint32 ip, mask, addip;
+    int type, flag, time, version, id, source, addpriv, added, expires; // added: seconds since the epoch, 0 when not known; expires: when the master removes it, 0 never
     char *reason;
+    string name, handle, addname, addhandle; // who it was applied to and who added it
 
-    ipinfo() : ip(0), mask(0), type(-1), flag(TEMPORARY), time(-1), version(-1), reason(NULL) {}
+    static int lastid;
+
+    ipinfo() : ip(0), mask(0), addip(0), type(-1), flag(TEMPORARY), time(-1), version(-1), id(++lastid), source(SRC_SERVER), addpriv(0), added(0), expires(0), reason(NULL)
+    {
+        name[0] = handle[0] = addname[0] = addhandle[0] = '\0';
+    }
     ~ipinfo()
     {
         if(reason) delete[] reason;
     }
+
+    // the master's, which a game server can't remove: sent to it, or on the master its own list, which it sends to every server
+    bool global() const { return flag == GLOBAL || (flag == LOCAL && master::masterserver); }
 };
 extern vector<ipinfo> control;
-extern const char *ipinfotypes[ipinfo::MAXTYPES];
+extern bool ownserveraddress(enet_uint32 host, int port);
+extern const char *ipinfotypes[];
 extern void addipinfo(vector<ipinfo> &info, int type, const char *name, const char *reason = NULL);
 extern char *printipinfo(const ipinfo &info, char *buf = NULL);
 extern ipinfo *checkipinfo(vector<ipinfo> &info, int type, enet_uint32 ip);
+extern ipinfo *checkcontrol(vector<ipinfo> &info, int type, enet_uint32 ip, bool trust = false);
+extern bool globalexcept(vector<ipinfo> &info, enet_uint32 ip);
 extern void writecfg(const char *name = "config.cfg", int flags = IDF_PERSIST);
 extern void rehash(bool reload = true);
 extern void fatalsignal(int signum);
@@ -138,6 +179,8 @@ extern SDL_Window *screen;
 extern int screenw, screenh, refreshrate, renderw, renderh, hudw, hudh;
 
 // rendertext
+#define FONT_RADIUS_DEFAULT 10 // texels the distance field reaches either side of a glyph's outline, for a package without fontradius
+
 struct font
 {
     struct charinfo
@@ -150,9 +193,10 @@ struct font
     vector<Texture *> texs;
     vector<charinfo> chars;
     int charoffset;
-    float defaultw, defaulth, maxw, maxh, scale, mw, mh, bordermin, bordermax, outlinemin, outlinemax;
+    float defaultw, defaulth, maxw, maxh, scale, mw, mh, bordermin, bordermax, outlinemin, outlinemax, radius, thicken;
+    bool mono, outline;
 
-    font() : name(NULL) {}
+    font() : name(NULL), mono(false), outline(false) {}
     ~font() { DELETEA(name); }
 };
 extern float textscale, curtextscale;
@@ -167,7 +211,12 @@ extern font *curfont;
 extern Shader *textshader;
 extern const matrix4x3 *textmatrix;
 extern void reloadfonts();
-extern char *textfontdef, *textfontbold, *textfontlogo, *textfontoutline, *textfonttool;
+extern char *textfontdef, *textfontbold, *textfontitalic, *textfontbolditalic,
+            *textfontmono, *textfontmonobold, *textfontmonoitalic, *textfontmonobolditalic,
+            *textfontlogo, *textfontoutline, *textfontoutlinebold, *textfontoutlineitalic, *textfontoutlinebolditalic,
+            *textfontoutlinemono, *textfontoutlinemonobold, *textfontoutlinemonoitalic, *textfontoutlinemonobolditalic,
+            *textfonttool;
+extern int textparsed;
 
 enum
 {
@@ -176,11 +225,20 @@ enum
     TEXT_UPWARD         = 1<<2,
     TEXT_BALLOON        = 1<<3,
     TEXT_MODCOL         = 1<<4,
+    TEXT_BOLD           = 1<<5,
+    TEXT_ITALIC         = 1<<6,
+    TEXT_MONO           = 1<<7,
+    TEXT_STYLE          = TEXT_BOLD|TEXT_ITALIC|TEXT_MONO,
 
     TEXT_ALIGN          = 3<<8,
     TEXT_LEFT_JUSTIFY   = 0<<8,
     TEXT_CENTERED       = 1<<8,
     TEXT_RIGHT_JUSTIFY  = 2<<8,
+
+    TEXT_NO_PARSE       = 1<<10,
+    TEXT_STRIKE         = 1<<11,
+    TEXT_UNDERLINE      = 1<<12,
+    TEXT_DECO           = TEXT_STRIKE|TEXT_UNDERLINE,
 
     TEXT_LEFT_UP        = TEXT_UPWARD|TEXT_LEFT_JUSTIFY,
     TEXT_CENTER_UP      = TEXT_UPWARD|TEXT_CENTERED,
@@ -192,6 +250,7 @@ enum
 };
 
 extern font *findfont(const char *name);
+extern font *findstylefont(int style, font *base = NULL);
 extern bool setfont(font *id);
 extern bool setfont(const char *name = NULL);
 extern bool pushfont(font *id);
@@ -221,12 +280,39 @@ static inline void text_pos(const char *str, int cursor, int &cx, int &cy, float
     cy = int(cyf);
 }
 
+// the descriptions usage.cfg sets, in order, with the sections of the variables pages they go under
+extern int numdescsections();
+extern const char *getdescsection(int n, int &level, int &parent, const char *&about);
+extern int numdescs();
+extern ident *getdesc(int n, int &section);
+
+// docs
+namespace docs
+{
+    struct layout;
+    extern layout *newlayout();
+    extern void freelayout(layout *l);
+    extern float update(layout *l, const char *path, float width, float scale);
+    extern bool found(layout *l);
+    extern void draw(layout *l, float sx, float sy, float y1, float y2, int hover);
+    extern int hittest(layout *l, float x, float y);
+    extern const char *linkhref(layout *l, int link);
+    extern float anchory(layout *l, const char *name);
+}
+
 // texture
-extern int hwtexsize, hwcubetexsize, hwmaxaniso, maxtexsize, hwtexunits, hwvtexunits;
+extern int hwtexsize, hwcubetexsize, hwmaxaniso, maxtexsize, hwtexunits, hwvtexunits, hwtexbuffersize;
 extern bool loadedshaders;
 
 extern Texture *textureloaded(const char *name);
 extern Texture *textureload(const char *name, int tclamp = 0, bool mipit = true, bool msg = true, bool gc = false);
+#define OUTLINECOPY_PAD 1.3f // an outline copy's canvas is this much bigger than the image it copies, leaving room for the outline
+#define OUTLINECOPY_SPREAD 0.36f // how far an outline copy's field runs from its edge to 0 or 1, as a share of the image's longest side
+extern Texture *outlinetexture(Texture *t);
+extern bool porttexture(const char *name, string &out, int *colour);
+extern bool portsky(const char *base, string &out);
+extern void portslots();
+extern Texture *textureredirect(const char *name, int tclamp, bool mipit, bool msg, bool gc, bool composite);
 extern int texalign(const void *data, int w, int bpp);
 extern bool floatformat(GLenum format);
 extern void cleanuptexture(Texture *t);
@@ -235,12 +321,16 @@ extern Texture *cubemapload(const char *name, bool mipit = true, bool msg = true
 extern void drawcubemap(int size, const vec &o, float yaw, float pitch, bool onlysky = false);
 extern void loadshaders();
 extern void setuptexparameters(int tnum, const void *pixels, int tclamp, int filter, GLenum format = GL_RGB, GLenum target = GL_TEXTURE_2D, bool swizzle = false);
+extern bool loadimagedata(const char *name, ImageData &d);
+extern void uploadimagedata(GLuint &id, ImageData &d, int tclamp);
 extern void createtexture(int tnum, int w, int h, const void *pixels, int tclamp, int filter, GLenum component = GL_RGB, GLenum target = GL_TEXTURE_2D, int pw = 0, int ph = 0, int pitch = 0, bool resize = true, GLenum format = GL_FALSE, bool swizzle = false);
 extern void create3dtexture(int tnum, int w, int h, int d, const void *pixels, int tclamp, int filter, GLenum component = GL_RGB, GLenum target = GL_TEXTURE_3D, bool swizzle = false);
 extern void blurtexture(int n, int bpp, int w, int h, uchar *dst, const uchar *src, int margin = 0);
 extern void blurnormals(int n, int w, int h, bvec *dst, const bvec *src, int margin = 0);
 extern GLuint setuppostfx(int w, int h, GLuint outfbo = 0);
 extern void cleanuppostfx(bool fullclean = false);
+extern void cleanupbackground();
+extern void drawbackgroundmist(int n);
 extern void renderpostfx(GLuint outfbo = 0);
 extern ushort closestenvmap(const vec &o);
 extern ushort closestenvmap(int orient, const ivec &o, int size);
@@ -278,7 +368,7 @@ extern bool pvsoccludedsphere(const vec &center, float radius);
 extern bool waterpvsoccluded(int height);
 extern void setviewcell(const vec &p);
 extern void savepvs(stream *f);
-extern void loadpvs(stream *f, int numpvs);
+extern bool loadpvs(stream *f, int numpvs);
 extern int getnumviewcells();
 
 static inline bool pvsoccluded(const ivec &bborigin, int size)
@@ -287,22 +377,22 @@ static inline bool pvsoccluded(const ivec &bborigin, int size)
 }
 
 // rendergl
-extern bool hasVAO, hasTR, hasTSW, hasPBO, hasFBO, hasAFBO, hasDS, hasTF, hasCBF, hasS3TC, hasFXT1, hasLATC, hasRGTC, hasAF, hasFBB, hasFBMS, hasTMS, hasMSS, hasFBMSBS, hasUBO, hasMBR, hasDB2, hasDBB, hasTG, hasTQ, hasPF, hasTRG, hasTI, hasHFV, hasHFP, hasDBT, hasDC, hasDBGO, hasEGPU4, hasGPU4, hasGPU5, hasBFE, hasEAL, hasCR, hasOQ2, hasES2, hasES3, hasCB, hasCI, hasTS;
-extern int glversion, glslversion, glcompat;
+extern bool hasS3TC, hasFXT1, hasLATC, hasAF, hasMSS, hasFBMSBS, hasDBB, hasTG, hasDBT, hasDBGO, hasGPU5, hasES2, hasES3, hasCI, hasTS;
+extern int glvertexviewport;
+extern int glversion, glslversion;
 extern char *gfxvendor, *gfxrenderer, *gfxversion;
 extern int maxdrawbufs, maxdualdrawbufs;
 
 enum {
-    DRAWTEX_NONE = 0, DRAWTEX_ENVMAP, DRAWTEX_SCENE, DRAWTEX_MAP, DRAWTEX_MINIMAP, DRAWTEX_MODELPREVIEW, DRAWTEX_HALO, DRAWTEX_MAX,
+    DRAWTEX_NONE = 0, DRAWTEX_ENVMAP, DRAWTEX_SCENE, DRAWTEX_MAP, DRAWTEX_MINIMAP, DRAWTEX_MODELPREVIEW, DRAWTEX_AURA, DRAWTEX_MAX,
     DRAWTEX_GAME = (1<<DRAWTEX_NONE)|(1<<DRAWTEX_SCENE),
-    DRAWTEX_GAMEHALO = (1<<DRAWTEX_NONE)|(1<<DRAWTEX_SCENE)|(1<<DRAWTEX_HALO),
     DRAWTEX_VIEW = (1<<DRAWTEX_NONE)|(1<<DRAWTEX_SCENE)|(1<<DRAWTEX_MAP),
-    DRAWTEX_HAZE = (1<<DRAWTEX_NONE)|(1<<DRAWTEX_ENVMAP)|(1<<DRAWTEX_SCENE)|(1<<DRAWTEX_MAP),
+    DRAWTEX_HAZE = (1<<DRAWTEX_NONE)|(1<<DRAWTEX_SCENE)|(1<<DRAWTEX_MAP),
     DRAWTEX_DARK = (1<<DRAWTEX_NONE)|(1<<DRAWTEX_ENVMAP)|(1<<DRAWTEX_SCENE)
 };
 
 extern int vieww, viewh;
-extern float curfov, fovy, aspect, forceaspect;
+extern float curfov, restfov, fovy, aspect, forceaspect;
 extern float nearplane;
 extern int farplane;
 extern bool hdrfloat;
@@ -336,6 +426,7 @@ extern bool findorientation(vec &o, float yaw, float pitch, vec &pos, float mult
 extern void safefindorientation(vec &o, float yaw, float pitch, vec &pos, float multiplier = 2.0f);
 extern void setavatarscale(float fov, float zscale);
 extern void renderavatar();
+extern void rendertags();
 extern bool hasnoview();
 extern void drawminimap();
 extern void enablepolygonoffset(GLenum type, float scale = 1.0f);
@@ -357,11 +448,12 @@ extern void zerofogcolor();
 extern void resetfogcolor();
 extern float calcfogdensity(float dist);
 extern float calcfogcull();
+extern float findsurface(int fogmat, const vec &v, int &abovemat);
 
 namespace modelpreview
 {
     extern void start(int x, int y, int w, int h, float pitch = -15, float roll = 0, float fov = 0, bool background = true, bool scissor = false, vec translate = vec(0, 0, 0));
-    extern void end(GLuint outfbo, const vec &skycol = vec(0.1f, 0.1f, 0.1f), const vec &suncol = vec(0.6f, 0.6f, 0.6f), const vec &sundir = vec(0, -1, 2), const vec &excol_ = vec(0.f, 0.f, 0.f), const vec &exdir_ = vec(0, 0, 0));
+    extern void end(GLuint outfbo, const vec &skycol = vec(0.1f, 0.1f, 0.1f), const vec &suncol = vec(0.6f, 0.6f, 0.6f), const vec &sundir = vec(0, -1, 2), const vec &excol_ = vec(0.f, 0.f, 0.f), const vec &exdir_ = vec(0, 0, 0), float opacity = 1, const vec4 &rim = vec4(0, 0, 0, 3), float glow = 0);
 }
 
 struct timer;
@@ -436,7 +528,7 @@ extern int gscale, gscalecubic, gscalenearest;
 
 #define DARK_ENUM(en, um) \
     en(um, Environment, ENV) en(um, Glow, GLOW) en(um, Sunlight, SUN) en(um, Particles, PART) \
-    en(um, Halo, HALO) en(um, UI, UI) en(um, Maximum, MAX)
+    en(um, Aura, AURA) en(um, UI, UI) en(um, Maximum, MAX)
 ENUM_DLN(DARK);
 
 #define LIGHTTILE_MAXW 16
@@ -465,17 +557,19 @@ static inline void masktiles(uint *tiles, float sx1, float sy1, float sx2, float
 }
 
 enum { SM_NONE = 0, SM_REFLECT, SM_CUBEMAP, SM_CASCADE, SM_SPOT };
+#define SHADOWSIDEGROUP(k) ((k) ? 0x1A : 0x25) // the sides of a point light's shadow that keep (0) and flip (1) the culling of +X, as their views don't all have the same handedness
 
-extern int shadowmapping;
+extern int shadowmapping, shadowmapsize, smfilter, smborder, smborder2, lodmodels, lodmodelshadow;
 
 extern vec shadoworigin, shadowdir;
 extern float shadowradius, shadowbias, currentdepthscale;
 extern int shadowside, shadowspot, shadowtransparent;
 extern matrix4 shadowmatrix;
 
-extern void loaddeferredlightshaders();
+extern void loaddeferredlightshaders(bool nogi = false);
 extern void cleardeferredlightshaders();
 extern void clearshadowcache();
+extern void clearshadowmapcache();
 
 extern void rendervolumetric();
 extern void cleanupvolumetric();
@@ -486,7 +580,7 @@ extern void findshadowmms();
 extern int calcshadowinfo(const extentity &e, vec &origin, float &radius, vec &spotloc, int &spotangle, float &bias);
 extern int dynamicshadowvas();
 extern int dynamicshadowvabounds(int mask, vec &bbmin, vec &bbmax);
-extern void rendershadowmapworld();
+extern void rendershadowmapworld(int sides = 0);
 extern void batchshadowmapmodels(bool skipmesh = false);
 extern void rendershadowatlas();
 extern void renderrsmgeom(bool dyntex = false);
@@ -504,6 +598,9 @@ extern int calcbbcsmsplits(const ivec &bbmin, const ivec &bbmax);
 extern int calcspherecsmsplits(const vec &center, float radius);
 extern int calcbbrsmsplits(const ivec &bbmin, const ivec &bbmax);
 extern int calcspherersmsplits(const vec &center, float radius);
+extern float shadowtexelscale(const vec &center, int mask);
+extern int calcshadowmapsize(float radius, int spot, float dist);
+extern bool shadowculled(const vec &center, float radius, int shadowmask);
 
 static inline bool sphereinsidespot(const vec &dir, int spot, const vec &center, float radius)
 {
@@ -535,14 +632,19 @@ extern void initgbuffer();
 extern bool usepacknorm();
 extern void maskgbuffer(const char *mask);
 extern void bindgdepth();
+extern void binduidepth();
 extern void setupscreenparams();
-extern void preparegbuffer(bool depthclear = true);
+extern void preparegbuffer(bool depthclear = true, bool resetbatches = true);
 extern void rendergbuffer(bool depthclear = true);
 extern void shadesky();
 extern void shadegbuffer();
 extern void shademinimap(const vec &color = vec(-1, -1, -1));
-extern void shademodelpreview(GLuint outfbo, int x, int y, int w, int h, bool background = true, bool scissor = false, const vec &skycol = vec(0.1f, 0.1f, 0.1f), const vec &suncol = vec(0.6f, 0.6f, 0.6f), const vec &sundir = vec(0, -1, 2), const vec &excol_ = vec(0.f, 0.f, 0.f), const vec &exdir_ = vec(0, 0, 0));
+extern void shademodelpreview(GLuint outfbo, int x, int y, int w, int h, bool background = true, bool scissor = false, const vec &skycol = vec(0.1f, 0.1f, 0.1f), const vec &suncol = vec(0.6f, 0.6f, 0.6f), const vec &sundir = vec(0, -1, 2), const vec &excol_ = vec(0.f, 0.f, 0.f), const vec &exdir_ = vec(0, 0, 0), float opacity = 1, const vec4 &rim = vec4(0, 0, 0, 3), float glow = 0);
 extern void renderearlydepth();
+extern void copyareadepth();
+extern void renderareas();
+extern void clearareas();
+extern void renderuidepth();
 extern void rendertransparent();
 extern void renderao();
 extern void loadhdrshaders(int aa = AA_UNUSED);
@@ -581,14 +683,34 @@ extern bool haveselent();
 extern undoblock *copyundoents(undoblock *u);
 extern void pasteundoent(int idx, const entbase &ue, int *attrs, int numattrs);
 extern void pasteundoents(undoblock *u);
+struct entslotuse // what still refers to a slot: live entities, undo and redo records, and the copy buffers
+{
+    int ents;
+    bool history, copied;
+
+    entslotuse() : ents(0), history(false), copied(false) {}
+    bool used() const { return ents > 0 || history || copied; }
+    void add(const entslotuse &u) { ents += u.ents; history = history || u.history; copied = copied || u.copied; }
+};
+extern bool entslotlist(int type, int &offset, int &numslots);
+extern void findentslotuse(int type, vector<entslotuse> &use);
+extern bool noslotedit();
+extern bool entslotfree(int type, const char *what, int slot = -1, int last = -1);
+extern void remapentslots(int type, const vector<int> &remap);
+extern int cullentslots(int type, int from, int to, vector<int> &remap, int &held);
+extern void cullentslotsmsg(const char *what, int removed, int held);
 
 // octaedit
 extern int texpaneltimer;
 extern void cancelsel();
 extern void addundo(undoblock *u);
+extern void textureslotuse(int from, bool &world, bool &history, bool &copied);
+extern void undoentslots(int type, int offset, const vector<int> *remap, vector<entslotuse> *use);
 extern void commitchanges(bool force = false);
 extern void changed(const ivec &bbmin, const ivec &bbmax, bool commit = true);
 extern void changed(const block3 &sel, bool commit = true);
+extern int undoserial;
+extern bool sendeditcubes(const block3 &b, int serial);
 extern void tryedit();
 extern editinfo *localedit;
 
@@ -612,10 +734,12 @@ extern void cleanupprefabs();
 extern ivec worldmin, worldmax, nogimin, nogimax;
 extern vector<tjoint> tjoints;
 extern vector<vtxarray *> varoot, valist;
+extern int touchtexfaces;
 
 extern ushort encodenormal(const vec &n);
 extern vec decodenormal(ushort norm);
 extern void guessnormals(const vec *pos, int numverts, vec *normals);
+extern void calctexgen(VSlot &vslot, int orient, vec4 &sgen, vec4 &tgen);
 extern void reduceslope(ivec &n);
 extern void findtjoints();
 extern void octarender();
@@ -632,13 +756,17 @@ extern int oqfrags;
 extern float alphafrontsx1, alphafrontsx2, alphafrontsy1, alphafrontsy2, alphabacksx1, alphabacksx2, alphabacksy1, alphabacksy2, alpharefractsx1, alpharefractsx2, alpharefractsy1, alpharefractsy2;
 extern uint alphatiles[LIGHTTILE_MAXH];
 extern int blankgeom;
-extern vtxarray *visibleva;
+extern void cleartouchtex();
+extern vtxarray *visibleva, *shadowva;
 
 extern void visiblecubes(bool cull = true);
+extern void saveocclusion();
+extern void restoreocclusion();
 extern void setvfcP(const vec &bbmin = vec(-1, -1, -1), const vec &bbmax = vec(1, 1, 1));
 extern void rendergeom();
 extern int findalphavas();
 extern void renderalphageom(int side);
+extern void renderalphadepth();
 extern void renderalphashadow(bool cullside = false);
 extern void rendermapmodels();
 extern void rendertransparentmapmodels();
@@ -647,6 +775,7 @@ extern void cleanupva();
 
 extern bool isfoggedsphere(float rad, const vec &cv);
 extern int isvisiblesphere(float rad, const vec &cv);
+extern plane vfcP[5];
 extern int isvisiblebb(const ivec &bo, const ivec &br);
 extern bool bboccluded(const ivec &bo, const ivec &br);
 
@@ -694,9 +823,10 @@ extern void renderdecals();
 
 struct shadowmesh;
 extern void clearshadowmeshes();
-extern void genshadowmeshes();
+extern void genshadowmeshes(bool loading = true);
+extern void changedshadowmeshes();
 extern shadowmesh *findshadowmesh(int idx, extentity &e);
-extern void rendershadowmesh(shadowmesh *m);
+extern void rendershadowmesh(shadowmesh *m, int sides = 0);
 
 // dynlight
 
@@ -725,6 +855,7 @@ extern int optimizematsurfs(materialsurface *matbuf, int matsurfs);
 extern void setupmaterials(int start = 0, int len = 0);
 extern int findmaterials();
 extern void rendermaterialmask();
+extern void renderareamaterials();
 extern void renderliquidmaterials();
 extern void rendersolidmaterials();
 extern void rendereditmaterials();
@@ -740,48 +871,45 @@ extern float watersx1, watersy1, watersx2, watersy2;
     { \
         switch(mat&MATF_INDEX) \
         { \
-            default: case 0: \
-                if(checkmapvariant(MPV_ALTERNATE)) return name##var##alt; \
-                return name##var; \
-            case 1: \
-                if(checkmapvariant(MPV_ALTERNATE)) return name##2##var##alt; \
-                return name##2##var; \
-            case 2: \
-                if(checkmapvariant(MPV_ALTERNATE)) return name##3##var##alt; \
-                return name##3##var; \
-            case 3: \
-                if(checkmapvariant(MPV_ALTERNATE)) return name##4##var##alt; \
-                return name##4##var; \
+            default: case 0: return MPV(name##var); \
+            case 1: return MPV(name##2##var); \
+            case 2: return MPV(name##3##var); \
+            case 3: return MPV(name##4##var); \
         } \
     }
 
-#define GETMATIDXVARDARK(name, var, type) \
-    type get##name##var(int mat) \
+// a material colour is a world colour: the map's var is its base, read when world colours are resolved, and the getter reads the result
+#define GETMATIDXCOLBASE(name, var) \
+    const bvec &get##name##var##base(int mat) \
     { \
-        static bvec res; \
         switch(mat&MATF_INDEX) \
         { \
-            default: case 0: \
-                res = checkmapvariant(MPV_ALTERNATE) ? name##var##alt : name##var; break; \
-            case 1: \
-                res = checkmapvariant(MPV_ALTERNATE) ? name##2##var##alt : name##2##var; break; \
-            case 2: \
-                res = checkmapvariant(MPV_ALTERNATE) ? name##3##var##alt : name##3##var; break; \
-            case 3: \
-                res = checkmapvariant(MPV_ALTERNATE) ? name##4##var##alt : name##4##var; break; \
+            default: case 0: return MPV(name##var); \
+            case 1: return MPV(name##2##var); \
+            case 2: return MPV(name##3##var); \
+            case 3: return MPV(name##4##var); \
         } \
-        res.mul(game::darkness(DARK_ENV)); \
-        return res; \
     }
 
+#define GETMATIDXCOL(name, var, slot) \
+    GETMATIDXCOLBASE(name, var) \
+    bvec get##name##var(int mat) { return getworldcol(slot + (mat&MATF_INDEX)); }
+
 extern int getwaterenabled(int mat);
-extern const bvec &getwatercolour(int mat);
-extern const bvec &getwaterdeepcolour(int mat);
-extern const bvec &getwaterdeepfade(int mat);
-extern const bvec &getwaterreflectcolour(int mat);
-extern const bvec &getwaterrefractcolour(int mat);
-extern const bvec &getwaterfallcolour(int mat);
-extern const bvec &getwaterfallrefractcolour(int mat);
+extern bvec getwatercolour(int mat);
+extern const bvec &getwatercolourbase(int mat);
+extern bvec getwaterdeepcolour(int mat);
+extern const bvec &getwaterdeepcolourbase(int mat);
+extern bvec getwaterdeepfade(int mat);
+extern const bvec &getwaterdeepfadebase(int mat);
+extern bvec getwaterreflectcolour(int mat);
+extern const bvec &getwaterreflectcolourbase(int mat);
+extern bvec getwaterrefractcolour(int mat);
+extern const bvec &getwaterrefractcolourbase(int mat);
+extern bvec getwaterfallcolour(int mat);
+extern const bvec &getwaterfallcolourbase(int mat);
+extern bvec getwaterfallrefractcolour(int mat);
+extern const bvec &getwaterfallrefractcolourbase(int mat);
 extern int getwaterfog(int mat);
 extern int getwaterdeep(int mat);
 extern int getwaterspec(int mat);
@@ -792,7 +920,8 @@ extern int getwaterreflectstep(int mat);
 extern float getwaterfallscrollx(int mat);
 extern float getwaterfallscrolly(int mat);
 
-extern const bvec &getwateredgecolour(int mat);
+extern bvec getwateredgecolour(int mat);
+extern const bvec &getwateredgecolourbase(int mat);
 extern float getwateredgefade(int mat);
 extern float getwateredgedist(int mat);
 extern float getwateredgebright(int mat);
@@ -803,7 +932,8 @@ extern float getwateredgespeed(int mat);
 extern float getwateredgebrightbump(int mat);
 
 extern int getlavaenabled(int mat);
-extern const bvec &getlavacolour(int mat);
+extern bvec getlavacolour(int mat);
+extern const bvec &getlavacolourbase(int mat);
 extern int getlavafog(int mat);
 extern float getlavaglowmin(int mat);
 extern float getlavaglowmax(int mat);
@@ -814,15 +944,20 @@ extern float getlavafallscrollx(int mat);
 extern float getlavafallscrolly(int mat);
 
 extern int getglassenabled(int mat);
-extern const bvec &getglasscolour(int mat);
+extern bvec getglasscolour(int mat);
+extern const bvec &getglasscolourbase(int mat);
 extern float getglassrefract(int mat);
 extern int getglassspec(int mat);
 
 extern int getvolfogenabled(int mat);
-extern const bvec &getvolfogcolour(int mat);
-extern const bvec &getvolfogdeepcolour(int mat);
-extern const bvec &getvolfogdeepfade(int mat);
-extern const bvec &getvolfogtexcolour(int mat);
+extern bvec getvolfogcolour(int mat);
+extern const bvec &getvolfogcolourbase(int mat);
+extern bvec getvolfogdeepcolour(int mat);
+extern const bvec &getvolfogdeepcolourbase(int mat);
+extern bvec getvolfogdeepfade(int mat);
+extern const bvec &getvolfogdeepfadebase(int mat);
+extern bvec getvolfogtexcolour(int mat);
+extern const bvec &getvolfogtexcolourbase(int mat);
 extern int getvolfogdist(int mat);
 extern int getvolfogdeep(int mat);
 extern int getvolfogtexture(int mat);
@@ -839,19 +974,24 @@ extern void renderdepthfog(int mat, float blend);
 extern void preloadwatershaders(bool force = false);
 
 // server
-extern void retrieveservers(vector<char> &data);
 extern void localclienttoserver(int chan, ENetPacket *);
 extern bool serveroption(char *opt);
 extern void localconnect(bool force = true);
+extern bool hasedits();
 extern void localdisconnect();
 
 // serverbrowser
-extern void addserver(const char *name, int port, int priority = 0, const char *desc = NULL, const char *handle = NULL, const char *flags = NULL, const char *branch = NULL);
+extern serverinfo *addserver(const char *name, int port, int priority = 0, const char *desc = NULL, const char *handle = NULL, const char *flags = NULL, const char *branch = NULL, int source = serverinfo::MANUAL);
+extern void loadservercfg();
+extern serverinfo *presenceserver(bool &listed);
+extern void checkserverlist();
 extern void writeservercfg();
 
 // client
 extern char *connectname;
 extern int connectport, discmillis;
+extern bool discleanup;
+extern bool isvalidurl(char *href);
 extern void localservertoclient(int chan, ENetPacket *packet);
 extern bool connected(bool attempt = true, bool local = true);
 extern void connectserv(const char *name = NULL, int port = MASTER_PORT, const char *password = NULL);
@@ -874,6 +1014,7 @@ extern ENetPeer *curpeer, *connpeer;
 #endif
 
 #define MOD_SHIFTS (KMOD_LSHIFT|KMOD_RSHIFT)
+extern int getmodstate();
 
 extern void writehistory();
 extern char *pastetext(char *buf = NULL, size_t len = 0);
@@ -882,10 +1023,11 @@ extern const char *addreleaseaction(char *s);
 extern tagval *addreleaseaction(ident *id, int numargs);
 extern const char *getkeyname(int code);
 extern int findkeycode(char *key);
+extern int numkeycodes(); // how many keys have names, which only grows as keymap.cfg names them
 
-extern bigstring consolebuf;
-extern int consolemillis, consolepos, consolestay, consoleecho, consolevars, completeoffset, completesize;
-extern char *consoleaction, *consoleprompt;
+struct TextBuffer;
+extern TextBuffer consoleline;
+extern int consolemillis, consolerevision, consolestay, consoleecho, consolevars, completeoffset, completesize;
 extern bool consolerun;
 
 // main
@@ -936,6 +1078,18 @@ extern void getfps(int &fps, int &bestdiff, int &worstdiff);
 extern void swapbuffers(bool overlay = true);
 extern Uint32 getclockticks();
 extern Uint32 getclockmillis();
+extern void clockreset();
+
+// movie
+extern int moviepace;
+namespace recorder
+{
+    extern bool isrecording();
+    extern int step();
+    extern void start(const char *name);
+    extern void stop(bool restore = true);
+    extern void capture(bool overlay);
+}
 
 enum { KR_CONSOLE = 1<<0, KR_UI = 1<<1, KR_EDITMODE = 1<<2 };
 
@@ -955,6 +1109,7 @@ extern void conline(int color, const char *sf, int type = CON_DEBUG);
 
 // physics
 extern int dynentsize;
+extern bool rayface(const vec &o, const vec &ray, float maxdist, vec &hitpos, vec &norm, int &orient, ushort &texture);
 extern bool overlapsdynent(const vec &o, float radius);
 extern void rotatebb(vec &center, vec &radius, int yaw, int pitch = 0, int roll = 0);
 extern bool getsight(const vec &o, float yaw, float pitch, const vec &q, vec &v, float mdist, float fovx, float fovy);
@@ -966,13 +1121,15 @@ extern void fixrange(float &yaw, float &pitch, bool full = false);
 extern char *maptitle, *mapauthor, *mapname, *maptext, *mapdesc;
 extern int mapcrc, maploading, mapsaving, mapvariant, mapeffects;
 extern bool checkmapvariant(int variant);
+// whether a Variant variable's ident is the one for the active Map variant, for its change callback
+static inline bool checkmapvariant(ident *id) { return checkmapvariant(id->flags&IDF_VARIANTALT ? MPV_ALTERNATE : MPV_DEFAULT); }
 extern void changemapvariant(int variant);
 extern bool checkmapeffects(int fxlevel);
 
 // world
 extern vector<int> outsideents;
 extern int envmapradius;
-extern int worldscale, worldsize;
+extern int worldscale, worldsize, _emptymap;
 extern void entcancel();
 extern void entitiesinoctanodes();
 extern void freeoctaentities(cube &c);
@@ -985,29 +1142,79 @@ extern bool entselectionbox(extentity &e, vec &eo, vec &es, bool full = false);
 struct mapmodelinfo { string name; model *m, *collide; };
 
 extern vector<mapmodelinfo> mapmodels;
+extern void portmapmodels();
 
 extern float transmdlsx1, transmdlsy1, transmdlsx2, transmdlsy2;
 extern uint transmdltiles[LIGHTTILE_MAXH];
 
 extern void loadskin(const char *dir, const char *altdir, Texture *&skin, Texture *&masks);
+
+// a model draw's per-instance state, which model shaders fetch from a texture buffer as mdlrecordtexels RGBA32UI texels, in the layout config/glsl/model.cfg reads
+#define TEX_MDLRECORDS 15 // the texture unit the records are bound to
+struct mdlrecord
+{
+    vec pos;             // the model's origin in the world
+    float size;          // the scale the rotation leaves out
+    short rotation[4];   // the rotation as a quaternion, each snorm16
+    float windphase;     // the sway's phase offset
+    half fullbright;     // how much fullbright the instance asks for, where the skin doesn't set it
+    half winddist;       // how much of the wind shows at its distance
+    vec wind;            // the wind pushing it, in world space
+    uint windback;       // the side the wind can't push it past, snorm 10:10:10
+    hvec4 color, matbright;
+    uint material[3];    // four RGB8 colours, the fourth in the top byte of each
+    uint rimlight;       // RGB8 colour and its strength over mdlrimbrightmax
+    uint streakcolour;   // the streak's RGB8 colour
+    half streakprogress, streakbright; // how far across the streak has swept, 0 to 1, and its strength
+    half streaksharp, streakglow;      // how thin its line of light is and how much it glows
+    half rimsharp, rimglow;            // how tightly the rim light hugs the silhouette and how much it glows
+};
+static_assert(sizeof(mdlrecord)%16 == 0, "mdlrecord must be whole RGBA32UI texels");
+
+extern int mdlrecordtexels, mdlrimbrightmax;
+
+extern mdlrecord &addmdlrecord();
+extern int mdlrecordgen;
+extern int mdlinstdraws, mdlinstances; // the instanced draws of models this frame, and the instances they drew
 extern void resetmodelbatches();
 extern void startmodelquery(occludequery *query);
 extern void endmodelquery();
-extern void rendershadowmodelbatches(bool dynmodel = true);
+extern void rendershadowmodelbatches(bool dynmodel = true, int sides = 0);
 extern void shadowmaskbatchedmodels(bool dynshadow = true, bool noavatar = false);
 extern void rendermapmodelbatches();
 extern void rendermodelbatches();
 extern void rendertransparentmodelbatches(int stencil = 0);
-extern void renderhalomodelbatches(bool ontop);
+extern bool transdepthmodels;
+extern void rendertransdepthmodelbatches();
+extern void renderauramaskbatches();
+extern void clearauramodels();
 extern bool mapmodelvisible(extentity &e, int n, int colvis = 0, bool shadowpass = false);
 extern void getmapmodelstate(extentity &e, entmodelstate &mdl);
-extern void rendermapmodel(int idx, entmodelstate &state, bool tpass = false);
+extern void rendermapmodel(int idx, entmodelstate &state, bool tpass = false, int ent = -1);
+extern int modelbatchgen;
+extern int fullbrightmodels, windmodels;
+extern void updatemapmodelholds();
+extern int mapmodelhold(int n);
+extern void forgetmapmodelrecords(int ent);
+extern model *prepmapmodel(int idx, entmodelstate &state);
+extern void batchmapmodel(model *m, const entmodelstate &state, bool tpass = false, int ent = -1);
+extern model *shadowmapmodellod(model *m, const vec &center, float radius, float lodscale, bool nolod, int &visible);
+extern void addmapmodelbatch(model *m, const entmodelstate &state, int visible, bool tpass = false, int ent = -1);
+// what a light's gathering knows of a map model, so drawing its shadow needn't look at its state
+#define SHADOWMM_FORCEDYNAMIC (1<<0) // spins with the time
+#define SHADOWMM_STATICSHADOW (1<<1) // can be left still in cached shadows far enough from the camera
+#define SHADOWMM_WINDY (1<<2) // sways in the wind
+#define SHADOWMM_NOINSTANCE (1<<3) // its animation keeps it from sharing a draw
+extern void addshadowmapmodel(model *m, int ent, int visible, const vec &o, float radius, int bits);
+extern const entmodelstate &getshadowmapmodelstate(int n);
 extern void clearbatchedmapmodels();
 extern void preloadusedmapmodels(bool msg = false, bool bih = false);
-extern int batcheddynamicmodels();
+extern int batchedshadowmodels(uint *sides);
 extern int batcheddynamicmodelbounds(int mask, vec &bbmin, vec &bbmax);
 extern void cleanupmodels();
+extern void clearmodel(const char *name, bool msg);
 extern int showmapmodels;
+namespace modeledit { extern void update(); extern void built(); }
 
 static inline model *loadmapmodel(int n)
 {
@@ -1023,7 +1230,7 @@ static inline mapmodelinfo *getmminfo(int n) { return mapmodels.inrange(n) ? &ma
 
 // renderparticles
 extern int particlelayers;
-extern bool hazeparticles;
+extern bool hashazeparticles();
 
 enum { PL_ALL = 0, PL_UNDER, PL_OVER, PL_NOLAYER };
 
@@ -1036,7 +1243,7 @@ extern void updateparticles();
 extern void debugparticles();
 extern void renderparticles(int layer = PL_ALL);
 extern void initparticlehaze();
-extern void renderhazeparticles(GLuint hazertex, bool hazemix);
+extern void renderhazeparticles();
 extern void cleanupparticles();
 
 extern void regular_part_create(int type, int fade, const vec &p, int color = colourwhite, float size = 4, float blend = 1, int hintcolor = 0, float hintblend = 0, float gravity = 0, int collide = 0, physent *pl = NULL, int delay = 0, float sizechange = 0, int envcolor = 0xFFFFFF, float envblend = 0.5f);
@@ -1052,15 +1259,20 @@ extern void part_explosion(const vec &dest, float maxsize, int type, int fade = 
 extern void part_spawn(const vec &o, const vec &v, float z, uchar type, int amt = 1, int fade = 1, int color = colourwhite, float size = 4, float blend = 1, int hintcolor = 0, float hintblend = 0, float gravity = 0, int collide = 0, int envcolor = 0xFFFFFF, float envblend = 0.5f);
 extern void part_flares(const vec &o, const vec &v, float z1, const vec &d, const vec &w, float z2, uchar type, int amt = 1, int fade = 1, int color = colourwhite, float size = 4, float blend = 1, int hintcolor = 0, float hintblend = 0, float gravity = 0, int collide = 0, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f);
 extern void part_portal(const vec &o, float size, float blend = 1, float yaw = 0, float pitch = 0, int type = PART_PORTAL, int fade = 1, int color = colourwhite, GLuint envmap = 0, float envblend = 1, float destyaw = 0, float destpitch = 0, int hintcolor = 0, float hintblend = 0);
-extern void part_icons(const vec &o, Texture *tex, int type, float size = 2, float blend = 1, float gravity = 0, int collide = 0, int fade = 1, int color = colourwhite, int hintcolor = 0, float hintblend = 0, float start = 0, float length = 1, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f);
-extern void part_icon(const vec &o, Texture *tex, float size = 2, float blend = 1, float gravity = 0, int collide = 0, int fade = 1, int color = colourwhite, int hintcolor = 0, float hintblend = 0, float start = 0, float length = 1, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f);
-extern void part_icon_ontop(const vec &o, Texture *tex, float size = 2, float blend = 1, float gravity = 0, int collide = 0, int fade = 1, int color = colourwhite, int hintcolor = 0, float hintblend = 0, float start = 0, float length = 1, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f);
+extern void part_icons(const vec &o, Texture *tex, int type, float size = 2, float blend = 1, float gravity = 0, int collide = 0, int fade = 1, int color = colourwhite, int hintcolor = 0, float hintblend = 0, float start = 0, float length = 1, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f, float outline = 0);
+extern void part_icon(const vec &o, Texture *tex, float size = 2, float blend = 1, float gravity = 0, int collide = 0, int fade = 1, int color = colourwhite, int hintcolor = 0, float hintblend = 0, float start = 0, float length = 1, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f, float outline = 0);
+extern void part_icon_ontop(const vec &o, Texture *tex, float size = 2, float blend = 1, float gravity = 0, int collide = 0, int fade = 1, int color = colourwhite, int hintcolor = 0, float hintblend = 0, float start = 0, float length = 1, physent *pl = NULL, int envcolor = 0xFFFFFF, float envblend = 0.5f, float outline = 0);
 extern void part_line(const vec &o, const vec &v, float size = 1, float blend = 1, int fade = 1, int color = colourwhite, int type = PART_LINE);
 extern void part_triangle(const vec &o, float yaw, float pitch, float size = 1, float blend = 1, int fade = 1, int color = colourwhite, bool fill = true, int type = PART_TRIANGLE);
 extern void part_dir(const vec &o, float yaw, float pitch, float length = 1, float size = 1, float blend = 1, int fade = 1, int color = colourpink, int interval = 0, bool fill = true);
 extern void part_trace(const vec &o, const vec &v, float size = 1, float blend = 1, int fade = 1, int color = colourwhite, int interval = 0, bool fill = true);
 extern void part_ellipse(const vec &o, const vec &v, float size = 1, float blend = 1, int fade = 1, int color = colourwhite, int axis = 0, bool fill = false, int type = PART_ELLIPSE);
 extern void part_radius(const vec &o, const vec &v, float size = 1, float blend = 1, int fade = 1, int color = colourcyan, bool fill = false);
+// height 0 is a sphere, otherwise a cylinder reaching that far above and below; colour is linear and may be brighter than 1, blend is
+// its strength, edge the width of the band inside the edge, fill how far inward a fill fades at fillblend against the band, darken how
+// much the band darkens what's under it; it's full on surfaces up to slopeat degrees from flat and gone by slopecut, 180 paints all,
+// leaving the band at wallband and the fill at wallfill of their strength on walls
+extern void addarea(const vec &o, float radius, float height, const vec &colour, float blend, float edge, float fill, float fillblend, float darken, float slopeat, float slopecut, float wallband, float wallfill);
 extern void part_cone(const vec &o, const vec &dir, float radius, float angle = 0.f, float size = 1, float blend = 1, int fade = 1, int color = colourcyan, bool fill = false, int spokenum = 15, int type = PART_CONE);
 
 // stain
@@ -1122,34 +1334,72 @@ extern void drawfadedslice(float start, float length, float x, float y, float si
 
 // grass
 extern void loadgrassshaders();
-extern void generategrass();
 extern void rendergrass();
 extern void cleanupgrass();
+extern void cleanupeditgrid();
+extern void changedgrass();
+extern void importgrassscale(float scale);
+extern bool isgrassmapvar(const char *name);
+extern bool importgrassmapvar(const char *name, float val);
+extern void resetgrassimport();
+extern void importgrasscolour(int colour);
+extern void importgrasstint(VSlot &vs, int colour);
+extern void bakegrassimport();
+extern void checkgrassbladeshape(int shape);
+extern void checkgrassheadshape(int shape);
+extern void resetgrassshapewarnings();
+extern int getgrassbladeshapeparts(int n);
+extern bool getgrassbladeshapepart(int n, int part, const vec2 *&points, int &num, bool &open);
+extern void rendershadowgrass(float texelsize);
 
 // blendmap
+#define BLENDMAP_LEGACY 1                // a map header's blendmap: one blendmap for the whole map
+#define BLENDMAP_SLICED 2                // a map header's blendmap: one blendmap per slice along each axis
+
 extern int blendpaintmode;
 
-struct BlendMapCache;
-extern BlendMapCache *newblendmapcache();
-extern void freeblendmapcache(BlendMapCache *&cache);
-extern bool setblendmaporigin(BlendMapCache *cache, const ivec &o, int size);
-extern bool hasblendmap(BlendMapCache *cache);
-extern uchar lookupblendmap(BlendMapCache *cache, const vec &pos);
 extern void resetblendmap();
 extern void enlargeblendmap();
 extern void shrinkblendmap(int octant);
 extern void optimizeblendmap();
 extern void stoppaintblendmap();
 extern void trypaintblendmap();
-extern void renderblendbrush(GLuint tex, float x, float y, float w, float h);
+extern void cleanupblendstampdepth();
+extern bool renderblendstampdepth(const matrix4 &stampmatrix, const vec &camera, int w, int h, const ivec &bbmin, const ivec &bbmax, vector<float> &dists);
+extern void renderblendbrush(GLuint tex, const vec4 &axis, const vec4 &sgen, const vec4 &tgen, float w, float h, float reach, const ivec &bbmin, const ivec &bbmax);
 extern void renderblendbrush();
 extern bool loadblendmap(stream *f, int info);
 extern void saveblendmap(stream *f);
-extern uchar shouldsaveblendmap();
-extern bool usesblendmap(int x1 = 0, int y1 = 0, int x2 = worldsize, int y2 = worldsize);
-extern int calcblendlayer(int x1, int y1, int x2, int y2);
-extern void updateblendtextures(int x1 = 0, int y1 = 0, int x2 = worldsize, int y2 = worldsize);
-extern void bindblendtexture(const ivec &p);
+extern int blendmapformat();
+struct BlendXform
+{
+    int perm[3], sign[3], offset[3];
+
+    BlendXform();
+    vec apply(const vec &p) const;
+    void then(const BlendXform &next);
+    BlendXform inverse() const;
+    int orient(int o) const;
+    bool aligned() const;
+    static BlendXform translate(const ivec &d);
+    static BlendXform flip(int dim, int lo, int hi);
+    static BlendXform rotate(int dim, const ivec &o, int size);
+};
+extern void copyblendregion(const ivec &bbmin, const ivec &bbmax, vector<uchar> &buf);
+extern bool blendregionbox(const uchar *data, int len, ivec &bbmin, ivec &bbmax);
+extern bool pasteblendregion(const uchar *data, int len, const BlendXform &xf, ivec &dstmin, ivec &dstmax);
+extern bool pasteblendregion(const uchar *data, int len, const ivec &o, float scale, ivec &dstmin, ivec &dstmax);
+extern void convertblendmap();
+extern void blendchanged(const ivec &bbmin, const ivec &bbmax);
+extern void makeblendundo(const ivec &bbmin, const ivec &bbmax, int stroke = 0);
+extern void cancelblendundo();
+extern bool sendblendpaint(const vector<uchar> &buf);
+extern bool applyblenddelta(const uchar *data, int len, ivec &bbmin, ivec &bbmax);
+extern void pruneblendmap(bool msg);
+extern int calcblendlayer(int orient, const vec *pos, int numverts);
+extern int calcfaceblendlayer(const cube &c, int orient, const ivec &co, int size);
+extern void updateblendtextures(const ivec &bbmin = ivec(0, 0, 0), const ivec &bbmax = ivec(worldsize, worldsize, worldsize));
+extern void bindblendtexture();
 extern void clearblendtextures();
 extern void cleanupblendmap();
 
@@ -1203,7 +1453,7 @@ struct RenderBuffer
 
 struct RenderSurface
 {
-    enum { GENERIC = 0, HALO, HAZE, VISOR, VIEW, MAX };
+    enum { GENERIC = 0, AURA, HAZE, VISOR, VIEW, MAX };
 
     int type = GENERIC, origvieww = 0, origviewh = 0;
     GLuint origfbo = 0;
@@ -1230,26 +1480,28 @@ struct RenderSurface
     virtual bool copy(int index, GLuint fbo, int w, int h, bool linear = true, bool restore = false);
 };
 
-extern int debughalo;
-extern int halodist;
-extern float haloblend, halotolerance, haloaddz;
+extern int debugaura;
+extern int auradist;
+extern int rimlights;
 
-struct HaloSurface : RenderSurface
+struct AuraSurface : RenderSurface
 {
-    enum { DEPTH = 0, ONTOP, COMBINE, MAX };
+    int numauras = 0;
+    vec2 boundsmin = vec2(1, 1), boundsmax = vec2(0, 0);
 
-    HaloSurface() { type = RenderSurface::HALO; }
-    ~HaloSurface() { destroy(); }
+    AuraSurface() { type = RenderSurface::AURA; }
+    ~AuraSurface() { destroy(); }
 
     bool check();
+    void reset();
+    void add(const vec &center, float radius);
 
     void checkformat(int &w, int &h, GLenum &f, GLenum &t, int &n) override;
-    int create(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_RECTANGLE, int count = 1) override;
-    bool render(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_RECTANGLE, int count = 1) override;
-    bool build(int x = 0, int y = 0, int w = 0, int h = 0);
+    int create(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_2D, int count = 1) override;
+    bool render(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_2D, int count = 1) override;
     bool draw(int x = 0, int y = 0, int w = 0, int h = 0) override;
 };
-extern HaloSurface halosurf;
+extern AuraSurface aurasurf;
 
 extern int debughaze;
 
@@ -1261,31 +1513,45 @@ extern float gethazemindist();
 extern float gethazemaxdist();
 extern float gethazeblend();
 
+// the haze buffer: COPY holds the scene to bend, and the rest how to bend it, in two layers split at the nearest transparent
+// surface, UNDER behind it applied before the transparent layers and OVER in front of it after the scene; each layer holds
+// two shifts, which the scene is seen through and averaged, weighted by how much haze lies there, and WEIGHT holds those
+// amounts, under (x) and over (y), so the bent scene is mixed over the sharp one by them; UNDER is drawn with all three
+#define HAZE_REF_HEIGHT 1080.0f // bends are measured in pixels at this view height and scaled to the real one
 struct HazeSurface : RenderSurface
 {
+    enum { COPY = 0, UNDER, OVER, WEIGHT, MAX };
+
     Texture *tex = NULL;
+    bool bending = false, under = false;
 
     HazeSurface() : tex(NULL) { type = RenderSurface::HAZE; }
     ~HazeSurface() { destroy(); }
 
     bool check();
+    bool prepare(bool layered);
+    void apply(bool over);
 
     void checkformat(int &w, int &h, GLenum &f, GLenum &t, int &n) override;
-    int create(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_RECTANGLE, int count = 1) override;
-    bool render(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_RECTANGLE, int count = 1) override;
+    int create(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_RECTANGLE, int count = MAX) override;
+    bool render(int w = 0, int h = 0, GLenum f = GL_RGBA, GLenum t = GL_TEXTURE_RECTANGLE, int count = MAX) override;
 };
 extern HazeSurface hazesurf;
+extern void resethazetint();
+extern void zerohazetint();
+extern void clearhazetint();
+extern bool renderhazetint();
 
 extern int rendervisor;
 
 extern int debugvisor;
 struct VisorSurface : RenderSurface
 {
-    enum { WORLD = 0, VISOR, HUD, LOOPED, BLIT = LOOPED, BUFFERS, SCALE1 = BUFFERS, GLASS, SCALE2 = GLASS, MAX, START = HUD, COUNT = SCALE1 - START + 1 };
+    enum { WORLD = 0, VISOR, HUD, LOOPED, BLIT = LOOPED, BUFFERS, GLASS = BUFFERS, MAX, START = HUD, COUNT = GLASS - START + 1 };
 
     struct Config
     {
-        float cursorx, cursory, offsetx, offsety, saturate, narrow, bluramt, glitch;
+        float cursorx, cursory, offsetx, offsety, narrow, bluramt;
         bool enabled;
 
         Config() { reset(); }
@@ -1294,7 +1560,7 @@ struct VisorSurface : RenderSurface
         void reset()
         {
             offsetx = offsety = 0.0f;
-            saturate = bluramt = glitch = 0.0f;
+            bluramt = 0.0f;
             narrow = 1.0f;
         }
         
@@ -1353,8 +1619,8 @@ extern const char *getprintable(int arg);
     en(um, Corrode, CORRODE) en(um, Power, POWER) en(um, Earth, EARTH) en(um, Gray, GRAY) en(um, Alert, ALERT) \
     en(um, Growth, GROWTH) en(um, Magic, MAGIC) en(um, Divine, DIVINE) en(um, Shadow, SHADOW) \
     en(um, Headshot, HEADSHOT) en(um, Spree, SPREE) en(um, Break, BREAK) en(um, Ready, READY) en(um, Prize, PRIZE) \
-    en(um, Multi, MULTI) en(um, Achievement, ACHIEVEMENT) en(um, Bloodbath, BLOODBATH) \
-    en(um, Dominate, DOMINATE) en(um, Revenge, REVENGE) en(um, Decay, DECAY) \
+    en(um, Multi, MULTI) en(um, Award, AWARD) en(um, Bloodbath, BLOODBATH) \
+    en(um, Dominate, DOMINATE) en(um, Revenge, REVENGE) en(um, Decay, DECAY) en(um, Regen, REGEN) en(um, Hit, HIT) \
     en(um, Maximum, MAX)
 ENUM_DLN(PULSE)
 
@@ -1368,13 +1634,13 @@ ENUM_VAR(PULSE_CYCLE, 100);
 
 #ifdef CPP_ENGINE_COMMAND
 extern const int pulsecols[PULSE_MAX][PULSE_COLS] = {
-    { 0xCE8837, 0xCD853F, 0xD2946C, 0xAC5F5F, 0xD2691E, 0x8B4513, 0xA0522D, 0xCD853F, 0xD2B48C, 0xCD853F, 0xAE8857 }, // fire
-    { 0xCD5C5C, 0xD2691E, 0xFF8C00, 0xFFA500, 0xCD853F, 0xB22222, 0xA52A2A, 0x8B4513, 0x800000, 0x8B0000, 0xB22222 }, // burning
+    { 0xFF8C00, 0xFFA500, 0xFF9F1A, 0xFFB347, 0xFF7F00, 0xFFA033, 0xFF9500, 0xFFAE42, 0xFF8800, 0xFFB000, 0xFF9933 }, // fire, bright oranges
+    { 0xFF6A00, 0xFF7F00, 0xFF8C00, 0xFF5F15, 0xFF7518, 0xFF9000, 0xFF6600, 0xFF8243, 0xFF7300, 0xFF8A1F, 0xFF5E0E }, // burning, deeper bright oranges
     { 0xFFB6C1, 0xFFA07A, 0xFFFFE0, 0x90EE90, 0xADD8E6, 0xD8BFD8, 0xFFE4E1, 0xE6E6FA, 0xDDA0DD, 0xDA70D6, 0xEE82EE }, // disco time
     { 0x3D59AB, 0x0000CD, 0x4169E1, 0x0000FF, 0x6495ED, 0x1E90FF, 0x87CEFA, 0x87CEEB, 0x4682B4, 0x5F9EA0, 0x48D1CC }, // electric shock
     { 0xFF0000, 0xDC143C, 0xB22222, 0xFF6347, 0xFF4500, 0xFF0000, 0xCD5C5C, 0x8B0000, 0xA52A2A, 0x8B4513, 0x800000 }, // red bleed
-    { 0xFFFFE0, 0xFFFFF0, 0xFFFACD, 0xFFF8DC, 0xFFEFD5, 0xFFE4B5, 0xFFDAB9, 0xFFDEAD, 0xF5DEB3, 0xFFE4C4, 0xFFEBCD }, // shield/buff
-    { 0xFF4500, 0xFF6347, 0xFF7F50, 0xFFA500, 0xFF8C00, 0xFFD700, 0xFFA07A, 0xFFDEAD, 0xD2691E, 0xB22222, 0xA52A2A }, // warning
+    { 0xFFD700, 0xFFC125, 0xFFB90F, 0xF0C040, 0xFFCC33, 0xE6B422, 0xFFDA45, 0xDAA520, 0xFFBF00, 0xF4C430, 0xFFD24D }, // shield/buff, golden
+    { 0xFF0000, 0xFF1A1A, 0xE60000, 0xFF2400, 0xDC143C, 0xFF3030, 0xCC0000, 0xFF4500, 0xE32636, 0xFF0F0F, 0xF01010 }, // warning, reds like an alarm light
     { 0xFF0000, 0xFF4500, 0xFF8C00, 0xFFA500, 0xFFD700, 0xFFFF00, 0xADFF2F, 0x7CFC00, 0x00FF00, 0x40E0D0, 0x1E90FF }, // health regen
     { 0xFFFFFF, 0xF8F8FF, 0xF5F5F5, 0xDCDCDC, 0xD3D3D3, 0xC0C0C0, 0xA9A9A9, 0x808080, 0x696969, 0x778899, 0x708090 }, // flash
     { 0xFF0000, 0xFF7F00, 0xFFFF00, 0x00FF00, 0x0000FF, 0x4B0082, 0x9400D3, 0x8A2BE2, 0x9932CC, 0x8A2BE2, 0x9400D3 }, // rainbow
@@ -1398,6 +1664,8 @@ extern const int pulsecols[PULSE_MAX][PULSE_COLS] = {
     { 0x9400D3, 0x9932CC, 0x8A2BE2, 0x800080, 0x9370DB, 0x7B68EE, 0x6A5ACD, 0x4B0082, 0x483D8B, 0x6A5ACD, 0x7B68EE }, // dominating
     { 0x101010, 0x2F4F4F, 0x696969, 0x708090, 0x778899, 0x808080, 0xA9A9A9, 0xC0C0C0, 0xD3D3D3, 0xDCDCDC, 0x2F4F4F }, // revenge
     { 0x7E8F7C, 0x4E6258, 0x5C512F, 0x736D58, 0x837C71, 0x6C705B, 0x5B664E, 0x4E5D37, 0x3D4B27, 0x2C3720, 0x1B2319 }, // decay
+    { 0x40E0D0, 0x48D1CC, 0x00CED1, 0x5FE0D7, 0x7FE8E0, 0xAFEEEE, 0x00E0E0, 0x66D9D9, 0x3CC8C8, 0x8FF0EA, 0x48D1CC }, // regen, teal apart from corrode's greens
+    { 0xDC143C, 0xC8102E, 0xE0115F, 0xB22234, 0xD2042D, 0xCE2029, 0xE52B50, 0xC41E3A, 0xD10047, 0xBF0A30, 0xE34234 }, // hit, crimsons beside the pure reds of warning
 };
 #else // CPP_ENGINE_COMMAND
 extern const int pulsecols[PULSE_MAX][PULSE_COLS];
@@ -1407,6 +1675,8 @@ extern vec pulsecolour(int n = 0, int cycle = PULSE_CYCLE);
 extern int pulsehexcol(int n = 0, int cycle = PULSE_CYCLE);
 extern vec getpulsecolour(int n = 0, int cycle = PULSE_CYCLE);
 extern int getpulsehexcol(int n = 0, int cycle = PULSE_CYCLE);
+extern int textcolour(int c, float level);
+extern int textcolour(int c);
 #ifndef STANDALONE
 extern vec pulsecolour(physent *d, int n = 0, int cycle = PULSE_CYCLE);
 extern int pulsehexcol(physent *d, int n = 0, int cycle = PULSE_CYCLE);

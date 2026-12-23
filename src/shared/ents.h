@@ -33,13 +33,14 @@ ENUM_DLN(PHYSICS);
     en(um, Max, MAX)
 ENUM_DLN(WORLDCOL);
 
-#define WORLDCOL_F_ENUM(en, um) \
+#define WORLDCOL_WORLD(en, um) \
     en(um, Ambient, AMBIENT) en(um, Sky Light, SKYLIGHT) en(um, Sunlight, SUNLIGHT) \
     en(um, Fog, FOG) en(um, Sky Box, SKYBOX) en(um, Cloud Box, CLOUDBOX) \
     en(um, Sky Background, SKYBG) en(um, Cloud Layer, CLOUDLAYER) en(um, Env Layer, ENVLAYER) \
     en(um, Cloud Cylinder, CLOUDCYL) en(um, Env Cylinder, ENVCYL) \
     en(um, Atmo Light, ATMOLIGHT) en(um, Atmo Disk, ATMODISK) \
-    en(um, Fog Dome, FOGDOME) en(um, Haze, HAZE) \
+    en(um, Fog Dome, FOGDOME) en(um, Haze, HAZE)
+#define WORLDCOL_PALETTES(en, um) \
     en(um, Palette 1, PALETTE1) en(um, Palette 2, PALETTE2) \
     en(um, Palette 3, PALETTE3) en(um, Palette 4, PALETTE4) \
     en(um, Palette 5, PALETTE5) en(um, Palette 6, PALETTE6) \
@@ -47,22 +48,86 @@ ENUM_DLN(WORLDCOL);
     en(um, Palette 9, PALETTE9) en(um, Palette 10, PALETTE10) \
     en(um, Palette 11, PALETTE11) en(um, Palette 12, PALETTE12) \
     en(um, Palette 13, PALETTE13) en(um, Palette 14, PALETTE14) \
-    en(um, Palette 15, PALETTE15) en(um, Palette 16, PALETTE16) \
+    en(um, Palette 15, PALETTE15) en(um, Palette 16, PALETTE16)
+// each material colour, in the order of the materials it is for
+#define WORLDCOL_MATCOLS(en, um) \
+    en(um, Water Colour, WATER) \
+    en(um, Water Deep, WATERDEEP) \
+    en(um, Water Deep Fade, WATERDEEPFADE) \
+    en(um, Water Reflect, WATERREFLECT) \
+    en(um, Water Refract, WATERREFRACT) \
+    en(um, Water Edge, WATEREDGE) \
+    en(um, Water Fall, WATERFALL) \
+    en(um, Water Fall Refract, WATERFALLREFRACT) \
+    en(um, Lava, LAVA) \
+    en(um, Glass, GLASS) \
+    en(um, Volfog, VOLFOG) \
+    en(um, Volfog Deep, VOLFOGDEEP) \
+    en(um, Volfog Deep Fade, VOLFOGDEEPFADE) \
+    en(um, Volfog Texture, VOLFOGTEX)
+// each material colour for each of the four materials of its kind
+#define WORLDCOL_MATSLOTS(en, um) \
+    en(um, Water 1 Colour, WATER1) en(um, Water 2 Colour, WATER2) \
+    en(um, Water 3 Colour, WATER3) en(um, Water 4 Colour, WATER4) \
+    en(um, Water 1 Deep, WATERDEEP1) en(um, Water 2 Deep, WATERDEEP2) \
+    en(um, Water 3 Deep, WATERDEEP3) en(um, Water 4 Deep, WATERDEEP4) \
+    en(um, Water 1 Deep Fade, WATERDEEPFADE1) en(um, Water 2 Deep Fade, WATERDEEPFADE2) \
+    en(um, Water 3 Deep Fade, WATERDEEPFADE3) en(um, Water 4 Deep Fade, WATERDEEPFADE4) \
+    en(um, Water 1 Reflect, WATERREFLECT1) en(um, Water 2 Reflect, WATERREFLECT2) \
+    en(um, Water 3 Reflect, WATERREFLECT3) en(um, Water 4 Reflect, WATERREFLECT4) \
+    en(um, Water 1 Refract, WATERREFRACT1) en(um, Water 2 Refract, WATERREFRACT2) \
+    en(um, Water 3 Refract, WATERREFRACT3) en(um, Water 4 Refract, WATERREFRACT4) \
+    en(um, Water 1 Edge, WATEREDGE1) en(um, Water 2 Edge, WATEREDGE2) \
+    en(um, Water 3 Edge, WATEREDGE3) en(um, Water 4 Edge, WATEREDGE4) \
+    en(um, Water 1 Fall, WATERFALL1) en(um, Water 2 Fall, WATERFALL2) \
+    en(um, Water 3 Fall, WATERFALL3) en(um, Water 4 Fall, WATERFALL4) \
+    en(um, Water 1 Fall Refract, WATERFALLREFRACT1) en(um, Water 2 Fall Refract, WATERFALLREFRACT2) \
+    en(um, Water 3 Fall Refract, WATERFALLREFRACT3) en(um, Water 4 Fall Refract, WATERFALLREFRACT4) \
+    en(um, Lava 1, LAVA1) en(um, Lava 2, LAVA2) \
+    en(um, Lava 3, LAVA3) en(um, Lava 4, LAVA4) \
+    en(um, Glass 1, GLASS1) en(um, Glass 2, GLASS2) \
+    en(um, Glass 3, GLASS3) en(um, Glass 4, GLASS4) \
+    en(um, Volfog 1, VOLFOG1) en(um, Volfog 2, VOLFOG2) \
+    en(um, Volfog 3, VOLFOG3) en(um, Volfog 4, VOLFOG4) \
+    en(um, Volfog 1 Deep, VOLFOGDEEP1) en(um, Volfog 2 Deep, VOLFOGDEEP2) \
+    en(um, Volfog 3 Deep, VOLFOGDEEP3) en(um, Volfog 4 Deep, VOLFOGDEEP4) \
+    en(um, Volfog 1 Deep Fade, VOLFOGDEEPFADE1) en(um, Volfog 2 Deep Fade, VOLFOGDEEPFADE2) \
+    en(um, Volfog 3 Deep Fade, VOLFOGDEEPFADE3) en(um, Volfog 4 Deep Fade, VOLFOGDEEPFADE4) \
+    en(um, Volfog 1 Texture, VOLFOGTEX1) en(um, Volfog 2 Texture, VOLFOGTEX2) \
+    en(um, Volfog 3 Texture, VOLFOGTEX3) en(um, Volfog 4 Texture, VOLFOGTEX4)
+
+// what a worldcol entity's flags pick: world colours by name, the palettes its select attr names, and material colours for the materials it names
+#define WORLDCOL_F_ENUM(en, um) \
+    WORLDCOL_WORLD(en, um) \
+    en(um, Palette, PALETTE) \
+    WORLDCOL_MATCOLS(en, um) \
     en(um, Max, MAX)
 ENUM_DLN(WORLDCOL_F);
-ENUM_VAR(WORLDCOL_F_ALL, (1<<WORLDCOL_F_AMBIENT) | (1<<WORLDCOL_F_SKYLIGHT) | \
-    (1<<WORLDCOL_F_SUNLIGHT) | (1<<WORLDCOL_F_FOG) | (1<<WORLDCOL_F_SKYBOX) | (1<<WORLDCOL_F_CLOUDBOX) | \
-    (1<<WORLDCOL_F_SKYBG) | (1<<WORLDCOL_F_CLOUDLAYER) | (1<<WORLDCOL_F_ENVLAYER) | \
-    (1<<WORLDCOL_F_CLOUDCYL) | (1<<WORLDCOL_F_ENVCYL) | (1<<WORLDCOL_F_ATMOLIGHT) | \
-    (1<<WORLDCOL_F_ATMODISK) | (1<<WORLDCOL_F_FOGDOME) | (1<<WORLDCOL_F_HAZE) | \
-    (1<<WORLDCOL_F_PALETTE1) | (1<<WORLDCOL_F_PALETTE2) | (1<<WORLDCOL_F_PALETTE3) | (1<<WORLDCOL_F_PALETTE4) | \
-    (1<<WORLDCOL_F_PALETTE5) | (1<<WORLDCOL_F_PALETTE6) | (1<<WORLDCOL_F_PALETTE7) | (1<<WORLDCOL_F_PALETTE8) | \
-    (1<<WORLDCOL_F_PALETTE9) | (1<<WORLDCOL_F_PALETTE10) | (1<<WORLDCOL_F_PALETTE11) | (1<<WORLDCOL_F_PALETTE12) | \
-    (1<<WORLDCOL_F_PALETTE13) | (1<<WORLDCOL_F_PALETTE14) | (1<<WORLDCOL_F_PALETTE15) | (1<<WORLDCOL_F_PALETTE16));
-ENUM_VAR(WORLDCOL_F_PALETTE, WORLDCOL_F_PALETTE1);
-ENUM_VAR(WORLDCOL_F_PALETTES, WORLDCOL_F_PALETTE16 - WORLDCOL_F_PALETTE1 + 1);
+ENUM_VAR(WORLDCOL_F_MATERIAL, WORLDCOL_F_WATER);
+ENUM_VAR(WORLDCOL_F_MATERIALS, WORLDCOL_F_MAX - WORLDCOL_F_WATER);
+ENUM_VAR(WORLDCOL_F_ALL, (1<<WORLDCOL_F_MAX)-1);
 
-extern bvec worldcols[WORLDCOL_F_MAX];
+// which palettes and materials a worldcol entity's flags apply to, as bits of its select attr
+#define WORLDCOL_SEL_ENUM(en, um) \
+    WORLDCOL_PALETTES(en, um) \
+    en(um, Material 1, MATERIAL1) en(um, Material 2, MATERIAL2) en(um, Material 3, MATERIAL3) en(um, Material 4, MATERIAL4) \
+    en(um, Max, MAX)
+ENUM_DLN(WORLDCOL_SEL);
+ENUM_VAR(WORLDCOL_SEL_ALL, (1<<WORLDCOL_SEL_MAX)-1);
+
+// every world colour, as palette 3 indexes them
+#define WORLDCOL_S_ENUM(en, um) \
+    WORLDCOL_WORLD(en, um) \
+    WORLDCOL_PALETTES(en, um) \
+    WORLDCOL_MATSLOTS(en, um) \
+    en(um, Max, MAX)
+ENUM_DLN(WORLDCOL_S);
+ENUM_VAR(WORLDCOL_S_PALETTE, WORLDCOL_S_PALETTE1);
+ENUM_VAR(WORLDCOL_S_PALETTES, WORLDCOL_S_PALETTE16 - WORLDCOL_S_PALETTE1 + 1);
+ENUM_VAR(WORLDCOL_S_MATERIAL, WORLDCOL_S_WATER1);
+ENUM_VAR(WORLDCOL_MATINDEXES, 4); // each material colour has one for each of the four materials of its kind
+
+extern bvec getworldcol(int slot);
 struct entbase          // persistent map entity
 {
     vec o;              // position
@@ -83,7 +148,11 @@ enum
     EF_DYNAMIC    = 1<<8,
     EF_BBZONE     = 1<<9,
     EF_NOTRIGCOL  = 1<<10,
-    EF_VIRTUAL    = 1<<11
+    EF_VIRTUAL    = 1<<11,
+    EF_FULLBRIGHT = 1<<12,
+    EF_NOLOD      = 1<<13,
+    EF_ONLYSHADOW = 1<<14,
+    EF_STATICSHADOW = 1<<15
 };
 
 typedef smallvector<int> attrvector;
@@ -110,14 +179,16 @@ enum
     MDL_NOSHADOW            = 1<<9,
     MDL_FORCESHADOW         = 1<<10,
     MDL_FORCETRANSPARENT    = 1<<11,
-    MDL_NOEFFECT            = 1<<12,
     MDL_NOMIXER             = 1<<12,
     MDL_FORCEDYNAMIC        = 1<<13,
-    MDL_HALO_TOP            = 1<<14,
+    MDL_AURA_TOP            = 1<<14,
     MDL_NOLOD               = 1<<15,
-    MDL_NOLODVIS            = 1<<16,
     MDL_AVATAR              = 1<<17,
+    MDL_STATICSHADOW        = 1<<18,
+    MDL_FORCEFULLBRIGHT     = 1<<19,
 };
+
+#define MAPMODELLODSCALEMAX 10000
 
 struct model;
 struct modelattach
@@ -138,7 +209,8 @@ struct Texture;
 struct entmodelstate
 {
     int anim, flags, basetime, basetime2, lastspin;
-    float yaw, pitch, roll, size, radius, speed, speed2, lodoffset;
+    float yaw, pitch, roll, size, radius, speed, speed2, lodscale, windscale;
+    int blendtime; // blend into a new animation over this long, 0 for animationinterpolationtime
     vec o, center;
     vec4 color;
     bvec material[MAXMDLMATERIALS];
@@ -147,24 +219,22 @@ struct entmodelstate
 
     void reset()
     {
-        size = speed = speed2 = 1;
-        anim = flags = basetime = basetime2 = lastspin = 0;
-        yaw = pitch = roll = radius = lodoffset = 0;
+        size = speed = speed2 = lodscale = 1;
+        anim = flags = basetime = basetime2 = lastspin = blendtime = 0;
+        yaw = pitch = roll = radius = 0;
+        windscale = 1;
         o = center = vec(0, 0, 0);
         color = vec4(1, 1, 1, 1);
         loopi(MAXMDLMATERIALS) material[i] = bvec(255, 255, 255);
     }
 };
 
-#define MDLFX_ENUM(en, um) \
-    en(um, Shimmer, SHIMMER) en(um, Max, MAX)
-ENUM_DLN(MDLFX);
-
 struct modelstate : entmodelstate
 {
-    int effecttype;
-    vec4 effectcolor, effectparams, matbright;
-    float mixerscale, matsplit;
+    vec4 matbright, aura, rimlight, streak; // rimlight is its colour and how much of it shows, streak is its colour and strength
+    vec rimparams; // the rim light's strength, sharpness and glow
+    vec2 streakshape; // the streak's sharpness and glow
+    float streakprogress; // how far across the streak has swept, 0 to 1
     Texture *mixer;
     modelattach *attached;
 
@@ -174,11 +244,11 @@ struct modelstate : entmodelstate
     {
         entmodelstate::reset();
 
-        effecttype = -1;
-        effectcolor = matbright = vec4(1, 1, 1, 1);
-        effectparams = vec4(0, 0, 0, 0);
-        mixerscale = 1;
-        matsplit = -1;
+        matbright = vec4(1, 1, 1, 1);
+        aura = rimlight = streak = vec4(0, 0, 0, 0);
+        streakprogress = 0;
+        rimparams = vec(0, 3, 0.75f);
+        streakshape = vec2(3, 1);
         mixer = NULL;
         attached = NULL;
     }
@@ -205,7 +275,7 @@ struct extentity : entity                       // part of the entity that doesn
 
 extern int entindex, entorient;
 extern vector<int> enthover;
-#define entfocusv(i, f, v) { int n = entindex = (i); if(n>=0) { extentity &e = *v[n]; f; } }
+#define entfocusv(i, f, v) { int n = entindex = (i); if((v).inrange(n)) { extentity &e = *(v)[n]; f; } }
 #define entfocus(i, f) entfocusv(i, f, entities::getents())
 
 
@@ -380,10 +450,25 @@ struct animinfo // description of a character's animation
 struct animinterpinfo // used for animation blending of animated characters
 {
     animinfo prev, cur;
-    int lastswitch;
+    int lastswitch, blendtime, setmillis;
+    float prevrate, currate; // how fast a held animation's time was moving, so it keeps moving while blended out
     void *lastmodel;
 
-    animinterpinfo() : lastswitch(-1), lastmodel(NULL) {}
+    animinterpinfo() : lastswitch(-1), blendtime(0), setmillis(-1), prevrate(0), currate(0), lastmodel(NULL) {}
+
+    // the animation being blended out, a held one carried on from where it was left at the rate it was moving, wrapping round
+    // its frames as held animations are looped with a closing frame matching the first
+    animinfo blendprev(int diff) const
+    {
+        animinfo info = prev;
+        if(info.anim&ANIM_SETTIME && prevrate > 0 && info.range > 1)
+        {
+            int len = int((info.range-1)*info.speed);
+            info.basetime += int(diff*prevrate);
+            if(len > 0) info.basetime %= len;
+        }
+        return info;
+    }
 
     void reset() { lastswitch = -1; }
 };

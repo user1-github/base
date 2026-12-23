@@ -1,6 +1,3 @@
-#include <math.h>
-#include "SDL.h"
-#include "SDL_image.h"
 
 static int bendTable[256][24] = {
     {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},{1,0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,1,0,1,0,1,0},{8,1,8,1,8,8,8,8,0,0,0,0,3,0,0,0,2,0,2,0,2,0,2,0},{8,0,8,0,8,0,8,0,1,0,0,0,3,0,0,0,1,0,2,0,1,0,2,0},{2,0,2,0,0,0,0,0,8,1,8,8,8,8,8,8,3,0,3,0,3,0,3,0},{1,0,2,0,0,0,0,0,8,0,8,0,8,0,8,0,1,0,1,0,3,0,3,0},{8,1,2,0,8,8,0,0,1,0,8,0,8,3,8,0,2,0,2,0,3,0,3,0},{8,0,8,2,8,0,8,0,8,0,8,0,3,0,0,0,1,0,2,0,3,0,2,0},
@@ -72,66 +69,15 @@ static int edgeTable[256] = {
     0x742, 0x653, 0x503, 0x412, 0x350, 0x241, 0x111, 0x0
 };
 
-//-- not used just for debug
-static unsigned int cube_index_cases[256] = {
-    0,1,1,3,1,3,9,11,
-    1,9,3,11,3,11,11,15,
-    1,3,9,11,9,11,41,43,
-    129,131,131,139,131,139,75,31,
-    1,9,3,11,129,131,131,139,
-    9,41,11,43,131,75,139,31,
-    3,11,11,15,131,139,75,31,
-    131,75,139,31,195,91,91,63,
-    1,9,129,131,3,11,131,139,
-    9,41,131,75,11,43,139,31,
-    3,11,131,139,11,15,75,31,
-    131,75,195,91,139,31,91,63,
-    9,41,131,75,131,75,195,91,
-    41,105,75,107,75,107,91,159,
-    11,43,139,31,139,31,91,63,
-    75,107,91,159,91,159,219,191,
-    1,129,9,131,9,131,41,75,
-    3,131,11,139,11,139,43,31,
-    9,131,41,75,41,75,105,107,
-    131,195,75,91,75,91,107,159,
-    3,131,11,139,131,195,75,91,
-    11,75,15,31,139,91,31,63,
-    11,139,43,31,75,91,107,159,
-    139,91,31,63,91,219,159,191,
-    3,131,131,195,11,139,75,91,
-    11,75,139,91,15,31,31,63,
-    11,139,75,91,43,31,107,159,
-    139,91,91,219,31,63,159,191,
-    11,75,139,91,139,91,91,219,
-    43,107,31,159,31,159,63,191,
-    15,31,31,63,31,63,159,191,
-    31,159,63,191,63,191,191,255
-};
-static unsigned int cube_index_base_cases[22] = {0,1,3,9,129,11,131,41,15,43,75,139,195,105,31,107,91,63,159,219,191,255};
-//--not used just for debug, END
-
-struct shape_box
-{
-    ivec orig, end;
-    
-    shape_box(ivec o, ivec e) { orig = o; end = e; }
-
-    int collide(ivec o, ivec e)
-    {
-        if(o.x > end.x || e.x < orig.x || o.y > end.y || e.y < orig.y || o.z > end.z || e.z < orig.z )
-            return 0;
-
-        return 1;
-    }
-};
-
-
-
+// a shape: its box, and its density at a point relative to the box, negative inside
 struct iso
 {
     block3 aabb;
     vec scale;
-    virtual double density(vec p) { return 0; };
+
+    iso() : scale(1, 1, 1) {}
+    virtual ~iso() {}
+    virtual double density(vec p) { return 0; }
 };
 
 struct sphere_iso : iso
@@ -139,18 +85,18 @@ struct sphere_iso : iso
     float r, rr;
     vec o;
 
-    //-- radius in cubes, off in cubes (1,1,1)
+    //-- radius in cubes, off in cubes (1,1,1), stretched on each axis by scl, where 0 (left out) is 1
     sphere_iso(selinfo &sel, float rad, vec off, vec scl)
     {
         r = rad;
         rr = r*sel.grid;
-        scale = scl;
-        
-        sel.s.x = ceilf(r*2) + ceilf(off.x);
-        sel.s.y = ceilf(r*2) + ceilf(off.y);
-        sel.s.z = ceilf(r*2) + ceilf(off.z);
+        loopi(3) scale[i] = scl[i] > 0 ? scl[i] : 1;
 
-        o = vec(rr).add(off.mul(vec(sel.grid)));
+        sel.s.x = ceilf(r*2*scale.x) + ceilf(off.x);
+        sel.s.y = ceilf(r*2*scale.y) + ceilf(off.y);
+        sel.s.z = ceilf(r*2*scale.z) + ceilf(off.z);
+
+        o = vec(scale).mul(rr).add(off.mul(vec(sel.grid)));
         aabb = block3(sel);
     }
 
@@ -160,9 +106,6 @@ struct sphere_iso : iso
         return double((rp.x/scale.x)*(rp.x/scale.x) + (rp.y/scale.y)*(rp.y/scale.y) + (rp.z/scale.z)*(rp.z/scale.z)) - double(rr*rr);
     }
 };
-
-int start_mcz = 0;
-double mcz = 0;
 
 struct helix_iso : iso
 {
@@ -183,7 +126,6 @@ struct helix_iso : iso
 
 		o = vec(rr+rbr);
         aabb = block3(sel);
-        mcz = 0;
     }
 
     double density(vec p)
@@ -217,14 +159,15 @@ struct cylinder_iso : iso
         sel.s.y = ceilf(r*2) + ceilf(off.y);
         sel.s.z = ceilf(h) + ceilf(off.z);
 
-		o = vec(rr).add(off.mul(vec(sel.grid))); // todo height (not must)
+        o = vec(rr, rr, rh/2).add(off.mul(vec(sel.grid)));
         aabb = block3(sel);
     }
 
+    // the larger of the distances out through the side and out through the nearer end, so a height that isn't whole cubes ends part way
     double density(vec p)
     {
         vec rp = p.sub(o); //-- relative to origin
-        return double(rp.x*rp.x + rp.y*rp.y) - double(rr*rr);
+        return max(sqrt(double(rp.x*rp.x + rp.y*rp.y)) - rr, fabs(double(rp.z)) - rh/2);
     }
 };
 
@@ -322,9 +265,10 @@ struct pipebend_iso : iso
         double oy = rp.y + c;
         double x = rp.x; double y = rp.y; double z = rp.z;
         double d = c - sqrt(x*x + y*y);
+        // distances from the pipe's centre line, in the same units on every part so they meet without a seam
         if(x<0 && y<0) return sqrt( d*d + z*z ) - b; // the bend
-        else if(x>=0 && y<0) return double(oy*oy + rp.z*rp.z) - double(b*b); // positive x pipe
-        else if(x<0 && y>=0) return double(ox*ox + rp.z*rp.z) - double(b*b); // positive y pipe
+        else if(x>=0 && y<0) return sqrt(oy*oy + z*z) - b; // positive x pipe
+        else if(x<0 && y>=0) return sqrt(ox*ox + z*z) - b; // positive y pipe
         else return 10;
     }
 };
@@ -349,10 +293,11 @@ struct paraboloid_iso : iso
         aabb = block3(sel);
     }
 
+    // a dome whose base, as wide as the box, is on the box's floor and whose top is at its ceiling, the same shape at any grid size
     double density(vec p)
     {
         vec rp = p.sub(o); //-- relative to origin
-        return double(rp.x*rp.x + rp.z + rp.y*rp.y - rr);
+        return 2*double(rp.x*rp.x + rp.y*rp.y)/rr + rp.z - rr;
     }
 };
 
@@ -385,22 +330,81 @@ struct octahedron_iso : iso
 
 
 
+// a box of sx x sy x sz cubes with its edges and corners rounded by round cubes, off in cubes (1,1,1)
+struct box_iso : iso
+{
+    vec half, o;
+    float round;
+
+    box_iso(selinfo &sel, vec size, float rnd, vec off)
+    {
+        loopi(3) size[i] = max(size[i], 0.0f);
+        half = vec(size).mul(sel.grid/2.0f);
+        round = clamp(rnd*sel.grid, 0.0f, min(half.x, min(half.y, half.z)));
+
+        sel.s.x = ceilf(size.x) + ceilf(off.x);
+        sel.s.y = ceilf(size.y) + ceilf(off.y);
+        sel.s.z = ceilf(size.z) + ceilf(off.z);
+
+        o = vec(half).add(off.mul(vec(sel.grid)));
+        aabb = block3(sel);
+    }
+
+    // the distance to a box shrunk by round, less round, which rounds its edges and corners
+    double density(vec p)
+    {
+        vec q = p.sub(o);
+        loopi(3) q[i] = fabs(q[i]) - (half[i] - round);
+        vec outside(max(q.x, 0.0f), max(q.y, 0.0f), max(q.z, 0.0f));
+        return outside.magnitude() + min(max(q.x, max(q.y, q.z)), 0.0f) - round;
+    }
+};
+
+// a cone of radius r cubes at its base on the box's floor, rising h cubes to its point, off in cubes (1,1,1)
+struct cone_iso : iso
+{
+    float rr, rh;
+    vec o;
+
+    cone_iso(selinfo &sel, float rad, float height, vec off)
+    {
+        rr = max(rad, 0.0f)*sel.grid;
+        rh = max(height, 0.0f)*sel.grid;
+
+        sel.s.x = ceilf(rad*2) + ceilf(off.x);
+        sel.s.y = ceilf(rad*2) + ceilf(off.y);
+        sel.s.z = ceilf(height) + ceilf(off.z);
+
+        o = vec(rr, rr, 0).add(off.mul(vec(sel.grid)));
+        aabb = block3(sel);
+    }
+
+    // the furthest out of the side, which narrows to nothing at the top, the base and the point's height
+    double density(vec p)
+    {
+        if(rh <= 0) return 1;
+        vec rp = p.sub(o);
+        return max(double(sqrt(rp.x*rp.x + rp.y*rp.y) - rr*(1 - rp.z/rh)), max(double(-rp.z), double(rp.z - rh)));
+    }
+};
+
 struct terrain_iso : iso
 {
-    float h, g, scale;
-    Uint8 *pixels;
+    float h, g, hscale;
+    const uchar *pixels;
     int xsize, ysize, pitch, bpp;
 
-    terrain_iso(selinfo &sel, SDL_Surface *surface, float height)
+    // image is loaded as grey, RGB or RGBA, so a pixel's first byte is its grey or red level; it must be at least 2 x 2
+    terrain_iso(selinfo &sel, const ImageData &image, float height)
     {
         h = height*sel.grid; // Adjust actual height based on the selection granualarity.
-        xsize = surface->w;  // Get the graphic dimensions
-        ysize = surface->h;
+        xsize = image.w;  // Get the graphic dimensions
+        ysize = image.h;
         g = sel.grid;
-        scale = h / 256;
-        pixels = (Uint8 *) surface->pixels;
-        pitch = surface->pitch;
-        bpp = surface->format->BytesPerPixel;
+        hscale = h / 256;
+        pixels = image.data;
+        pitch = image.pitch;
+        bpp = image.bpp;
 
 		// Set the selection area. The x,y size will be one less than the size
         // of our provided graphic because each pixel represents a column corner, not
@@ -415,9 +419,9 @@ struct terrain_iso : iso
 
     double density(vec p)
     {
-        // locate the pixel coordinates in the heightmap graphic
-        int xp = (int) (p.x / g);
-        int yp = (int) (p.y / g);
+        // locate the pixel coordinates in the heightmap graphic, the last row and column read as the far side of the one before
+        int xp = clamp(int(p.x / g), 0, xsize-2);
+        int yp = clamp(int(p.y / g), 0, ysize-2);
 
         // get the x/y coordinates of the point we are checking, relative to the cube
         // column it is in (i.e. somewhere from 0 to 1).
@@ -426,10 +430,10 @@ struct terrain_iso : iso
 
         // get the height of the terrain at each corner of the cube column containing
         // our point, adusted for our provided height scale.
-        float p1 = (float) pixels[yp * pitch + xp * bpp] * scale;
-        float p2 = (float) pixels[yp * pitch + (xp+1) * bpp] * scale;
-        float p3 = (float) pixels[(yp+1) * pitch + xp * bpp] * scale;
-        float p4 = (float) pixels[(yp+1) * pitch + (xp+1) * bpp] * scale;
+        float p1 = (float) pixels[yp * pitch + xp * bpp] * hscale;
+        float p2 = (float) pixels[yp * pitch + (xp+1) * bpp] * hscale;
+        float p3 = (float) pixels[(yp+1) * pitch + xp * bpp] * hscale;
+        float p4 = (float) pixels[(yp+1) * pitch + (xp+1) * bpp] * hscale;
 
         // determin the terrain height at each column wall for the x/y coordiates.
         // Imagine a pair of perpendicular vertical planes positioned at coordinates
@@ -463,83 +467,36 @@ struct iso_point
 };
 
 
+// the corners of one cube and the surface the shape makes through it
 struct march_cube
 {
     iso_point corners[8];
     unsigned int cubeindex;
-    cube* c;
-    vec o;
-    int r, st;
-    iso* ig;
     uint cc[12];
 
-    march_cube() {};
-    march_cube(cube &cu,int x,int y,int z, int rgrid, iso* iso_geom, int step) { march_cube(cu,vec(x*rgrid,y*rgrid,z*rgrid), rgrid, iso_geom, step); }
-    march_cube(cube &cu,vec origin, int rgrid, iso* iso_geom, int step)
-    {
-        c = &cu;
-        ig = iso_geom;
-        r = rgrid;
-        st = r == 1 ? 0 : step;
-        o = origin;
-        init_corners();
-        init_cube_index();
-        //-- divide or draw
-        if(divisible()) divide();
-        else render();
-    }
-    
-	//-- only one cubeindex cube
-    march_cube(cube &cu, unsigned int ci)
-    {
-        c = &cu;
-        cubeindex = ci;
+    march_cube() : cubeindex(0) { memset(cc, 0, sizeof(cc)); }
 
-        //-- render ci
-        for(int i = 0; i < 24; i += 2)
+    // reads the corners of the cube of size r at o from the shape, bit 0 of a corner's index being x, bit 1 y and bit 2 z;
+    // inverted, the solid side is outside the shape, which is what is left of geometry it carves
+    void sample(iso &ig, const vec &o, int r, bool invert = false)
+    {
+        loopi(8)
         {
-            if(bendTable[cubeindex][i]==8 || bendTable[cubeindex][i]==0)
-                c->edges[int(i/2)] = 0x10*bendTable[cubeindex][i];
-            else c->edges[int(i/2)] = 0x10*3;
-
-            if(bendTable[cubeindex][i+1]==8 || bendTable[cubeindex][i+1]==0)
-                c->edges[int(i/2)] += 0x01*bendTable[cubeindex][i+1];
-            else c->edges[int(i/2)] += 0x01*3;
+            corners[i].p = vec(i&1 ? r : 0, i&2 ? r : 0, i&4 ? r : 0).add(o);
+            corners[i].d = ig.density(corners[i].p);
+            if(invert) corners[i].d = -corners[i].d;
         }
+        // a corner exactly on the surface is the shape's, so one lying on cube boundaries fills whole cubes and carves them away whole
+        init_cube_index(!invert);
     }
-    
-	//-- cube with density and inside outside corners
-    march_cube(cube &cu)
-    {
-        c = &cu;
-    }
-    
-    void init_corners()
-    {
-        corners[0] = iso_point(o);
-        corners[1] = iso_point(vec(r,0,0).add(o));
-        corners[2] = iso_point(vec(0,r,0).add(o));
-        corners[3] = iso_point(vec(r,r,0).add(o));
-        corners[4] = iso_point(vec(0,0,r).add(o));
-        corners[5] = iso_point(vec(r,0,r).add(o));
-        corners[6] = iso_point(vec(0,r,r).add(o));
-        corners[7] = iso_point(vec(r,r,r).add(o));
-        loopi(8){ corners[i].d = ig->density(corners[i].p); }
-    }
-    
-    void init_cube_index()
+
+    // a corner is solid where its density is negative, or zero too when on is set
+    void init_cube_index(bool on = false)
     {
         cubeindex = 0;
-        if(corners[0].d < 0) cubeindex |= 1;
-        if(corners[1].d < 0) cubeindex |= 2;
-        if(corners[2].d < 0) cubeindex |= 4;
-        if(corners[3].d < 0) cubeindex |= 8;
-        if(corners[4].d < 0) cubeindex |= 16;
-        if(corners[5].d < 0) cubeindex |= 32;
-        if(corners[6].d < 0) cubeindex |= 64;
-        if(corners[7].d < 0) cubeindex |= 128;
+        loopi(8) if(corners[i].d < 0 || (on && corners[i].d == 0)) cubeindex |= 1<<i;
     }
-    
+
     void init_cube_cut()
     {
         if(edgeTable[cubeindex] & 1) cc[0] = calc_bendvalue(corners[0], corners[1]);
@@ -555,49 +512,28 @@ struct march_cube
         if(edgeTable[cubeindex] & 1024) cc[10] = calc_bendvalue(corners[2], corners[6]);
         if(edgeTable[cubeindex] & 2048) cc[11] = calc_bendvalue(corners[3], corners[7]);
     }
-    
-    void divide()
-    {
-        int rh = r/2;
-        int ns = st-1;
-        c->children = newcubes();
-        
-        loopi(8)
-        {
-            ivec v(o.x + ((i&1)>>0) * rh, o.y + ((i&2)>>1) * rh, o.z + ((i&4)>>2) * rh);
-            vec tempvec = vec(v.x, v.y, v.z);
-            march_cube(c->children[i], tempvec, rh, ig, ns);
-        }
-    }
-    
-    void render()
-    {
-        if(cube_in_cut())
-        {
-            loopi(6) c->texture[i] = DEFAULT_GEOM;
-            
-            if(cube_in()) { solidfaces(*c); }
-            else
-            {
-                solidfaces(*c);
-                init_cube_cut();
-                
-                for(int i = 0; i < 24; i += 2)
-                {
-                    if(bendTable[cubeindex][i]==8 || bendTable[cubeindex][i]==0)
-                        c->edges[int(i/2)] = 0x10*bendTable[cubeindex][i];
-                    else c->edges[int(i/2)] = 0x10*cc[int(i/8)*4+(bendTable[cubeindex][i]-1)];
 
-                    if(bendTable[cubeindex][i+1]==8 || bendTable[cubeindex][i+1]==0)
-                        c->edges[int(i/2)] += 0x01*bendTable[cubeindex][i+1];
-                    else c->edges[int(i/2)] += 0x01*cc[int(i/8)*4+(bendTable[cubeindex][i+1]-1)];
-                }
-            }
+    // sets c's faces to the surface through the corners, textured with tex, or keeping c's textures when tex is negative
+    void render(cube &c, int tex = DEFAULT_GEOM)
+    {
+        if(!cubeindex) { emptyfaces(c); return; }
+        if(tex >= 0) loopi(6) c.texture[i] = tex;
+        solidfaces(c);
+        if(cubeindex == 255) return;
+        init_cube_cut();
+        for(int i = 0; i < 24; i += 2)
+        {
+            if(bendTable[cubeindex][i]==8 || bendTable[cubeindex][i]==0)
+                c.edges[int(i/2)] = 0x10*bendTable[cubeindex][i];
+            else c.edges[int(i/2)] = 0x10*cc[int(i/8)*4+(bendTable[cubeindex][i]-1)];
+
+            if(bendTable[cubeindex][i+1]==8 || bendTable[cubeindex][i+1]==0)
+                c.edges[int(i/2)] += 0x01*bendTable[cubeindex][i+1];
+            else c.edges[int(i/2)] += 0x01*cc[int(i/8)*4+(bendTable[cubeindex][i+1]-1)];
         }
-        else { emptyfaces(*c); }
     }
-    
-    unsigned int calc_bendvalue(iso_point p1, iso_point p2)
+
+    static unsigned int calc_bendvalue(const iso_point &p1, const iso_point &p2)
     {
         if(fabs(p1.d) < 0.00001) return 0;
         if(fabs(p2.d) < 0.00001) return 8;
@@ -605,27 +541,109 @@ struct march_cube
         double mu = -p1.d / (p2.d-p1.d);
         return (unsigned int)((mu*8)+0.5);
     }
-    
-    bool divisible()
-    {
-        return (st>0 && !cube_out() && !cube_in());
-    }
-
-    bool cube_in_cut()
-    {
-        if(cubeindex==0) return false;
-        return true;
-    }
-    
-    bool cube_in()
-    {
-        if(cubeindex==255) return true;
-        return false;
-    }
-    
-    bool cube_out()
-    {
-        if(cubeindex==0) return true;
-        return false;
-    }
 };
+
+// whether c and every cube under it are empty
+static bool allempty(const cube &c)
+{
+    if(!c.children) return isempty(c);
+    loopi(8) if(!allempty(c.children[i])) return false;
+    return true;
+}
+
+// empties c and every cube under it, keeping its material
+static void clearcube(cube &c)
+{
+    ushort mat = c.material;
+    discardchildren(c);
+    c.material = mat;
+    emptyfaces(c);
+}
+
+// adds the shape to cube c of size r at o, or carves it out, subdividing c up to step more times where the surface crosses it;
+// what is already there outside the shape is kept, and faces the shape fills from nothing get texture tex
+static void marchshape(cube &c, const vec &o, int r, iso &ig, int step, bool carve, int tex)
+{
+    march_cube mc;
+    mc.sample(ig, o, r, carve);
+    if(carve)
+    {
+        if(mc.cubeindex == 255 || allempty(c)) return;
+        if(!mc.cubeindex) { clearcube(c); return; }
+    }
+    else
+    {
+        if(!mc.cubeindex) return;
+        if(mc.cubeindex == 255)
+        {
+            bool wasempty = allempty(c);
+            ushort mat = c.material;
+            discardchildren(c, true);
+            c.material = mat;
+            solidfaces(c);
+            if(wasempty) loopi(6) c.texture[i] = tex;
+            return;
+        }
+    }
+    // the surface crosses this cube: go down to the detail asked for, or into geometry that is already finer
+    if(c.children || (r > 1 && step > 0))
+    {
+        bool made = !c.children;
+        if(made && !subdividecube(c, false, false)) return;
+        int h = r/2;
+        loopi(8) marchshape(c.children[i], vec(i&1 ? h : 0, i&2 ? h : 0, i&4 ? h : 0).add(o), h, ig, max(step-1, 0), carve, tex);
+        if(!made) return;
+        // children made here that the shape left empty, or all solid alike, are one cube again
+        if(allempty(c)) { clearcube(c); return; }
+        const cube &f = c.children[0];
+        loopi(8)
+        {
+            const cube &k = c.children[i];
+            if(k.children || !isentirelysolid(k) || k.material != f.material || memcmp(k.texture, f.texture, sizeof(f.texture))) return;
+        }
+        ushort textures[6], mat = c.material;
+        memcpy(textures, f.texture, sizeof(textures));
+        discardchildren(c);
+        c.material = mat;
+        solidfaces(c);
+        memcpy(c.texture, textures, sizeof(textures));
+        return;
+    }
+    // the leaf the surface crosses: unite (add) or intersect (carve) each edge's solid span with the shape's, which is exact for
+    // solid and empty cubes and close for partial ones
+    cube t;
+    memset(&t, 0, sizeof(t));
+    mc.render(t);
+    bool wasempty = isempty(c);
+    uint bak[3] = { c.faces[0], c.faces[1], c.faces[2] };
+    loopi(12)
+    {
+        int as = edgeget(c.edges[i], 0), ae = edgeget(c.edges[i], 1), bs = edgeget(t.edges[i], 0), be = edgeget(t.edges[i], 1), s, e;
+        // a collapsed span (start at or past its end) still places its corners, so it is kept where it is rather than moved
+        bool aempty = as >= ae, bempty = bs >= be;
+        if(carve)
+        {
+            if(aempty) { s = as; e = ae; }
+            else if(bempty) { s = bs; e = be; }
+            else { s = max(as, bs); e = min(ae, be); if(s > e) s = e; }
+        }
+        else if(aempty) { s = bs; e = be; }
+        else if(bempty) { s = as; e = ae; }
+        else { s = min(as, bs); e = max(ae, be); }
+        c.edges[i] = edgemake(s, e);
+    }
+    // a dimension whose spans have all collapsed has nothing between its faces
+    loopi(3)
+    {
+        bool solid = false;
+        loopj(4) if(edgeget(c.edges[i*4+j], 0) < edgeget(c.edges[i*4+j], 1)) solid = true;
+        if(!solid) { emptyfaces(c); break; }
+    }
+    if(!isempty(c) && !isvalidcube(c))
+    {
+        // the spans don't make a convex cube: adding keeps what was there, carving keeps it only when it is mostly outside the shape
+        loopi(3) c.faces[i] = bak[i];
+        if(carve && POPCOUNT(mc.cubeindex) < 4) emptyfaces(c);
+    }
+    if(wasempty && !isempty(c)) loopi(6) c.texture[i] = tex;
+}

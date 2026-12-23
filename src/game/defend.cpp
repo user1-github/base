@@ -3,7 +3,7 @@ namespace defend
 {
     defendstate st;
 
-    VAR(IDF_PERSIST, defendhalos, 0, 1, 1);
+    VAR(IDF_PERSIST, defendauras, 0, 1, 1);
 
     ICOMMAND(0, getdefendnum, "b", (int *n), intret(*n >= 0 ? (st.flags.inrange(*n) ? 1 : 0) : st.flags.length()));
     ICOMMAND(0, getdefendowner, "i", (int *n), intret(st.flags.inrange(*n) ? st.flags[*n].owner : -1));
@@ -18,6 +18,15 @@ namespace defend
     ICOMMAND(0, getdefendname, "i", (int *n), result(st.flags.inrange(*n) ? st.flags[*n].name : ""));
     ICOMMAND(0, getdefendinside, "isi", (int *n, const char *who), gameent *d = game::getclient(client::parseplayer(who)); intret(d && d->isalive() && st.flags.inrange(*n) && st.insideaffinity(st.flags[*n], d->feetpos()) ? 1 : 0));
 
+    // how far across a point's streak has swept, as its model shows it, -1 when it isn't
+    ICOMMAND(0, getdefendstreak, "i", (int *n),
+    {
+        if(!st.flags.inrange(*n)) { floatret(-1); return; }
+        defendstate::flag &b = st.flags[*n];
+        if(b.enemies) floatret(game::affinitystreak(1, true)); // again and again while enemies are on it
+        else floatret(game::affinitystreak(b.changetime, false)); // once as it changes hands
+    });
+
     bool radarallow(const vec &o, int id, int render, vec &dir, float &dist, bool justtest = false)
     {
         if(!st.flags.inrange(id) || (m_hard(game::gamemode, game::mutators) && !G(radarhardaffinity))) return false;
@@ -28,17 +37,25 @@ namespace defend
         return true;
     }
 
-    bool haloallow(const vec &o, int id, int render, bool justtest)
+    bool auraallow(const vec &o, int id, int render, bool justtest)
     {
-        if(drawtex != DRAWTEX_HALO) return true;
-        if(!defendhalos || !halosurf.check()) return false;
+        if(!defendauras || !aurasurf.check()) return false;
 
         vec dir(0, 0, 0);
         float dist = -1;
         if(!radarallow(o, id, render, dir, dist, justtest)) return false;
-        if(dist > halodist) return false;
+        if(dist > auradist) return false;
 
         return true;
+    }
+
+    bool rimlightallow(const vec &o, int id, int render, bool justtest)
+    {
+        if(!rimlights || game::affinityrimbright <= 0) return false;
+
+        vec dir(0, 0, 0);
+        float dist = -1;
+        return radarallow(o, id, render, dir, dist, true); // seen at any distance, unlike the radar
     }
 
     ICOMMAND(0, getdefendradarallow, "ibi", (int *n, int *v, int *q),
@@ -127,30 +144,16 @@ namespace defend
         return colour;
     }
 
-    void checkcams(vector<cament *> &cameras)
+    void spectvobjectives(vector<spectv::objective> &objs)
     {
-        loopv(st.flags) // flags/bases
+        loopv(st.flags)
         {
             defendstate::flag &f = st.flags[i];
-            cament *c = cameras.add(new cament(cameras.length(), cament::AFFINITY, i));
-            c->o = f.o;
-            c->o.z += enttype[AFFINITY].radius / 2;
-        }
-    }
-
-    void updatecam(cament *c)
-    {
-        switch(c->type)
-        {
-            case cament::AFFINITY:
-            {
-                if(!st.flags.inrange(c->id)) break;
-                defendstate::flag &f = st.flags[c->id];
-                c->o = f.o;
-                c->o.z += enttype[AFFINITY].radius / 2;
-                break;
-            }
-            default: break;
+            spectv::objective &o = objs.add();
+            o.o = f.o;
+            o.contested = f.enemies > 0;
+            o.radius = G(defendarea);
+            o.index = i;
         }
     }
 
@@ -169,9 +172,18 @@ namespace defend
         }
     }
 
+    // whether the point buffs a team, as the server tests it
+    static bool buffsteam(defendstate::flag &f, int team)
+    {
+        if(!defendbuffing || m_insta(game::gamemode, game::mutators)) return false;
+        bool occupied = defendbuffing&4 && f.occupied(m_dac_quick(game::gamemode, game::mutators), defendcount) >= defendbuffoccupy;
+        if(defendbuffing&1 && f.owner == team && (!f.enemy || occupied)) return true;
+        return defendbuffing&2 && f.owner == T_NEUTRAL && (f.enemy == team || occupied);
+    }
+
     void render()
     {
-        loopv(st.flags) if(haloallow(camera1->o, i))
+        loopv(st.flags)
         {
             defendstate::flag &b = st.flags[i];
             modelstate mdl;
@@ -181,19 +193,25 @@ namespace defend
 
             loopk(MAXMDLMATERIALS) mdl.material[k] = bvec::fromcolor(effect);
             mdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
-            mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_HALO_TOP;
+            mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED;
             mdl.yaw = b.yaw;
             mdl.o = b.render;
 
-            game::haloadjust(mdl.o, mdl);
+            if(auraallow(camera1->o, i)) game::setaura(mdl, mdl.o, effect, true);
+            if(rimlightallow(camera1->o, i)) game::setrimlight(mdl, effect, game::affinityrimbright, game::affinityrimsharp, game::affinityrimglow);
+            if(b.enemies) game::setaffinitystreak(mdl, effect, 1, true); // again and again while enemies are on it
+            else game::setaffinitystreak(mdl, effect, b.changetime, false); // once as it changes hands
             rendermodel("props/point", mdl);
 
-            if(drawtex != DRAWTEX_HALO)
-            {
-                float blend = camera1->o.distrange(b.o, game::affinityfadeat, game::affinityfadecut);
-                part_explosion(b.o, 3, PART_GLIMMERY, 1, colour, 1, blend);
-                part_create(PART_HINT_SOFT, 1, b.o, colour, 6, blend);
-            }
+            float blend = camera1->o.distrange(b.o, game::affinityfadeat, game::affinityfadecut);
+            part_explosion(b.o, 3, PART_GLIMMERY, 1, colour, 1, blend);
+            part_create(PART_HINT_SOFT, 1, b.o, colour, 6, blend);
+
+            // where the point is secured and where it buffs, as the server tests them from the feet
+            int buffteam = 0, viewteam = game::viewer()->team; // only its own team sees a buff ring, and a spectator sees either team's
+            if(buffsteam(b, viewteam)) buffteam = viewteam;
+            else if(game::viewall()) buffteam = b.owner != T_NEUTRAL && buffsteam(b, b.owner) ? b.owner : (b.enemy != T_NEUTRAL && buffsteam(b, b.enemy) ? b.enemy : 0);
+            game::addaffinityrings(b.owner, effect, b.o, defendarea, defendarea, buffteam, b.o, defendbuffarea, defendbuffarea);
         }
     }
 
@@ -213,131 +231,23 @@ namespace defend
         st.reset();
     }
 
-    struct DefendSort;
-    vector<DefendSort> defendsort;
-
-    struct DefendSort
-    {
-        static vec average;
-
-        int ent, team;
-        float dist;
-        vec pos;
-
-        DefendSort() : ent(-1), team(T_NEUTRAL), dist(0), pos(0) {}
-        DefendSort(int n, int t, const vec &o) : ent(n), team(t), dist(0), pos(o)
-        {
-            bool iszero = DefendSort::average.iszero();
-            DefendSort::average.add(o);
-            if(!iszero) DefendSort::average.mul(0.5f);
-        }
-        ~DefendSort() {}
-
-        static bool compare(const DefendSort &x, const DefendSort &y)
-        {
-            if(x.dist < y.dist) return true;
-            if(x.dist > y.dist) return false;
-            return x.team < y.team; // distance first, then team if equal
-        }
-
-        static void reset()
-        {
-            defendsort.shrink(0);
-            DefendSort::average = vec(0);
-        }
-
-        static void process(int kinship)
-        {
-            bool neutral = m_dac_king(game::gamemode, game::mutators) || kinship == 0;
-            int bases[T_COUNT] = {0};
-            loopv(defendsort)
-            {
-                DefendSort &d = defendsort[i];
-                d.dist = d.pos.squaredist(DefendSort::average);
-                bases[d.team]++;
-            }
-
-            defendsort.sort(DefendSort::compare); // sort with center first
-
-            if(!neutral) loopi(numteams(game::gamemode, game::mutators)-1) if(!bases[i+1] || (bases[i+1] != bases[i+2]))
-            { // check equal kinships otherwise set all neutral
-                neutral = true;
-                break;
-            }
-
-            loopv(defendsort)
-            {
-                DefendSort &d = defendsort[i];
-                gameentity &e = *(gameentity *)entities::ents[d.ent];
-
-                defformatstring(alias, "point_%d", e.attrs[5]);
-                const char *name = m_dac_king(game::gamemode, game::mutators) ? "Hilltop" : getalias(alias);
-                if(!name || !*name) name = "Point";
-
-                st.addaffinity(d.ent, d.pos, neutral ? T_NEUTRAL : d.team, e.attrs[1], e.attrs[2], name);
-
-                if(m_dac_king(game::gamemode, game::mutators)) break; // only need the center for king
-            }
-        }
-    };
-
-    vec DefendSort::average = vec(0);
-
-    void setup()
-    {
-        int kinship = m_dac_king(game::gamemode, game::mutators) ? 0 : defendflags;
-
-        DefendSort::reset();
-
+    void sendnames(packetbuf &p)
+    { // the names of the points come from the map's aliases, which only clients run, so the first to send its game info tells the server
+        vector<int> named;
         loopv(entities::ents) if(entities::ents[i]->type == AFFINITY)
         {
-            gameentity &e = *(gameentity *)entities::ents[i];
-            if(!entities::isallowed(e)) continue;
-
-            int team = e.attrs[0];
-            switch(kinship)
-            {
-                case 3:
-                    if(team && !isteam(game::gamemode, game::mutators, team, T_NEUTRAL)) team = T_NEUTRAL;
-                    break;
-                case 2:
-                    if(!isteam(game::gamemode, game::mutators, team, T_FIRST)) continue;
-                    break;
-                case 1:
-                    if(team && !isteam(game::gamemode, game::mutators, team, T_NEUTRAL)) continue;
-                    break;
-                case 0: team = T_NEUTRAL; break;
-            }
-
-            defendsort.add(DefendSort(i, team, e.o));
+            defformatstring(alias, "point_%d", entities::ents[i]->attrs[7]);
+            const char *name = getalias(alias);
+            if(name && *name) named.add(i);
+            if(named.length() >= MAXPARAMS) break;
         }
-
-        if(defendsort.empty()) return; // map doesn't seem to support this mode at all..
-
-        DefendSort::process(kinship);
-
-        loopv(entities::ents) ((gameentity *)entities::ents[i])->affinity = -1;
-        loopv(st.flags)
-        {
-            defendstate::flag &f = st.flags[i];
-            if(!entities::ents.inrange(f.ent)) continue;
-            ((gameentity *)entities::ents[f.ent])->affinity = i;
-        }
-    }
-
-    void sendaffinity(packetbuf &p)
-    {
         putint(p, N_SETUPAFFIN);
-        putint(p, st.flags.length());
-        loopv(st.flags)
+        putint(p, named.length());
+        loopv(named)
         {
-            defendstate::flag &b = st.flags[i];
-            putint(p, b.ent);
-            putint(p, b.kinship);
-            putint(p, b.yaw);
-            putint(p, b.pitch);
-            loopj(3) putint(p, int(b.o[j]*DMF));
-            sendstring(b.name, p);
+            defformatstring(alias, "point_%d", entities::ents[named[i]]->attrs[7]);
+            putint(p, named[i]);
+            sendstring(getalias(alias), p);
         }
     }
 
@@ -356,8 +266,10 @@ namespace defend
             if(p.overread()) break;
             if(i >= MAXPARAMS) continue;
             while(!st.flags.inrange(i)) st.flags.add();
-            st.initaffinity(i, ent, kin, yaw, pitch, o, owner, enemy, converted, name);
+            st.initaffinity(i, ent, clamp(kin, int(T_NEUTRAL), int(T_MAX-1)), yaw, pitch, o, clamp(owner, int(T_NEUTRAL), int(T_MAX-1)), clamp(enemy, int(T_NEUTRAL), int(T_MAX-1)), converted, name);
         }
+        loopv(entities::ents) ((gameentity *)entities::ents[i])->affinity = -1;
+        loopv(st.flags) if(entities::ents.inrange(st.flags[i].ent)) ((gameentity *)entities::ents[st.flags[i].ent])->affinity = i;
     }
 
     void buildevent(defendstate::flag &b, int i, const char *action, int owner, int enemy, int converted)
@@ -387,6 +299,8 @@ namespace defend
     void updateaffinity(int i, int owner, int owners, int enemy, int enemies, int converted, int points)
     {
         if(!st.flags.inrange(i)) return;
+        owner = clamp(owner, int(T_NEUTRAL), int(T_MAX-1));
+        enemy = clamp(enemy, int(T_NEUTRAL), int(T_MAX-1));
         defendstate::flag &b = st.flags[i];
         if(converted >= 0)
         {
@@ -399,6 +313,7 @@ namespace defend
                 }
             }
             else if(b.owner) buildevent(b, i, "overthrow", owner, enemy, converted);
+            if(b.owner != owner) b.changetime = lastmillis;
             b.converted = converted;
         }
         b.owner = owner;
@@ -425,6 +340,12 @@ namespace defend
         return false;
     }
 
+    // how far around the point a team is buffed by it, or 0 when it isn't or buffs anywhere
+    static float aibuffarea(defendstate::flag &f, int team)
+    {
+        return defendbuffarea > 0 && buffsteam(f, team) ? defendbuffarea : 0;
+    }
+
     void aifind(gameent *d, ai::aistate &b, vector<ai::interest> &interests)
     {
         if(d->actortype != A_BOT) return;
@@ -443,7 +364,7 @@ namespace defend
                 int numdyns = game::numdynents();
                 loopi(numdyns) if((e = (gameent *)game::iterdynents(i)) && !e->ai && e->state == CS_ALIVE && d->team == e->team)
                 {
-                    if(targets.find(e->clientnum) < 0 && e->feetpos().squaredist(f.o) <= (enttype[AFFINITY].radius*enttype[AFFINITY].radius))
+                    if(targets.find(e->clientnum) < 0 && st.insideaffinity(f, e->feetpos())) // standing where it's secured
                         targets.add(e->clientnum);
                 }
             }
@@ -454,7 +375,7 @@ namespace defend
                 n.node = ai::closestwaypoint(f.o, ai::CLOSEDIST, false);
                 n.target = j;
                 n.targtype = ai::AI_T_AFFINITY;
-                n.score = pos.squaredist(f.o)/(!regen ? 100.f : 10.f);
+                n.setscore(pos.dist(f.o), G(aigoalobjective)/ai::objectivefocus(d)*(!regen ? G(aigoalheal) : 1.f));
                 n.tolerance = 0.5f;
                 n.team = true;
                 n.acttype = ai::AI_A_PROTECT;
@@ -480,12 +401,12 @@ namespace defend
             {
                 gameent *e = NULL;
                 int numdyns = game::numdynents();
-                float mindist = enttype[AFFINITY].radius*2; mindist *= mindist;
+                float buff = aibuffarea(f, d->team); // teammates where it buffs them are looking after it, or near enough when it doesn't
                 loopi(numdyns) if((e = (gameent *)game::iterdynents(i)) && d->team == e->team)
                 {
                     teammembers++;
                     if(e->state != CS_ALIVE || e->ai || targets.find(e->clientnum) < 0) continue;
-                    if(e->feetpos().squaredist(f.o) <= mindist) targets.add(e->clientnum);
+                    if(st.insideaffinity(f, e->feetpos(), buff > 0 ? max(buff, defendarea) : defendarea*2)) targets.add(e->clientnum);
                 }
             }
             if(targets.length() >= teammembers*0.5f)
@@ -499,7 +420,9 @@ namespace defend
             }
         }
 
-        return ai::defense(d, b, f.o, enttype[AFFINITY].radius, enttype[AFFINITY].radius*(walk+2), m_dac_king(game::gamemode, game::mutators) ? 0 : walk);
+        // stand where it's secured, and keep within where it buffs us when it does
+        float buff = aibuffarea(f, d->team);
+        return ai::defense(d, b, f.o, defendarea, buff > 0 ? max(buff, defendarea) : defendarea*(walk+2), m_dac_king(game::gamemode, game::mutators) ? 0 : walk);
     }
 
     bool aicheckpos(gameent *d, ai::aistate &b)
@@ -507,9 +430,17 @@ namespace defend
         if(b.override || !st.flags.inrange(b.target)) return false; // wandering so as not to herd
         defendstate::flag &f = st.flags[b.target];
         float dist = f.o.dist(d->feetpos());
-        if(dist > ai::CLOSEDIST || dist <= enttype[AFFINITY].radius * 0.5f) return false;
+        if(dist > ai::CLOSEDIST || dist <= defendarea * 0.5f) return false; // well inside where it's secured
         d->ai->spot = f.o;
         d->ai->targnode = -1;
+        return true;
+    }
+
+    bool aitask(gameent *d, ai::aistate &b, vec &pos, float &radius)
+    { // a point is secured or defended from anywhere inside it
+        if(!st.flags.inrange(b.target)) return false;
+        pos = st.flags[b.target].o;
+        radius = defendarea;
         return true;
     }
 

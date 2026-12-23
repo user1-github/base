@@ -240,6 +240,48 @@ void visiblecubes(bool cull)
     }
 }
 
+// views drawn into textures share the occlusion state of the vertex arrays, so keep the main view's across them
+struct savedocclusion
+{
+    vtxarray *va;
+    occludequery *query;
+    uchar curvfc, occluded;
+};
+static vector<savedocclusion> savedvas;
+static vector<occludequery *> savedmms;
+
+void saveocclusion()
+{
+    savedvas.setsize(0);
+    savedmms.setsize(0);
+    loopv(valist)
+    {
+        vtxarray *va = valist[i];
+        savedocclusion &s = savedvas.add();
+        s.va = va;
+        s.query = va->query;
+        s.curvfc = va->curvfc;
+        s.occluded = va->occluded;
+        loopvj(va->mapmodels) savedmms.add(va->mapmodels[j]->query);
+    }
+}
+
+void restoreocclusion()
+{
+    if(savedvas.length() != valist.length()) return;
+    int mm = 0;
+    loopv(valist)
+    {
+        vtxarray *va = valist[i];
+        const savedocclusion &s = savedvas[i];
+        if(s.va != va) return;
+        va->query = s.query;
+        va->curvfc = s.curvfc;
+        va->occluded = s.occluded;
+        loopvj(va->mapmodels) if(savedmms.inrange(mm)) va->mapmodels[j]->query = savedmms[mm++];
+    }
+}
+
 ///////// occlusion queries /////////////
 
 int deferquery = 0;
@@ -305,7 +347,7 @@ VAR(0, oqwait, 0, 1, 1);
 
 static inline GLenum querytarget()
 {
-    return oqany && hasOQ2 ? (oqany > 1 && hasES3 ? GL_ANY_SAMPLES_PASSED_CONSERVATIVE : GL_ANY_SAMPLES_PASSED) : GL_SAMPLES_PASSED;
+    return oqany ? (oqany > 1 && hasES3 ? GL_ANY_SAMPLES_PASSED_CONSERVATIVE : GL_ANY_SAMPLES_PASSED) : GL_SAMPLES_PASSED;
 }
 
 void startquery(occludequery *query)
@@ -548,9 +590,10 @@ bool mapmodeltransparent(extentity &e)
 VAR(IDF_PERSIST, mmshadowdist, 0, 1, 1);
 FVAR(IDF_PERSIST, mmshadowdistfactor, 0.01f, 1.0f, 100.0f);
 
-static inline float mmshadowreject(extentity &e, model *m)
+// how far from the camera a map model casts a shadow, or 0 for any distance
+static inline float mmshadowmaxdist(extentity &e, model *m)
 {
-    if(e.attrs[21] <= 0) return false;
+    if(!mmshadowdist || e.attrs[21] <= 0) return 0;
 
     vec center, radius;
     m->boundbox(center, radius);
@@ -567,9 +610,13 @@ static inline float mmshadowreject(extentity &e, model *m)
     const float x0 = 351.7057f * 0.01f;
     const float x1 = 12.45513f * 0.01f;
     const float x2 = -0.01459957f * 0.01f;
-    float maxdist = max(x0 + x1*size + x2*size*size, 0.0f) * mmshadowdistfactor * e.attrs[21];
+    return max(max(x0 + x1*size + x2*size*size, 0.0f) * mmshadowdistfactor * e.attrs[21], 1e-3f);
+}
 
-    return camera1->o.squaredist(e.o) > maxdist*maxdist;
+static inline bool mmshadowreject(extentity &e, model *m)
+{
+    float maxdist = mmshadowmaxdist(e, m);
+    return maxdist > 0 && camera1->o.squaredist(e.o) > maxdist*maxdist;
 }
 
 bool mapmodelvisible(extentity &e, int n, int colvis, bool shadowpass)
@@ -598,7 +645,7 @@ bool mapmodelvisible(extentity &e, int n, int colvis, bool shadowpass)
     mapmodelinfo &mmi = mapmodels[e.attrs[0]];
     model *m = mmi.m ? mmi.m : loadmodel(mmi.name);
     if(!m) return false;
-    if(shadowpass && mmshadowdist && mmshadowreject(e, m)) return false;
+    if(shadowpass && mmshadowreject(e, m)) return false;
     return true;
 }
 
@@ -688,11 +735,16 @@ void getmapmodelstate(extentity &e, entmodelstate &mdl)
     if(e.attrs[11]) mdl.pitch += e.attrs[11]*lastmillis/1000.0f;
     if(e.attrs[12]) mdl.roll += e.attrs[12]*lastmillis/1000.0f;
     if(e.attrs[10] || e.attrs[11] || e.attrs[12]) mdl.flags |= MDL_FORCEDYNAMIC;
-    mdl.lodoffset = e.attrs[17];
-    if(e.attrs[19] > 0) mdl.speed = 1/float(e.attrs[19]/100.f);
+    if(e.attrs[17] > 0) mdl.lodscale = e.attrs[17]/100.f;
+    if(e.attrs[22]) mdl.windscale = e.attrs[22] > 0 ? e.attrs[22]/100.f : 0;
+    if(e.attrs[19] > 0) mdl.speed = e.attrs[19]/100.f;
+    if(e.flags&EF_FULLBRIGHT) mdl.flags |= MDL_FORCEFULLBRIGHT;
+    if(e.flags&EF_NOLOD) mdl.flags |= MDL_NOLOD;
+    if(e.flags&EF_ONLYSHADOW && !editmode) mdl.flags |= MDL_ONLYSHADOW; // mappers still need to see it to select it
+    if(e.flags&EF_STATICSHADOW && !e.lastemit && !e.dynamic()) mdl.flags |= MDL_STATICSHADOW; // triggers and rails must keep their shadows with them
 }
 
-static inline void rendermapmodelent(extentity &e, int n, bool tpass, bool spass = false)
+static inline void rendermapmodelent(extentity &e, int n, bool tpass)
 {
     if(!mapmodelvisible(e, n)) return;
     bool blended = mapmodeltransparent(e);
@@ -700,14 +752,14 @@ static inline void rendermapmodelent(extentity &e, int n, bool tpass, bool spass
     entmodelstate mdl;
     mdl.o = e.o;
     mdl.flags = MDL_CULL_VFC|MDL_CULL_DIST;
-    if(spass) mdl.flags |= MDL_NOLODVIS;
     getmapmodelstate(e, mdl);
     if(!tpass) mdl.color.a = 1;
-    rendermapmodel(e.attrs[0], mdl, tpass);
+    rendermapmodel(e.attrs[0], mdl, tpass, n);
 }
 
 void rendermapmodels()
 {
+    updatemapmodelholds();
     static int skipoq = 0;
     bool doquery = (!drawtex || isoqstate()) && oqfrags && oqmm;
     const vector<extentity *> &ents = entities::getents();
@@ -876,7 +928,110 @@ void renderoutline()
 
 CVAR(IDF_PERSIST, blendbrushcolour, 0x0000C0);
 
-void renderblendbrush(GLuint tex, float x, float y, float w, float h)
+static struct blendstamptarget
+{
+    GLuint fbo = 0, tex = 0, depthrb = 0;
+    int w = 0, h = 0;
+} blendstampfb;
+
+void cleanupblendstampdepth()
+{
+    if(blendstampfb.fbo) { glDeleteFramebuffers_(1, &blendstampfb.fbo); blendstampfb.fbo = 0; }
+    if(blendstampfb.tex) { glDeleteTextures(1, &blendstampfb.tex); blendstampfb.tex = 0; }
+    if(blendstampfb.depthrb) { glDeleteRenderbuffers_(1, &blendstampfb.depthrb); blendstampfb.depthrb = 0; }
+    blendstampfb.w = blendstampfb.h = 0;
+}
+
+// Renders the distance from the camera to the nearest world surface through each pixel of a blend stamp's brush, w by h
+// pixels, the matrix mapping the brush's rectangle onto them; false if it can't. Every vertex array in the box is drawn,
+// whether or not the camera's last frame found it visible.
+bool renderblendstampdepth(const matrix4 &stampmatrix, const vec &camera, int w, int h, const ivec &bbmin, const ivec &bbmax, vector<float> &dists)
+{
+    GLuint &fbo = blendstampfb.fbo, &tex = blendstampfb.tex, &depthrb = blendstampfb.depthrb;
+    int &fbow = blendstampfb.w, &fboh = blendstampfb.h;
+    GLint oldfbo = 0, viewport[4];
+    GLfloat clearcolor[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldfbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clearcolor);
+    if(!fbo || w > fbow || h > fboh)
+    {
+        fbow = max(w, fbow);
+        fboh = max(h, fboh);
+        if(!fbo) { glGenFramebuffers_(1, &fbo); glGenTextures(1, &tex); glGenRenderbuffers_(1, &depthrb); }
+        createtexture(tex, fbow, fboh, NULL, 3, 0, GL_R32F);
+        glBindRenderbuffer_(GL_RENDERBUFFER, depthrb);
+        glRenderbufferStorage_(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fbow, fboh);
+        glBindRenderbuffer_(GL_RENDERBUFFER, 0);
+        glBindFramebuffer_(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D_(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glFramebufferRenderbuffer_(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthrb);
+        if(glCheckFramebufferStatus_(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            // drop it, or the next stamp would draw into it
+            glBindFramebuffer_(GL_FRAMEBUFFER, oldfbo);
+            cleanupblendstampdepth();
+            return false;
+        }
+    }
+    else glBindFramebuffer_(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, w, h);
+    glClearColor(1e16f, 1e16f, 1e16f, 1e16f);
+    glClearDepth(1);
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    GLboolean culling = glIsEnabled(GL_CULL_FACE), depthtest = glIsEnabled(GL_DEPTH_TEST), blending = glIsEnabled(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    SETSHADER(blendstampdepth);
+    LOCALPARAM(stampmatrix, stampmatrix);
+    LOCALPARAM(stampcamera, camera);
+    gle::enablevertex();
+    // all the geometry a line of sight stops at: opaque and alpha surfaces, then sky
+    loopk(2)
+    {
+        vtxarray *prev = NULL;
+        loopv(valist)
+        {
+            vtxarray *va = valist[i];
+            if(!(k ? va->sky : va->tris + va->alphatris) || va->o.x + va->size <= bbmin.x || va->o.y + va->size <= bbmin.y || va->o.z + va->size <= bbmin.z ||
+               va->o.x >= bbmax.x || va->o.y >= bbmax.y || va->o.z >= bbmax.z) continue;
+            if(!prev || va->vbuf != prev->vbuf)
+            {
+                gle::bindvbo(va->vbuf);
+                const vertex *ptr = 0;
+                gle::vertexpointer(sizeof(vertex), ptr->pos.v);
+            }
+            gle::bindebo(k ? va->skybuf : va->ebuf);
+            if(k) drawvaskytris(va);
+            else drawvatris(va, 3*(va->tris + va->alphatris), 0);
+            prev = va;
+        }
+    }
+    gle::clearvbo();
+    gle::clearebo();
+    gle::disablevertex();
+
+    dists.setsize(0);
+    dists.pad(w*h);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, w, h, GL_RED, GL_FLOAT, dists.getbuf());
+
+    if(culling) glEnable(GL_CULL_FACE);
+    if(!depthtest) glDisable(GL_DEPTH_TEST);
+    if(blending) glEnable(GL_BLEND);
+    glClearColor(clearcolor[0], clearcolor[1], clearcolor[2], clearcolor[3]);
+    glBindFramebuffer_(GL_FRAMEBUFFER, oldfbo);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    return true;
+}
+
+// draws the brush projected from the camera onto the geometry in the box: it lies in the plane given by axis, its corner
+// at sgen.w and tgen.w along sgen and tgen, w by h units, and covers nothing more than reach behind that plane
+void renderblendbrush(GLuint tex, const vec4 &axis, const vec4 &sgen, const vec4 &tgen, float w, float h, float reach, const ivec &bbmin, const ivec &bbmax)
 {
     SETSHADER(blendbrush);
 
@@ -890,13 +1045,16 @@ void renderblendbrush(GLuint tex, float x, float y, float w, float h)
     glBindTexture(GL_TEXTURE_2D, tex);
     gle::color(blendbrushcolour, 0x40);
 
-    LOCALPARAMF(texgenS, 1.0f/w, 0, 0, -x/w);
-    LOCALPARAMF(texgenT, 0, 1.0f/h, 0, -y/h);
+    LOCALPARAM(brushaxis, axis);
+    LOCALPARAM(brushs, sgen);
+    LOCALPARAM(brusht, tgen);
+    LOCALPARAMF(brushsize, 1.0f/w, 1.0f/h, reach);
 
     vtxarray *prev = NULL;
     for(vtxarray *va = visibleva; va; va = va->next) if(va->texs && va->occluded < OCCLUDE_GEOM)
     {
-        if(va->o.x + va->size <= x || va->o.y + va->size <= y || va->o.x >= x + w || va->o.y >= y + h) continue;
+        if(va->o.x + va->size <= bbmin.x || va->o.y + va->size <= bbmin.y || va->o.z + va->size <= bbmin.z ||
+           va->o.x >= bbmax.x || va->o.y >= bbmax.y || va->o.z >= bbmax.z) continue;
 
         if(!prev || va->vbuf != prev->vbuf)
         {
@@ -1145,7 +1303,7 @@ void findshadowvas(vector<vtxarray *> &vas, bool transparent)
         {
             ivec bbmin, bbmax;
             getshadowvabb(v, bbmin, bbmax, transparent);
-            v.shadowmask = smbbcull ? 0x3F : calcbbsidemask(bbmin, bbmax, shadoworigin, shadowradius, shadowbias);
+            v.shadowmask = !smbbcull ? 0x3F : calcbbsidemask(bbmin, bbmax, shadoworigin, shadowradius, shadowbias);
             if(transparent)
             {
                 if(v.alphatris)
@@ -1245,14 +1403,45 @@ void findshadowvas(bool transparent)
     sortshadowvas();
 }
 
-void rendershadowmapworld()
+static int shadowworldsides = -1; // the sides shadowsides holds for the world's draws, which the models' draws change too
+
+// sets shadowsides to the sides of a point light's shadow, or the sun's cascade splits, a world draw goes into, where they differ from the last draw's, returning how many there are
+static inline int setshadowworldsides(int sides)
+{
+    if(sides != shadowworldsides)
+    {
+        shadowworldsides = sides;
+        int packed = 0, n = 0;
+        loopk(8) if(sides&(1<<k)) packed |= k<<(3*n++);
+        GLOBALPARAMI(shadowsides, packed);
+        Shader::lastshader->flushparams();
+    }
+    return POPCOUNT(sides);
+}
+
+// with sides, draws into all those sides of a point light's shadow, or the sun's cascade splits, at once, an instance for each, where the shader places each in its tile
+static inline void drawshadowtris(GLsizei numindices, const GLvoid *indices, ushort minvert, ushort maxvert, int sides)
+{
+    int count = sides ? setshadowworldsides(sides) : 1;
+    if(count > 1)
+    {
+        glDrawElementsInstanced_(GL_TRIANGLES, numindices, GL_UNSIGNED_SHORT, indices, count);
+        glde++;
+    }
+    else drawtris(numindices, indices, minvert, maxvert);
+}
+
+// with sides, draws into all those sides of a point light's shadow, which must cull the same way, or the sun's cascade splits, that each vertex array is in at once, otherwise into shadowside
+void rendershadowmapworld(int sides)
 {
     SETSHADER(smworld);
+    shadowworldsides = -1;
+    int mask = sides ? sides : 1<<shadowside;
 
     gle::enablevertex();
 
     vtxarray *prev = NULL;
-    for(vtxarray *va = shadowva; va; va = va->rnext) if(va->tris && va->shadowmask&(1<<shadowside))
+    for(vtxarray *va = shadowva; va; va = va->rnext) if(va->tris && va->shadowmask&mask)
     {
         if(!prev || va->vbuf != prev->vbuf)
         {
@@ -1262,7 +1451,7 @@ void rendershadowmapworld()
             gle::vertexpointer(sizeof(vertex), ptr->pos.v);
         }
 
-        if(!smnodraw) drawvatris(va, 3*va->tris, 0);
+        if(!smnodraw) drawshadowtris(3*va->tris, (ushort *)0 + va->eoffset, va->minvert, va->maxvert, sides ? va->shadowmask&sides : 0);
         xtravertsva += va->verts;
 
         prev = va;
@@ -1271,7 +1460,7 @@ void rendershadowmapworld()
     if(getskyshadow())
     {
         prev = NULL;
-        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->sky && va->shadowmask&(1<<shadowside))
+        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->sky && va->shadowmask&mask)
         {
             if(!prev || va->vbuf != prev->vbuf)
             {
@@ -1281,7 +1470,7 @@ void rendershadowmapworld()
                 gle::vertexpointer(sizeof(vertex), ptr->pos.v);
             }
 
-            if(!smnodraw) drawvaskytris(va);
+            if(!smnodraw) drawshadowtris(va->sky, (ushort *)0 + va->skyoffset, va->minvert, va->maxvert, sides ? va->shadowmask&sides : 0);
             xtravertsva += va->sky/3;
 
             prev = va;
@@ -1294,13 +1483,23 @@ void rendershadowmapworld()
 }
 
 static octaentities *shadowmms = NULL;
+static vector<int> shadowmmlist; // the map models of every node in shadowmms, one after another, so gathering them doesn't wait on each node in turn
+
+#define SHADOWMMNODEAHEAD 4 // nodes ahead in a vertex array whose boxes are asked for
 
 void findshadowmms()
 {
     shadowmms = NULL;
+    shadowmmlist.setsize(0);
     octaentities **lastmms = &shadowmms;
     for(vtxarray *va = shadowva; va; va = va->rnext) loopvj(va->mapmodels)
     {
+        if(j + SHADOWMMNODEAHEAD < va->mapmodels.length()) // each node is its own allocation, its box near its end
+        {
+            const char *ahead = (const char *)va->mapmodels[j + SHADOWMMNODEAHEAD];
+            PREFETCH(ahead);
+            PREFETCH(ahead + sizeof(octaentities) - 1);
+        }
         octaentities *oe = va->mapmodels[j];
         switch(shadowmapping)
         {
@@ -1324,8 +1523,135 @@ void findshadowmms()
         oe->rnext = NULL;
         *lastmms = oe;
         lastmms = &oe->rnext;
+        shadowmmlist.put(oe->mapmodels.getbuf(), oe->mapmodels.length());
     }
 }
+
+// what every light's shadow takes of each map model: the compact part each light reads for every map model in it,
+// kept together so walking them stays in cache, and the state only the ones it batches are given;
+// held across frames for map models that can't change during play, and worked out again each view for the rest
+struct shadowmapmodel
+{
+    vec center, o;
+    float radius, lodscale;
+    float maxdist; // the squared distance from the camera it casts a shadow to, or 0 for any
+    model *m; // NULL where it casts no shadow
+    int gen; // the view it was worked out for, or where it's fixed, the epoch
+    int stamp; // the last light that batched it, as a map model can be in more than one node
+    int flags; // its EF_NOSHADOW, EF_NOVIS and EF_SHADOWMESH
+    bool nolod, fixed;
+    uchar bits; // its SHADOWMM_ flags, for drawing its shadow without its state
+
+    shadowmapmodel() : m(NULL), gen(-1), stamp(-1), fixed(false) {}
+};
+static vector<shadowmapmodel> shadowmapmodels;
+static vector<entmodelstate> shadowmapmodelstates;
+static vector<uchar> shadowmapmodellinked; // linked map models can be triggered
+static int shadowmapmodelstamp = 0, shadowmapmodelepoch = 0, shadowmapmodellinkepoch = -1;
+
+static vector<int> mapmodelholds; // for each entity, the epoch it was checked in, shifted up a bit, with the bit set where its records can be held
+
+void changedmapmodels(int ent)
+{
+    if(ent < 0) shadowmapmodelepoch++;
+    else
+    {
+        if(shadowmapmodels.inrange(ent)) shadowmapmodels[ent].gen = -1;
+        if(mapmodelholds.inrange(ent)) mapmodelholds[ent] = -1;
+        forgetmapmodelrecords(ent);
+    }
+}
+
+// what of a map model may change during play, without the map being edited or reloaded
+static bool shadowmapmodelchanges(const extentity &e, int n)
+{
+    if(editmode || drawtex || e.lastemit || e.dynamic() || shadowmapmodellinked[n]) return true; // views like the minimap colour some palettes differently
+    if(e.attrs[10] || e.attrs[11] || e.attrs[12]) return true; // spins with the time
+    if(!e.attrs[8] && e.attrs[9] > 0) return true; // the rainbow palettes pulse
+    if(e.attrs[8] == 3) return true; // world colours follow the world colour entities and the darkness every frame
+    return false;
+}
+
+// notices the settings what's held depends on changing, and works out which map models are linked once for each epoch
+void updatemapmodelholds()
+{
+    const vector<extentity *> &ents = entities::getents();
+    static int lasteditmode = -1, lastanimoverride = 0, lastshadowdist = -1, lastfullbright = -1, lastwindmodels = -1;
+    static float lastshadowdistfactor = -1;
+    if(editmode != lasteditmode || mmanimoverride != lastanimoverride || mmshadowdist != lastshadowdist || mmshadowdistfactor != lastshadowdistfactor || fullbrightmodels != lastfullbright || windmodels != lastwindmodels)
+    {
+        lasteditmode = editmode;
+        lastanimoverride = mmanimoverride;
+        lastshadowdist = mmshadowdist;
+        lastshadowdistfactor = mmshadowdistfactor;
+        lastfullbright = fullbrightmodels;
+        lastwindmodels = windmodels;
+        changedmapmodels();
+    }
+    if(shadowmapmodellinkepoch != shadowmapmodelepoch || shadowmapmodellinked.length() < ents.length())
+    {
+        shadowmapmodellinkepoch = shadowmapmodelepoch;
+        shadowmapmodellinked.setsize(0);
+        loopv(ents) shadowmapmodellinked.add(0);
+        loopv(ents) if(!ents[i]->links.empty())
+        {
+            shadowmapmodellinked[i] = 1;
+            loopvj(ents[i]->links) if(shadowmapmodellinked.inrange(ents[i]->links[j])) shadowmapmodellinked[ents[i]->links[j]] = 1;
+        }
+    }
+}
+
+// the epoch a map model's records can be held through, or -1 where they may change during play
+int mapmodelhold(int n)
+{
+    if(drawtex) return -1; // views like the minimap colour some palettes differently
+    const vector<extentity *> &ents = entities::getents();
+    if(!ents.inrange(n) || !shadowmapmodellinked.inrange(n)) return -1;
+    while(mapmodelholds.length() <= n) mapmodelholds.add(-1);
+    int &h = mapmodelholds[n];
+    if(h < 0 || (h>>1) != shadowmapmodelepoch) h = (shadowmapmodelepoch<<1) | (shadowmapmodelchanges(*ents[n], n) ? 0 : 1);
+    return h&1 ? shadowmapmodelepoch : -1;
+}
+
+const entmodelstate &getshadowmapmodelstate(int n) { return shadowmapmodelstates[n]; }
+
+static shadowmapmodel &getshadowmapmodel(const vector<extentity *> &ents, int n)
+{
+    shadowmapmodel &s = shadowmapmodels[n];
+    if(s.fixed ? s.gen == shadowmapmodelepoch : s.gen == modelbatchgen) return s;
+    extentity &e = *ents[n];
+    s.fixed = !shadowmapmodelchanges(e, n);
+    s.gen = s.fixed ? shadowmapmodelepoch : modelbatchgen;
+    s.m = NULL;
+    if(!mapmodelvisible(e, n) || mapmodeltransparent(e)) return s; // the distance it casts a shadow to is checked for each light, as the camera moves
+    entmodelstate &state = shadowmapmodelstates[n];
+    state = entmodelstate();
+    state.o = e.o;
+    state.flags = MDL_CULL_VFC|MDL_CULL_DIST;
+    getmapmodelstate(e, state);
+    state.color.a = 1;
+    s.m = prepmapmodel(e.attrs[0], state);
+    s.center = state.center;
+    s.radius = state.radius;
+    s.lodscale = state.lodscale;
+    s.nolod = (state.flags&MDL_NOLOD) != 0;
+    s.flags = e.flags&(EF_NOSHADOW|EF_NOVIS|EF_SHADOWMESH);
+    s.bits = 0;
+    if(state.flags&MDL_FORCEDYNAMIC) s.bits |= SHADOWMM_FORCEDYNAMIC;
+    if(state.flags&MDL_STATICSHADOW) s.bits |= SHADOWMM_STATICSHADOW;
+    if(state.windscale > 0) s.bits |= SHADOWMM_WINDY;
+    if(state.anim&(ANIM_RAGDOLL|ANIM_NORENDER) || state.flags&MDL_CULL_QUERY) s.bits |= SHADOWMM_NOINSTANCE;
+    s.o = e.o;
+    if(s.m)
+    {
+        mapmodelinfo &mmi = mapmodels[e.attrs[0]];
+        float maxdist = mmshadowmaxdist(e, mmi.m ? mmi.m : s.m);
+        s.maxdist = maxdist*maxdist;
+    }
+    return s;
+}
+
+#define SHADOWMMPREFETCHAHEAD 16 // map models ahead whose records are asked for, as they're in entity order rather than the order the nodes list them in
 
 void batchshadowmapmodels(bool skipmesh)
 {
@@ -1333,18 +1659,21 @@ void batchshadowmapmodels(bool skipmesh)
     int nflags = EF_NOVIS|EF_NOSHADOW;
     if(skipmesh) nflags |= EF_SHADOWMESH;
     const vector<extentity *> &ents = entities::getents();
-    for(octaentities *oe = shadowmms; oe; oe = oe->rnext) loopvk(oe->mapmodels)
+    while(shadowmapmodels.length() < ents.length()) shadowmapmodels.add();
+    while(shadowmapmodelstates.length() < ents.length()) shadowmapmodelstates.add();
+    updatemapmodelholds();
+    int stamp = ++shadowmapmodelstamp;
+    loopv(shadowmmlist)
     {
-        extentity &e = *ents[oe->mapmodels[k]];
-        if(e.flags&nflags || !mapmodelvisible(e, oe->mapmodels[k], 0, true)) continue;
-        e.flags |= EF_RENDER;
-    }
-    for(octaentities *oe = shadowmms; oe; oe = oe->rnext) loopvj(oe->mapmodels)
-    {
-        extentity &e = *ents[oe->mapmodels[j]];
-        if(!(e.flags&EF_RENDER)) continue;
-        rendermapmodelent(e, oe->mapmodels[j], false, true);
-        e.flags &= ~EF_RENDER;
+        if(i + SHADOWMMPREFETCHAHEAD < shadowmmlist.length()) PREFETCH(&shadowmapmodels[shadowmmlist[i + SHADOWMMPREFETCHAHEAD]]);
+        int n = shadowmmlist[i];
+        shadowmapmodel &s = getshadowmapmodel(ents, n);
+        if(!s.m || s.flags&nflags || s.stamp == stamp) continue;
+        s.stamp = stamp;
+        if(s.maxdist > 0 && camera1->o.squaredist(s.o) > s.maxdist) continue;
+        int visible = 0;
+        model *m = shadowmapmodellod(s.m, s.center, s.radius, s.lodscale, s.nolod, visible);
+        if(m) addshadowmapmodel(m, n, visible, s.o, s.radius, s.bits);
     }
 }
 
@@ -1364,15 +1693,16 @@ struct renderstate
     vec refractcolor;
     float aspect;
     bool blend;
-    int blendx, blendy;
+    bool blendbound;
     int globals, tmu;
     GLuint textures[TEX_MAX];
     Slot *slot, *texgenslot;
     VSlot *vslot, *texgenvslot;
     vec2 texgenscroll;
-    int texgenorient, texgenmillis;
+    int texgenorient, texgenmillis, layer;
+    bool touchblendlayer, touching;
 
-    renderstate() : colormask(true), depthmask(true), alphaing(0), shadowing(false), vbuf(0), vattribs(false), vquery(false), colorscale(1, 1, 1), alphascale(0), shadowopacity(-1), refractscale(0), refractcolor(1, 1, 1), aspect(1), blend(false), blendx(-1), blendy(-1), globals(-1), tmu(-1), slot(NULL), texgenslot(NULL), vslot(NULL), texgenvslot(NULL), texgenscroll(0, 0), texgenorient(-1), texgenmillis(lastmillis)
+    renderstate() : colormask(true), depthmask(true), alphaing(0), shadowing(false), vbuf(0), vattribs(false), vquery(false), colorscale(1, 1, 1), alphascale(0), shadowopacity(-1), refractscale(0), refractcolor(1, 1, 1), aspect(1), blend(false), blendbound(false), globals(-1), tmu(-1), slot(NULL), texgenslot(NULL), vslot(NULL), texgenvslot(NULL), texgenscroll(0, 0), texgenorient(-1), texgenmillis(lastmillis), layer(-1), touchblendlayer(false), touching(false)
     {
         loopk(TEX_MAX) textures[k] = 0;
     }
@@ -1442,12 +1772,6 @@ struct geombatch
         if(es.layer&LAYER_BOTTOM)
         {
             if(!(b.es.layer&LAYER_BOTTOM)) return 1;
-            int x1 = va->o.x&~0xFFF, x2 = b.va->o.x&~0xFFF;
-            if(x1 < x2) return -1;
-            if(x1 > x2) return 1;
-            int y1 = va->o.y&~0xFFF, y2 = b.va->o.y&~0xFFF;
-            if(y1 < y2) return -1;
-            if(y1 > y2) return 1;
         }
         else if(b.es.layer&LAYER_BOTTOM) return -1;
         if(vslot.slot->shader < b.vslot.slot->shader) return -1;
@@ -1580,7 +1904,7 @@ static void changevbuf(renderstate &cur, int pass, vtxarray *va)
     if(pass==RENDERPASS_GBUFFER || pass==RENDERPASS_RSM || pass==RENDERPASS_SMALPHA)
     {
         gle::normalpointer(sizeof(vertex), vdata->norm.v, GL_BYTE);
-        gle::texcoord0pointer(sizeof(vertex), vdata->tc.v);
+        gle::texcoord0pointer(sizeof(vertex), vdata->tc.v, GL_FLOAT, 3); // z is the orientation of blended faces
         gle::tangentpointer(sizeof(vertex), vdata->tangent.v, GL_BYTE);
     }
 }
@@ -1605,13 +1929,12 @@ static void changebatchtmus(renderstate &cur, int pass, geombatch &b)
             cur.blend = true;
             cur.vslot = NULL;
         }
-        if((cur.blendx != (b.va->o.x&~0xFFF) || cur.blendy != (b.va->o.y&~0xFFF)))
+        if(!cur.blendbound)
         {
             cur.tmu = 7;
             glActiveTexture_(GL_TEXTURE0 + TEX_BLENDMAP);
-            bindblendtexture(b.va->o);
-            cur.blendx = b.va->o.x&~0xFFF;
-            cur.blendy = b.va->o.y&~0xFFF;
+            bindblendtexture();
+            cur.blendbound = true;
         }
     }
     else if(cur.blend)
@@ -1644,6 +1967,255 @@ static inline void bindslottex(renderstate &cur, int type, Texture *tex, GLenum 
 VAR(0, blankgeom, 0, 0, 1);
 CVAR(0, lightcolour, 0);
 FVAR(0, lightintensity, 0, 1, 10);
+
+#define TOUCHTEXSLOTS 4096 // the size of the table of lit tiles, a power of two
+#define TOUCHTEXROW 64 // slots in each row of the table's texture, three texels each
+#define TOUCHTEXPROBE 8 // how far past where a tile hashes to it may be kept
+#define TOUCHTEXRATE 50 // how often actors and things lying about are checked for what they touch, in milliseconds
+#define TOUCHTEXPLANE 0.5f // how far apart two surfaces may be and still be the same plane
+#define TOUCHTEXFACING 0.9f // how closely two surfaces must face the same way to be the same plane, loose enough for the shader's guess at its facing
+
+// a lit tile as the three texels the world shaders read: where it lies on its touch texture, which that is and its
+// plane offset, then its plane's normal and when it stops being lit, then how long it takes to fade
+struct touchtextile
+{
+    vec4 tile, plane, fade;
+};
+
+struct touchtexstate
+{
+    touchtextile slots[TOUCHTEXSLOTS];
+    GLuint tex;
+    int dirtymin, dirtymax; // the rows of the table changed since it was last uploaded
+    int lastcheck, lastends, used;
+    vector<int> litends; // when each touch texture's last lit tile stops being lit, by its index
+
+    touchtexstate() : tex(0), lastcheck(0), lastends(0) { clear(); }
+
+    bool dirty() const { return dirtymin <= dirtymax; }
+    void dirtyall() { dirtymin = 0; dirtymax = TOUCHTEXSLOTS/TOUCHTEXROW - 1; }
+    void dirtyslot(int slot)
+    {
+        dirtymin = min(dirtymin, slot/TOUCHTEXROW);
+        dirtymax = max(dirtymax, slot/TOUCHTEXROW);
+    }
+
+    void clear()
+    {
+        loopi(TOUCHTEXSLOTS)
+        {
+            slots[i].tile = vec4(0, 0, -1, 0);
+            slots[i].plane = slots[i].fade = vec4(0, 0, 0, 0);
+        }
+        dirtyall();
+        lastends = used = 0;
+        litends.setsize(0);
+    }
+
+    // empties a slot, moving the tiles after it back towards where they hash to, so no tile lies past an empty slot
+    // from where it hashes to and the shader can stop looking at the first empty one
+    void remove(int slot)
+    {
+        int hole = slot;
+        for(int next = (hole + 1)&(TOUCHTEXSLOTS-1); ((next - hole)&(TOUCHTEXSLOTS-1)) < TOUCHTEXPROBE; next = (next + 1)&(TOUCHTEXSLOTS-1))
+        {
+            touchtextile &t = slots[next];
+            if(t.tile.z < 0) break;
+            if(((next - home(t))&(TOUCHTEXSLOTS-1)) < ((next - hole)&(TOUCHTEXSLOTS-1))) continue;
+            slots[hole] = t;
+            dirtyslot(hole);
+            hole = next;
+        }
+        slots[hole].tile = vec4(0, 0, -1, 0);
+        slots[hole].plane = slots[hole].fade = vec4(0, 0, 0, 0);
+        dirtyslot(hole);
+        used--;
+    }
+
+    // empties the slots of tiles that have faded back
+    void sweep()
+    {
+        if(!used) return;
+        if(!lit()) { clear(); return; }
+        loopi(TOUCHTEXSLOTS) while(slots[i].tile.z >= 0 && slots[i].plane.w <= lastmillis) remove(i);
+    }
+
+    // whether any tile may still be lit, else touch textures need not be drawn at all
+    bool lit() const { return lastmillis < lastends; }
+    bool lit(int index) const { return litends.inrange(index) && lastmillis < litends[index]; }
+
+    // the shader half is touchtexweight in config/glsl/shared.cfg, which must hash the same
+    static uint hash(const vec2 &tile, int vslot)
+    {
+        return (uint(int(tile.x))*73856093U) ^ (uint(int(tile.y))*19349663U) ^ (uint(vslot)*83492791U);
+    }
+
+    // the slot a lit tile hashes to
+    static int home(const touchtextile &t) { return hash(vec2(t.tile.x, t.tile.y), int(t.tile.z))&(TOUCHTEXSLOTS-1); }
+
+    void upload()
+    {
+        glActiveTexture_(GL_TEXTURE0 + TEX_TOUCHTEX);
+        if(!tex)
+        {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            setuptexparameters(tex, NULL, 0, 0, GL_RGBA32F, GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, TOUCHTEXROW*3, TOUCHTEXSLOTS/TOUCHTEXROW, 0, GL_RGBA, GL_FLOAT, slots);
+        }
+        else
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, dirtymin, TOUCHTEXROW*3, dirtymax - dirtymin + 1, GL_RGBA, GL_FLOAT, &slots[dirtymin*TOUCHTEXROW]);
+        }
+        glActiveTexture_(GL_TEXTURE0);
+        dirtymin = TOUCHTEXSLOTS;
+        dirtymax = -1;
+    }
+
+    void cleanup()
+    {
+        if(tex) { glDeleteTextures(1, &tex); tex = 0; }
+        dirtyall();
+    }
+};
+static touchtexstate touchtexs;
+
+// where a position on a face of the given orientation lies on a touch texture, in repeats, as its shader lays it
+static void touchtexgen(VSlot &touch, int orient, vec4 &sgen, vec4 &tgen)
+{
+    Texture *tex = touch.slot->sts.empty() ? notexture : touch.slot->sts[0].t;
+    if(touch.slot->shader && touch.slot->shader->type&SHADER_TRIPLANAR)
+    {
+        float scale = TEX_SCALE/touch.scale, sx = scale/tex->xs, sy = scale/tex->ys;
+        switch(orient>>1)
+        {
+            case 0: sgen = vec4(0, sx, 0, 0); tgen = vec4(0, 0, -sy, 0); break;
+            case 1: sgen = vec4(sx, 0, 0, 0); tgen = vec4(0, 0, -sy, 0); break;
+            default: sgen = vec4(sx, 0, 0, 0); tgen = vec4(0, sy, 0, 0); break;
+        }
+        return;
+    }
+    calctexgen(touch, orient, sgen, tgen); // without its scroll, so a lit tile stays where it was touched
+    float aspect = float(tex->w)/tex->h;
+    vec rot(touch.angle.z, touch.angle.y/aspect, -touch.angle.y*aspect);
+    vec4 s = sgen, t = tgen;
+    sgen = vec4(s).mul(rot.x).add(vec4(t).mul(rot.y));
+    tgen = vec4(t).mul(rot.x).add(vec4(s).mul(rot.z));
+}
+
+static void touchtexslot(VSlot &vs, int orient, const vec &pos, const vec &norm, int kind)
+{
+    if(!vs.hastouchtex() || !((vs.touchtexby < 0 ? int(TOUCHTEX_ALL) : vs.touchtexby)&kind) || !vslots.inrange(vs.touchtex)) return;
+
+    VSlot &touch = lookupvslot(vs.touchtex, false);
+    vec4 sgen, tgen;
+    touchtexgen(touch, orient, sgen, tgen);
+    vec2 tile(floorf(sgen.dot(pos)), floorf(tgen.dot(pos)));
+    float offset = norm.dot(pos);
+    int ends = lastmillis + vs.touchtexfade;
+    uint h = touchtexstate::hash(tile, vs.touchtex);
+    touchtextile *best = NULL;
+    int slot = -1;
+    loopi(TOUCHTEXPROBE)
+    {
+        int at = (h + i)&(TOUCHTEXSLOTS-1);
+        touchtextile &t = touchtexs.slots[at];
+        if(t.tile.z < 0) { slot = at; break; } // nothing lies past an empty slot
+        if(t.tile.z == vs.touchtex && t.tile.x == tile.x && t.tile.y == tile.y && vec(t.plane).dot(norm) > TOUCHTEXFACING && fabs(t.tile.w - offset) < TOUCHTEXPLANE)
+        {
+            best = &t;
+            slot = at;
+            break;
+        }
+        if(!best || t.plane.w < best->plane.w) { best = &t; slot = at; } // else the one that soonest stops being lit
+    }
+    best = &touchtexs.slots[slot];
+    if(best->tile.z < 0) touchtexs.used++;
+    best->tile = vec4(tile.x, tile.y, vs.touchtex, offset);
+    best->plane = vec4(norm, ends);
+    best->fade = vec4(vs.touchtexfade, 0, 0, 0);
+    touchtexs.lastends = max(touchtexs.lastends, ends);
+    while(touchtexs.litends.length() <= vs.touchtex) touchtexs.litends.add(0);
+    touchtexs.litends[vs.touchtex] = max(touchtexs.litends[vs.touchtex], ends);
+    touchtexs.dirtyslot(slot);
+}
+
+// lights the tile of the face a ray meets within maxdist, and of its blend layer, if what touched it can
+void touchtex(const vec &o, const vec &ray, float maxdist, int kind)
+{
+    vec pos, norm;
+    int orient;
+    ushort texture;
+    if(!kind || !touchtexfaces || !rayface(o, ray, maxdist, pos, norm, orient, texture)) return;
+    VSlot &vs = lookupvslot(texture, false);
+    touchtexslot(vs, orient, pos, norm, kind);
+    if(vs.layer) touchtexslot(lookupvslot(vs.layer, false), orient, pos, norm, kind);
+}
+
+// actors touch the floor under their feet and walls beside them, other things the surface they rest on
+static void updatetouchtex()
+{
+    if(!touchtexfaces) return;
+    if(lastmillis < touchtexs.lastcheck || lastmillis - touchtexs.lastcheck >= TOUCHTEXRATE)
+    {
+        touchtexs.lastcheck = lastmillis;
+        touchtexs.sweep();
+        loopi(game::numdynents(2))
+        {
+            dynent *d = game::iterdynents(i, 2);
+            if(!d) continue;
+            vec rest;
+            int kind = game::touchtexkind(d, rest);
+            if(!kind) continue;
+            if(d->type != ENT_PLAYER && d->type != ENT_AI)
+            {
+                touchtex(d->o, rest, d->radius + 1, kind);
+                continue;
+            }
+            vec feet = d->feetpos();
+            touchtex(vec(feet).addz(1), vec(0, 0, -1), 2, kind);
+            vec mid = vec(feet).addz(d->height*0.5f);
+            loopj(8)
+            {
+                const vec2 &dir = sincos360[j*45];
+                touchtex(mid, vec(dir.x, dir.y, 0), d->radius + 1, kind);
+            }
+        }
+    }
+    if(touchtexs.dirty()) touchtexs.upload();
+}
+
+void cleartouchtex()
+{
+    touchtexs.clear();
+    touchtexs.lastcheck = 0;
+}
+
+// a world shader's view of a batch's touch texture: whether it draws a face under its touch texture or the touch texture
+// itself, which that is and where its tiles lie for the batch's orientation, the time now and how far to probe
+static void settouchtex(const geombatch &b)
+{
+    VSlot &vslot = b.vslot;
+    int side = 0, index = 0;
+    if(b.es.layer&LAYER_TOUCH) { side = 2; index = vslot.index; }
+    else if(vslot.hastouchtex() && touchtexs.lit(vslot.touchtex)) { side = 1; index = vslot.touchtex; }
+    LOCALPARAMF(touchtexparams, side, index, lastmillis, TOUCHTEXPROBE);
+    if(!side) return;
+    LOCALPARAMF(touchtexmatch, TOUCHTEXPLANE, TOUCHTEXFACING);
+    vec4 gen[2];
+    touchtexgen(side > 1 ? vslot : lookupvslot(index, false), b.es.orient, gen[0], gen[1]);
+    LOCALPARAMV(touchtexgen, gen, 2);
+    if(!touchtexs.tex) touchtexs.upload();
+    else
+    {
+        glActiveTexture_(GL_TEXTURE0 + TEX_TOUCHTEX);
+        glBindTexture(GL_TEXTURE_2D, touchtexs.tex);
+        glActiveTexture_(GL_TEXTURE0);
+    }
+}
 
 static void changeslottmus(renderstate &cur, int pass, Slot &slot, VSlot &vslot)
 {
@@ -1799,6 +2371,15 @@ static inline void changeshader(renderstate &cur, int pass, geombatch &b)
 {
     VSlot &vslot = b.vslot;
     Slot &slot = *vslot.slot;
+    if(pass == RENDERPASS_GBUFFER)
+    { // a touch texture over the bottom of a blended face stands in for the bottom, as the main pass draws it
+        bool bottom = (b.es.layer&(LAYER_TOUCH|LAYER_BLEND)) == (LAYER_TOUCH|LAYER_BOTTOM);
+        if(bottom != cur.touchblendlayer)
+        {
+            GLOBALPARAMF(blendlayer, bottom ? 1.0f : 0.0f);
+            cur.touchblendlayer = bottom;
+        }
+    }
     if(pass == RENDERPASS_SMALPHA)
     {
         extern Shader *smalphaworldshader;
@@ -1814,6 +2395,8 @@ static inline void changeshader(renderstate &cur, int pass, geombatch &b)
     else if(cur.alphaing) slot.shader->setvariant(cur.alphaing > 1 && vslot.refractscale > 0 ? 1 : 0, 1, slot, vslot);
     else if(b.es.layer&LAYER_BOTTOM) slot.shader->setvariant(0, 0, slot, vslot);
     else slot.shader->set(slot, vslot);
+    if(pass == RENDERPASS_GBUFFER) settouchtex(b);
+    cur.layer = b.es.layer;
     cur.globals = GlobalShaderParamState::nextversion;
 }
 
@@ -1853,6 +2436,7 @@ static void renderbatches(renderstate &cur, int pass)
 {
     cur.slot = NULL;
     cur.vslot = NULL;
+    cur.layer = -1;
     int curbatch = firstbatch;
     if(curbatch >= 0)
     {
@@ -1870,11 +2454,16 @@ static void renderbatches(renderstate &cur, int pass)
         curbatch = b.next;
 
         if(cur.shadowing && b.vslot.shadow < 0) continue;
+        if(b.es.layer&LAYER_TOUCH)
+        { // touch textures only colour the view, and see through ones add themselves in a pass of their own
+            if(pass != RENDERPASS_GBUFFER || !touchtexs.lit(b.vslot.index) || (cur.alphaing && !cur.touching)) continue;
+        }
+        else if(cur.touching) continue;
 
         if(cur.vbuf != b.va->vbuf) changevbuf(cur, pass, b.va);
         if(pass == RENDERPASS_GBUFFER || pass == RENDERPASS_RSM || pass == RENDERPASS_SMALPHA)
             changebatchtmus(cur, pass, b);
-        if(cur.vslot != &b.vslot)
+        if(cur.vslot != &b.vslot || cur.layer != b.es.layer)
         {
             changeslottmus(cur, pass, *b.vslot.slot, b.vslot);
             if(cur.texgenorient != b.es.orient || (cur.texgenorient < O_ANY && cur.texgenvslot != &b.vslot)) changetexgen(cur, b.es.orient, *b.vslot.slot, b.vslot);
@@ -1883,7 +2472,11 @@ static void renderbatches(renderstate &cur, int pass)
         }
         else
         {
-            if(cur.texgenorient != b.es.orient) changetexgen(cur, b.es.orient, *b.vslot.slot, b.vslot);
+            if(cur.texgenorient != b.es.orient)
+            {
+                changetexgen(cur, b.es.orient, *b.vslot.slot, b.vslot);
+                if(pass == RENDERPASS_GBUFFER) settouchtex(b);
+            }
             updateshader(cur);
         }
 
@@ -1992,6 +2585,7 @@ void cleanupva()
     clearqueries();
     cleanupbb();
     cleanupgrass();
+    touchtexs.cleanup();
 }
 
 void setupgeom(renderstate &cur)
@@ -2009,8 +2603,13 @@ void cleanupgeom(renderstate &cur)
 
 VAR(0, oqgeom, 0, 1, 1);
 
+// the blended faces of a vertex array that are drawn, leaving out touch textures while none are lit
+static inline int drawnblends(vtxarray *va) { return touchtexs.lit() ? va->blends : va->blends - va->touchblends; }
+
 void rendergeom()
 {
+    if(!drawtex) updatetouchtex();
+
     bool doOQ = oqfrags && oqgeom && (!drawtex || isoqstate()), multipassing = false;
     renderstate cur;
 
@@ -2070,7 +2669,7 @@ void rendergeom()
 
         for(vtxarray *va = visibleva; va; va = va->next) if(va->texs && va->occluded < OCCLUDE_GEOM)
         {
-            blends += va->blends;
+            blends += drawnblends(va);
             renderva(cur, va, RENDERPASS_GBUFFER);
         }
         if(geombatches.length()) { renderbatches(cur, RENDERPASS_GBUFFER); glFlush(); }
@@ -2087,7 +2686,7 @@ void rendergeom()
                 if(va->occluded >= OCCLUDE_GEOM) continue;
             }
 
-            blends += va->blends;
+            blends += drawnblends(va);
             renderva(cur, va, RENDERPASS_GBUFFER);
         }
         if(geombatches.length()) renderbatches(cur, RENDERPASS_GBUFFER);
@@ -2101,7 +2700,7 @@ void rendergeom()
             va->query = NULL;
             va->occluded = pvsoccluded(va->geommin, va->geommax) ? OCCLUDE_GEOM : OCCLUDE_NOTHING;
             if(va->occluded >= OCCLUDE_GEOM) continue;
-            blends += va->blends;
+            blends += drawnblends(va);
             renderva(cur, va, RENDERPASS_GBUFFER);
         }
         if(geombatches.length()) renderbatches(cur, RENDERPASS_GBUFFER);
@@ -2119,7 +2718,7 @@ void rendergeom()
 
         GLOBALPARAMF(blendlayer, 0.0f);
         cur.texgenorient = -1;
-        for(vtxarray *va = visibleva; va; va = va->next) if(va->blends && va->occluded < OCCLUDE_GEOM && va->curvfc != VFC_FOGGED)
+        for(vtxarray *va = visibleva; va; va = va->next) if(drawnblends(va) && va->occluded < OCCLUDE_GEOM && va->curvfc != VFC_FOGGED)
         {
             renderva(cur, va, RENDERPASS_GBUFFER_BLEND);
         }
@@ -2199,7 +2798,7 @@ void renderrsmgeom(bool dyntex)
     int blends = 0;
     for(vtxarray *va = shadowva; va; va = va->rnext) if(va->texs)
     {
-        blends += va->blends;
+        blends += va->blends - va->touchblends;
         renderva(cur, va, RENDERPASS_RSM);
     }
 
@@ -2218,7 +2817,7 @@ void renderrsmgeom(bool dyntex)
 
         GLOBALPARAMF(blendlayer, 0.0f);
         cur.texgenorient = -1;
-        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->blends)
+        for(vtxarray *va = shadowva; va; va = va->rnext) if(va->blends > va->touchblends)
         {
             renderva(cur, va, RENDERPASS_RSM_BLEND);
         }
@@ -2234,7 +2833,7 @@ void renderrsmgeom(bool dyntex)
 }
 
 static vector<vtxarray *> alphavas;
-static int alphabackvas = 0, alpharefractvas = 0;
+static int alphabackvas = 0, alpharefractvas = 0, alphatouchvas = 0; // alphatouchvas counts those holding see through touch textures
 float alphafrontsx1 = -1, alphafrontsx2 = 1, alphafrontsy1 = -1, alphafrontsy2 = -1,
       alphabacksx1 = -1, alphabacksx2 = 1, alphabacksy1 = -1, alphabacksy2 = -1,
       alpharefractsx1 = -1, alpharefractsx2 = 1, alpharefractsy1 = -1, alpharefractsy2 = 1;
@@ -2245,7 +2844,7 @@ int findalphavas()
     alphavas.setsize(0);
     alphafrontsx1 = alphafrontsy1 = alphabacksx1 = alphabacksy1 = alpharefractsx1 = alpharefractsy1 = 1;
     alphafrontsx2 = alphafrontsy2 = alphabacksx2 = alphabacksy2 = alpharefractsx2 = alpharefractsy2 = -1;
-    alphabackvas = alpharefractvas = 0;
+    alphabackvas = alpharefractvas = alphatouchvas = 0;
     memclear(alphatiles);
     for(vtxarray *va = visibleva; va; va = va->next) if(va->alphatris)
     {
@@ -2255,6 +2854,7 @@ int findalphavas()
         float sx1 = -1, sx2 = 1, sy1 = -1, sy2 = 1;
         if(!calcbbscissor(va->alphamin, va->alphamax, sx1, sy1, sx2, sy2)) continue;
         alphavas.add(va);
+        if(va->touches > va->touchblends) alphatouchvas++;
         masktiles(alphatiles, sx1, sy1, sx2, sy2);
         alphafrontsx1 = min(alphafrontsx1, sx1);
         alphafrontsy1 = min(alphafrontsy1, sy1);
@@ -2281,16 +2881,8 @@ int findalphavas()
     return (alpharefractvas ? 4 : 0) | (alphavas.length() ? 2 : 0) | (alphabackvas ? 1 : 0);
 }
 
-void renderalphageom(int side)
+static void renderalphaside(renderstate &cur, int side)
 {
-    resetbatches();
-
-    renderstate cur;
-    cur.alphaing = side;
-    cur.alphascale = -1;
-
-    setupgeom(cur);
-
     if(side == 2)
     {
         loopv(alphavas) renderva(cur, alphavas[i], RENDERPASS_GBUFFER);
@@ -2303,8 +2895,49 @@ void renderalphageom(int side)
         if(geombatches.length()) renderbatches(cur, RENDERPASS_GBUFFER);
         glCullFace(GL_BACK);
     }
+}
+
+void renderalphageom(int side)
+{
+    resetbatches();
+
+    renderstate cur;
+    cur.alphaing = side;
+    cur.alphascale = -1;
+
+    setupgeom(cur);
+
+    renderalphaside(cur, side);
+    if(alphatouchvas && touchtexs.lit())
+    { // touch textures add themselves over the faces just drawn, as much as their tiles are lit
+        cur.touching = true;
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        renderalphaside(cur, side);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LESS);
+    }
 
     cleanupgeom(cur);
+}
+
+// the depth of every alpha face in view, for the shader already set, whose blending keeps the nearest
+void renderalphadepth()
+{
+    renderstate cur;
+    enablevattribs(cur, false);
+    loopv(alphavas)
+    {
+        vtxarray *va = alphavas[i];
+        if(cur.vbuf != va->vbuf) changevbuf(cur, RENDERPASS_Z, va);
+        drawvatris(va, 3*va->alphatris, 3*(va->tris + va->blendtris));
+        xtravertsva += 3*va->alphatris;
+    }
+    disablevattribs(cur, false);
+    if(cur.vbuf) disablevbuf(cur);
 }
 
 void renderalphashadow(bool cullside)
@@ -2780,7 +3413,7 @@ struct shadowmesh
     vec spotloc;
     int spotangle;
     int type;
-    int draws[6];
+    int draws[2]; // a spot light's one list, or a point light's two, for the sides that keep and flip the culling of +X, as in SHADOWSIDEGROUP
 };
 
 struct shadowdraw
@@ -2788,6 +3421,7 @@ struct shadowdraw
     GLuint ebuf, vbuf;
     int offset, tris, next;
     ushort minvert, maxvert;
+    int sides; // the sides of a point light's shadow its triangles are in
 };
 
 struct shadowverts
@@ -2816,25 +3450,25 @@ struct shadowverts
         return table[h] = verts.length()-1;
     }
 } shadowverts;
-vector<ushort> shadowtris[6];
+vector<ushort> shadowtris[2];
 vector<GLuint> shadowvbos;
 hashtable<int, shadowmesh> shadowmeshes;
 vector<shadowdraw> shadowdraws;
 
 struct shadowdrawinfo
 {
-    int last;
+    int last, sides;
     ushort minvert, maxvert;
 
     shadowdrawinfo() : last(-1) { reset(); }
 
-    void reset() { minvert = USHRT_MAX; maxvert = 0; }
+    void reset() { minvert = USHRT_MAX; maxvert = 0; sides = 0; }
 };
 
-static void flushshadowmeshdraws(shadowmesh &m, int sides, shadowdrawinfo draws[6])
+static void flushshadowmeshdraws(shadowmesh &m, int lists, shadowdrawinfo draws[2])
 {
     int numindexes = 0;
-    loopi(sides) numindexes += shadowtris[i].length();
+    loopi(lists) numindexes += shadowtris[i].length();
     if(!numindexes) return;
 
     GLuint ebuf = 0, vbuf = 0;
@@ -2842,7 +3476,7 @@ static void flushshadowmeshdraws(shadowmesh &m, int sides, shadowdrawinfo draws[
     glGenBuffers_(1, &vbuf);
     ushort *indexes = new ushort[numindexes];
     int offset = 0;
-    loopi(sides) if(shadowtris[i].length())
+    loopi(lists) if(shadowtris[i].length())
     {
         if(draws[i].last < 0) m.draws[i] = shadowdraws.length();
         else shadowdraws[draws[i].last].next = shadowdraws.length();
@@ -2855,6 +3489,7 @@ static void flushshadowmeshdraws(shadowmesh &m, int sides, shadowdrawinfo draws[
         d.tris = shadowtris[i].length()/3;
         d.minvert = draws[i].minvert;
         d.maxvert = draws[i].maxvert;
+        d.sides = draws[i].sides;
         d.next = -1;
 
         memcpy(indexes + offset, shadowtris[i].getbuf(), shadowtris[i].length()*sizeof(ushort));
@@ -2878,7 +3513,7 @@ static void flushshadowmeshdraws(shadowmesh &m, int sides, shadowdrawinfo draws[
     shadowvbos.add(vbuf);
 }
 
-static inline void addshadowmeshtri(shadowmesh &m, int sides, shadowdrawinfo draws[6], const vec &v0, const vec &v1, const vec &v2)
+static inline void addshadowmeshtri(shadowmesh &m, int lists, shadowdrawinfo draws[2], const vec &v0, const vec &v1, const vec &v2)
 {
     extern int smcullside;
     vec l0 = vec(v0).sub(shadoworigin);
@@ -2894,32 +3529,39 @@ static inline void addshadowmeshtri(shadowmesh &m, int sides, shadowdrawinfo dra
         case SM_CUBEMAP: sidemask = calctrisidemask(l0.div(shadowradius), l1.div(shadowradius), l2.div(shadowradius), shadowbias); break;
     }
     if(!sidemask) return;
-    if(shadowverts.verts.length() + 3 >= int(USHRT_MAX)) flushshadowmeshdraws(m, sides, draws);
+    if(shadowverts.verts.length() + 3 >= int(USHRT_MAX)) flushshadowmeshdraws(m, lists, draws);
     int i0 = shadowverts.add(v0), i1 = shadowverts.add(v1), i2 = shadowverts.add(v2);
     ushort minvert = min(i0, min(i1, i2)), maxvert = max(i0, max(i1, i2));
-    loopk(sides) if(sidemask&(1<<k))
+    loopk(lists)
     {
+        int insides = m.type == SM_CUBEMAP ? sidemask&SHADOWSIDEGROUP(k) : sidemask; // a point light's lists each hold the triangles in any side of their group, drawn into all of them at once
+        if(!insides) continue;
         shadowdrawinfo &d = draws[k];
         d.minvert = min(d.minvert, minvert);
         d.maxvert = max(d.maxvert, maxvert);
+        d.sides |= insides;
         shadowtris[k].add(i0);
         shadowtris[k].add(i1);
         shadowtris[k].add(i2);
     }
 }
 
-static void genshadowmeshtris(shadowmesh &m, int sides, shadowdrawinfo draws[6], ushort *edata, int numtris, vertex *vdata)
+static void genshadowmeshtris(shadowmesh &m, int lists, shadowdrawinfo draws[2], ushort *edata, int numtris, vertex *vdata)
 {
-    for(int j = 0; j < 3*numtris; j += 3) addshadowmeshtri(m, sides, draws, vdata[edata[j]].pos, vdata[edata[j+1]].pos, vdata[edata[j+2]].pos);
+    for(int j = 0; j < 3*numtris; j += 3) addshadowmeshtri(m, lists, draws, vdata[edata[j]].pos, vdata[edata[j+1]].pos, vdata[edata[j+2]].pos);
 }
 
-static void genshadowmeshmapmodels(shadowmesh &m, int sides, shadowdrawinfo draws[6])
+static vector<uchar> shadowmeshlinked; // map models with links, or linked to, which rails can move and triggers can change, so they're left out of the meshes
+
+static void genshadowmeshmapmodels(shadowmesh &m, int lists, shadowdrawinfo draws[2])
 {
     const vector<extentity *> &ents = entities::getents();
     for(octaentities *oe = shadowmms; oe; oe = oe->rnext) loopvk(oe->mapmodels)
     {
-        extentity &e = *ents[oe->mapmodels[k]];
-        if(e.flags&(EF_NOVIS|EF_NOSHADOW) || !mapmodelvisible(e, oe->mapmodels[k])) continue;
+        int n = oe->mapmodels[k];
+        extentity &e = *ents[n];
+        if(e.flags&(EF_NOVIS|EF_NOSHADOW) || !mapmodelvisible(e, n)) continue;
+        if(e.attrs[10] || e.attrs[11] || e.attrs[12] || (shadowmeshlinked.inrange(n) && shadowmeshlinked[n])) continue; // spins with the time or may move
         e.flags |= EF_RENDER;
     }
     vector<triangle> tris;
@@ -2940,13 +3582,29 @@ static void genshadowmeshmapmodels(shadowmesh &m, int sides, shadowdrawinfo draw
         if(e.attrs[3]) orient.rotate_around_y(sincosmod360(-e.attrs[3]));
         if(e.attrs[5] > 0) orient.scale(e.attrs[5]/100.0f);
         orient.settranslation(e.o);
+
+        vec center;
+        float radius = mm->boundsphere(center)*(e.attrs[5] > 0 ? e.attrs[5]/100.0f : 1);
+        center = orient.transform(center);
+        if(shadowculled(center, radius, 1)) continue; // too small even in the finest shadow the light can have, so it's left out at any size
+        if(lodmodels && mm->haslod()) // the LOD for its size in the finest shadow the light can have, as the camera could be anywhere
+        {
+            float lodradius = radius*(e.attrs[17] > 0 ? e.attrs[17]/100.0f : 1), texels = shadowtexelscale(center, 1);
+            model *lm = texels > 0 ? mm->bestlod(4*lodradius*lodradius*texels*texels, lodmodelshadow) : NULL;
+            if(lm)
+            {
+                if(!lm->shadow || (lm->alphashadow && lm->alphatested())) continue; // left to be drawn with the light
+                mm = lm;
+            }
+        }
+
         tris.setsize(0);
         mm->genshadowmesh(tris, orient);
 
         loopv(tris)
         {
             triangle &t = tris[i];
-            addshadowmeshtri(m, sides, draws, t.a, t.b, t.c);
+            addshadowmeshtri(m, lists, draws, t.a, t.b, t.c);
         }
 
         e.flags |= EF_SHADOWMESH;
@@ -2963,21 +3621,22 @@ static void genshadowmesh(int idx, extentity &e)
     shadowmapping = m.type;
     shadoworigin = m.origin;
     shadowradius = m.radius;
+    shadowmapsize = calcshadowmapsize(m.radius, m.spotangle, 0) - (m.type == SM_SPOT ? 0 : (smfilter > 2 ? smborder2 : smborder)); // the finest it can be
     shadowdir = m.type == SM_SPOT ? vec(m.spotloc).sub(m.origin).normalize() : vec(0, 0, 0);
     shadowspot = m.spotangle;
 
     findshadowvas();
     findshadowmms();
 
-    int sides = m.type == SM_SPOT ? 1 : 6;
-    shadowdrawinfo draws[6];
+    int lists = m.type == SM_SPOT ? 1 : 2;
+    shadowdrawinfo draws[2];
     for(vtxarray *va = shadowva; va; va = va->rnext) if(va->shadowmask)
     {
-        if(va->tris) genshadowmeshtris(m, sides, draws, va->edata + va->eoffset, va->tris, va->vdata);
-        if(getskyshadow() && va->sky) genshadowmeshtris(m, sides, draws, va->skydata + va->skyoffset, va->sky/3, va->vdata);
+        if(va->tris) genshadowmeshtris(m, lists, draws, va->edata + va->eoffset, va->tris, va->vdata);
+        if(getskyshadow() && va->sky) genshadowmeshtris(m, lists, draws, va->skydata + va->skyoffset, va->sky/3, va->vdata);
     }
-    if(shadowmms) genshadowmeshmapmodels(m, sides, draws);
-    flushshadowmeshdraws(m, sides, draws);
+    if(shadowmms) genshadowmeshmapmodels(m, lists, draws);
+    flushshadowmeshdraws(m, lists, draws);
 
     shadowmeshes[idx] = m;
 
@@ -2986,6 +3645,7 @@ static void genshadowmesh(int idx, extentity &e)
 
 void clearshadowmeshes()
 {
+    changedmapmodels(); // shadows hold which map models have their own shadow mesh
     if(shadowvbos.length()) { glDeleteBuffers_(shadowvbos.length(), shadowvbos.getbuf()); shadowvbos.setsize(0); }
     if(shadowmeshes.numelems)
     {
@@ -3003,20 +3663,33 @@ void clearshadowmeshes()
 
 VARF(0, smmesh, 0, 1, 1, { if(!smmesh) clearshadowmeshes(); });
 
-void genshadowmeshes()
+void genshadowmeshes(bool loading)
 {
     clearshadowmeshes();
     if(!smmesh) return;
 
-    progress(0, "Generating shadow meshes..");
+    if(loading) progress(0, "Generating shadow meshes..");
 
     vector<extentity *> &ents = entities::getents();
+    shadowmeshlinked.setsize(0);
+    loopv(ents) shadowmeshlinked.add(0);
+    loopv(ents) if(!ents[i]->links.empty())
+    {
+        shadowmeshlinked[i] = 1;
+        loopvj(ents[i]->links) if(shadowmeshlinked.inrange(ents[i]->links[j])) shadowmeshlinked[ents[i]->links[j]] = 1;
+    }
     loopv(ents)
     {
         extentity &e = *ents[i];
-        if(e.type != ET_LIGHT || e.flags&EF_VIRTUAL) continue;
+        if(e.type != ET_LIGHT || e.flags&EF_VIRTUAL || e.attrs[6]&L_COLOURONLY) continue;
         genshadowmesh(i, e);
     }
+}
+
+// the LODs baked into them follow the shadow sizes, so they're made again when those change
+void changedshadowmeshes()
+{
+    if(shadowmeshes.numelems) genshadowmeshes(false);
 }
 
 shadowmesh *findshadowmesh(int idx, extentity &e)
@@ -3037,12 +3710,14 @@ shadowmesh *findshadowmesh(int idx, extentity &e)
     return m;
 }
 
-void rendershadowmesh(shadowmesh *m)
+// with sides, draws a point light's mesh into all those sides at once, which must cull the same way, otherwise into shadowside
+void rendershadowmesh(shadowmesh *m, int sides)
 {
-    int draw = m->draws[shadowside];
+    int mask = m->type == SM_CUBEMAP ? (sides ? sides : 1<<shadowside) : 0, draw = m->draws[mask&SHADOWSIDEGROUP(1) ? 1 : 0];
     if(draw < 0) return;
 
     SETSHADER(smworld);
+    shadowworldsides = -1;
 
     gle::enablevertex();
 
@@ -3052,9 +3727,10 @@ void rendershadowmesh(shadowmesh *m)
         shadowdraw &d = shadowdraws[draw];
         if(ebuf != d.ebuf) { gle::bindebo(d.ebuf); ebuf = d.ebuf; }
         if(vbuf != d.vbuf) { gle::bindvbo(d.vbuf); vbuf = d.vbuf; gle::vertexpointer(sizeof(vec), 0); }
-        drawtris(3*d.tris, (ushort *)0 + d.offset, d.minvert, d.maxvert);
-        xtravertsva += 3*d.tris;
         draw = d.next;
+        if(mask && !(d.sides&mask)) continue;
+        drawshadowtris(3*d.tris, (ushort *)0 + d.offset, d.minvert, d.maxvert, sides ? d.sides&sides : 0);
+        xtravertsva += 3*d.tris;
     }
 
     gle::disablevertex();

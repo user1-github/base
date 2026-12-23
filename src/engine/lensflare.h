@@ -111,7 +111,7 @@ struct flarerenderer : partrenderer
     {
         if(flaresun > 0)
         {
-            bvec color = worldcols[WORLDCOL_F_SUNLIGHT];
+            bvec color = getworldcol(WORLDCOL_S_SUNLIGHT);
             vec epos = vec(camera1->o).add(vec(getpielightdir()).mul(flaresun)), flaredir, center;
             float mod = 0, size = 0;
             if(generate(epos, center, flaredir, mod, size, true))
@@ -124,7 +124,7 @@ struct flarerenderer : partrenderer
         loopenti(ET_LIGHT)
         {
             extentity &e = *ents[i];
-            if(e.type != ET_LIGHT || !entities::isallowed(e)) continue;
+            if(e.type != ET_LIGHT || e.attrs[6]&L_COLOURONLY || !entities::isallowed(e)) continue;
             if(!(flarelights&2) && !(flarelights&1 && e.attrs[4])) continue;
 
             int radius = e.attrs[0];

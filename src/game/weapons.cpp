@@ -23,7 +23,7 @@ namespace weapons
         }
         changedkeys = lastmillis;
     }
-    VARF(IDF_PERSIST, weapselectlist, 0, 0, 0xFFFF, buildweaplist(weapselectlist));
+    VARF(IDF_PERSIST, weapselectlist, 0, 0, (1<<W_ALL)-1, buildweaplist(weapselectlist));
     VARF(IDF_PERSIST, weapselectslot, 0, 1, 2, buildweaplist(weapselectlist)); // 0 = by id, 1 = by slot, 2 = by list
 
     int slot(gameent *d, int n, bool back)
@@ -393,7 +393,7 @@ namespace weapons
         }
         else
         {
-            from = d->muzzletag(weap);
+            from = weaptype[weap].thrown[secondary ? 1 : 0] ? d->origintag(weap) : d->muzzletag(weap); // thrown weapons leave from the hand
             dest = targ;
 
             float m = accmodspread(d, weap, secondary, W2(weap, cooked, true)&W_C_ZOOM && secondary && scale >= 0.9f);
@@ -431,6 +431,7 @@ namespace weapons
     void shoot(gameent *d, vec &targ, int force)
     {
         if(!game::allowmove(d)) return;
+        if(d->emotebusy(lastmillis, G(emoteblendtime))) return; // shots leave the muzzle on the model, which is out of place until the emote blends out
 
         bool secondary = physics::secondaryweap(d);
         if(doshot(d, targ, d->weapselect, d->action[secondary ? AC_SECONDARY : AC_PRIMARY], secondary, force))

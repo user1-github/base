@@ -1,7 +1,7 @@
 // WARNING * WARNING * WARNING * WARNING * WARNING * WARNING * WARNING * WARNING
 //
 // Before modifying this file, please read our Guidelines: ./docs/guidelines.txt
-// The most recent version can be viewed at: https://www.redeclipse.net/guidelines
+// The most recent version can be viewed at: https://redeclipse.net/guidelines
 //
 // If you plan on using a modified server with our server list, please talk to us
 //
@@ -231,6 +231,7 @@ namespace server
     struct servstate : baseent, clientstate
     {
         int rewards[2], shotdamage, damage, aireinit, lastresowner[W_R_MAX], lastresweapon[W_R_MAX], lastresflags[W_R_MAX], lasthurt;
+        bool tridentthrown;
         projectilestate dropped, weapshots[W_MAX][2];
         vector<int> fraglog, fragmillis, chatmillis;
         vector<dmghist> damagelog;
@@ -238,7 +239,7 @@ namespace server
 
         int warnings[WARN_MAX][2];
 
-        servstate() : aireinit(0), lasthurt(0)
+        servstate() : aireinit(0), lasthurt(0), tridentthrown(false)
         {
             loopi(WARN_MAX) loopj(2) warnings[i][j] = 0;
             loopi(W_R_MAX)
@@ -298,6 +299,7 @@ namespace server
         {
             baseent::reset();
             rewards[1] = lasthurt = 0;
+            tridentthrown = false;
             resetresidualowner();
             clientstate::respawn(millis);
         }
@@ -327,44 +329,60 @@ namespace server
         votecount(char *s, int n, int m, int c) : map(s), mode(n), muts(m), count(0), cn(c) {}
     };
 
+    #define EVENTSTAMPMAX (1<<30) // the latest a client's map clock can stamp a timed event, about 12 days
+    #define CLIENTPINGMAX 9999 // the highest ping a client can report
+    #define HOSTSAMPLES 8 // latency samples kept for choosing bot hosts, one per AI refresh
+
+    struct hostlatency
+    { // the median of recent samples, so a few spikes never move it and a lasting change shows through within a few
+        int samples[HOSTSAMPLES], count, next;
+
+        hostlatency() { reset(); }
+
+        void reset() { count = next = 0; }
+
+        void add(int millis)
+        {
+            samples[next] = millis;
+            next = (next+1)%HOSTSAMPLES;
+            if(count < HOSTSAMPLES) count++;
+        }
+
+        int median() const
+        {
+            int sorted[HOSTSAMPLES];
+            loopi(count)
+            {
+                int j = i;
+                for(; j > 0 && sorted[j-1] > samples[i]; j--) sorted[j] = sorted[j-1];
+                sorted[j] = samples[i];
+            }
+            return (sorted[(count-1)/2] + sorted[count/2])/2;
+        }
+    };
+
     struct clientinfo : servstate
     {
         string name, handle, steamid, mapvote, authname, authsteam, clientmap;
-        int clientnum, connectmillis, sessionid, overflow, ping, team, lastteam, lastplayerinfo,
-            modevote, mutsvote, lastvote, privilege, oldprivilege, gameoffset, lastevent, eventcost, wslen, swapteam, clientcrc, connectsteam;
-        bool connected, ready, local, timesync, online, wantsmap, gettingmap, connectauth, kicked, needsresume, eventwarned;
+        int clientnum, connectmillis, sessionid, overflow, ping, team, lastteam, lastplayerinfo, wantloadout, lastemote,
+            modevote, mutsvote, lastvote, privilege, oldprivilege, gameoffset, lastevent, eventcost, wslen, swapteam, clientcrc, connectsteam,
+            mapsnap, mapsource, mapstalls, transferwarn, announcedcrc;
+        bool connected, ready, local, timesync, online, wantsmap, gettingmap, connectauth, kicked, needsresume, eventwarned, mapmarked, mapready, crcannounced, mapheld;
         vector<gameevent *> events;
-        vector<uchar> position, messages;
+        vector<uchar> position, messages, mapreplay, keptmessages, wskept;
         uchar *wsdata;
         vector<clientinfo *> bots;
+        hostlatency latency;
+        int hostmarked; // when this bot host went over the spread allowed, 0 while within it
         uint authreq;
         ENetPacket *clipboard;
-        int lastclipboard, needclipboard;
+        int lastclipboard, needclipboard, lastedit;
+        int64_t editallowance, copycost; // the editcost this client may still spend (see chargeedit), and what pasting their copy costs
 
         clientinfo() : clipboard(NULL) { reset(); }
         ~clientinfo() { events.deletecontents(); cleanclipboard(); }
 
-        void addevent(timedevent *e)
-        {
-            if(state == CS_SPECTATOR && !e->keepable())
-            {
-                delete e;
-                return;
-            }
-            bool future = G(eventfuture) && e->millis > gamemillis && e->millis-gamemillis > G(eventfuture);
-            if(future || (G(eventlimit) && eventcost+e->cost() > G(eventlimit)))
-            {
-                if(!eventwarned)
-                {
-                    conoutf(colourorange, "Dropping events from %s [%d]: %s", name, clientnum, future ? "scheduled too far ahead" : "too many queued");
-                    eventwarned = true;
-                }
-                delete e;
-                return;
-            }
-            eventcost += e->cost();
-            events.add(e);
-        }
+        void addevent(timedevent *e);
 
         void delevent(gameevent *e)
         {
@@ -385,11 +403,21 @@ namespace server
             servstate::mapchange(change);
             clearevents();
             overflow = 0;
-            ready = timesync = wantsmap = gettingmap = needsresume = eventwarned = false;
-            lastevent = gameoffset = lastvote = clientcrc = 0;
+            ready = timesync = wantsmap = gettingmap = needsresume = eventwarned = crcannounced = mapheld = false;
+            lastevent = gameoffset = lastvote = clientcrc = announcedcrc = 0;
+            clearsnapshot();
             if(!change) lastteam = T_NEUTRAL;
             team = swapteam = T_NEUTRAL;
             clientmap[0] = '\0';
+        }
+
+        // a player waiting on a map snapshot has their messages kept, to replay once it has loaded
+        void clearsnapshot()
+        {
+            mapsnap = 0;
+            mapsource = -1;
+            mapmarked = mapready = false;
+            delete[] mapreplay.disown();
         }
 
         void cleanclipboard(bool fullclean = true)
@@ -400,7 +428,9 @@ namespace server
 
         void reset()
         {
-            ping = lastplayerinfo = 0;
+            ping = lastplayerinfo = wantloadout = lastemote = transferwarn = 0;
+            latency.reset();
+            hostmarked = 0;
             name[0] = handle[0] = steamid[0] = '\0';
             privilege = PRIV_NONE;
             oldprivilege = -1;
@@ -408,20 +438,34 @@ namespace server
             authreq = connectsteam = 0;
             position.setsize(0);
             messages.setsize(0);
-            needclipboard = 0;
+            keptmessages.setsize(0);
+            wskept.setsize(0);
+            needclipboard = mapstalls = lastedit = 0;
+            editallowance = copycost = 0;
             cleanclipboard();
             mapchange(false);
         }
 
+        bool eventidle(int millis)
+        { // nothing queued and no weapon still busy, charged or zoomed, so the gap to the client's clock can be brought down
+            if(!events.empty()) return false;
+            loopi(W_MAX) if(!weapwaited(i, millis)) return false;
+            if(isweap(weapselect) && (weapstate[weapselect] == W_S_POWER || weapstate[weapselect] == W_S_ZOOM)) return false;
+            return true;
+        }
+
         int getmillis(int millis, int id)
-        {
+        { // the stamp is whatever the client sent, so it is kept to what a map clock can show and the sum is done wide
+            id = clamp(id, 0, EVENTSTAMPMAX);
             if(!timesync)
             {
                 timesync = true;
                 gameoffset = millis-id;
                 return millis;
             }
-            return gameoffset+id;
+            // while idle it only ever comes down, as the least delayed arrival is the truest and a late one mustn't set it
+            if(millis-id < gameoffset && eventidle(millis)) gameoffset = millis-id;
+            return int(clamp(int64_t(gameoffset)+id, int64_t(0), int64_t(INT_MAX)));
         }
 
         bool isready()
@@ -449,6 +493,29 @@ namespace server
             sendf(-1, 1, "ri5", N_CORRODERES, clientnum, corrodetime, corrodedelay, corrodedamage);
         }
     };
+
+    struct gamelog;
+    bool querysort(const clientinfo *a, const clientinfo *b);
+    namespace webapi // the Event feed, game/webapi.h
+    {
+        extern void gamelogged(gamelog &log);
+        extern void join(clientinfo *ci);
+        extern void leave(clientinfo *ci, int reason);
+        extern void team(clientinfo *ci);
+        extern bool identify(clientinfo *ci, const char *text);
+        extern bool quietlog;
+        extern void frag(clientinfo *victim, clientinfo *killer, int weap, int flags);
+        extern void chat(clientinfo *ci, const char *text, int flags);
+        extern void mapchange();
+        extern void matchended();
+        extern void controlchanged(const ipinfo &c, bool added, const char *by);
+        extern void checkscores();
+        extern void checkpings();
+        extern void checkobjectives();
+        extern void writeaffinity(jsonwriter &w, int owner, bool dropped);
+        extern void checkstatus();
+        extern void addroutes();
+    }
 
     #include "gamelog.h"
     struct savedscore
@@ -511,13 +578,14 @@ namespace server
         extern void deleteai(clientinfo *ci);
         extern bool delai(int type, bool skip = true);
         extern void removeai(clientinfo *ci, bool complete = false);
-        extern bool reassignai(clientinfo *exclude = NULL);
+        extern bool reassignai();
         extern void clearai(int type = 0);
         extern void checkai();
+        extern void refresh();
     }
 
     string smapname = "";
-    int smapcrc = 0, smapvariant = MPV_DEFAULT, mapsending = -1, mapgameinfo = -1, mapvoter = -1, gamestate = G_S_WAITING, gametick = 0,
+    int smapcrc = 0, smapvariant = MPV_DEFAULT, mapsending = -1, mapsnapid = 0, mapsendtime = 0, mapwaitload = 0, mapgameinfo = -1, mapvoter = -1, gamestate = G_S_WAITING, gametick = 0,
         mastermode = MASTERMODE_OPEN, timeremaining = -1, oldtimelimit = -1, gamewaittime = 0, gamewaitdelay = 0, lastteambalance = 0, nextteambalance = 0, lastrotatecycle = 0;
     bool hasgameinfo = false, updatecontrols = false, shouldcheckvotes = false, firstblood = false;
     enet_uint32 lastsend = 0;
@@ -545,9 +613,8 @@ namespace server
     } triggers[TRIGGERIDS+1];
 
     bool canplay()
-    {
-        if(!demoplayback && !m_demo(gamemode))
-            if((m_play(gamemode) && !hasgameinfo) || !gs_playing(gamestate)) return false;
+    { // a match that moved on without game info still runs: items, triggers and affinities come up once a client sends it
+        if(!demoplayback && !m_demo(gamemode) && !gs_playing(gamestate)) return false;
         return true;
     }
 
@@ -574,6 +641,7 @@ namespace server
         virtual void update() {}
         virtual void reset() {}
         virtual void layout() {}
+        virtual void setupaffinity() {} // builds the mode's affinities from the map's, for the layout in play
         virtual void balance(int oldbalance) {}
         virtual void intermission() {}
         virtual bool wantsovertime() { return false; }
@@ -583,6 +651,7 @@ namespace server
         virtual void checkclient(clientinfo *ci) {}
         virtual void scoreaffinity(clientinfo *ci, bool win = true) {}
         virtual bool canbalance() { return true; }
+        virtual void objectives(jsonwriter &w) {} // what any player sees of the mode's objectives, for the Web API
     };
 
     vector<savedscore> savedscores;
@@ -618,7 +687,7 @@ namespace server
         {
             if(request)
             {
-                ci->lastplayerinfo = 0;
+                ci->wantloadout = 1; // its answer may set the loadout straight away, and nothing else of the player's info
                 sendf(ci->clientnum, 1, "ri", N_LOADOUT);
             }
             return false;
@@ -978,8 +1047,10 @@ namespace server
         return ret;
     }
 
-    SVAR(0, serverpass, "");
-    SVAR(0, adminpass, "");
+    // set only by their commands, so no script can read them back
+    string serverpass = "", adminpass = "";
+    ICOMMAND(0, serverpass, "sN", (char *s, int *n), if(*n > 0) copystring(serverpass, s));
+    ICOMMAND(0, adminpass, "sN", (char *s, int *n), if(*n > 0) copystring(adminpass, s));
 
     int sversion[2] = {0};
     ICOMMAND(0, setversion, "ii", (int *a, int *b), sversion[0] = *a; sversion[1] = *b);
@@ -1168,6 +1239,56 @@ namespace server
         loopvrev(control) if(control[i].type == type && control[i].flag <= ipinfo::INTERNAL) control.remove(i);
     }
 
+    void setcontrolsource(ipinfo &c, int source, clientinfo *by, clientinfo *on)
+    {
+        c.source = source;
+        if(by)
+        {
+            copystring(c.addname, by->name);
+            copystring(c.addhandle, by->handle);
+            c.addip = getclientip(by->clientnum);
+            c.addpriv = by->privilege&PRIV_TYPE;
+        }
+        if(on)
+        {
+            copystring(c.name, on->name);
+            copystring(c.handle, on->handle);
+        }
+    }
+
+    int controltimeout(int type)
+    {
+        switch(type)
+        {
+            case ipinfo::ALLOW: return G(allowtimeout);
+            case ipinfo::BAN: return G(bantimeout);
+            case ipinfo::MUTE: return G(mutetimeout);
+            case ipinfo::LIMIT: return G(limittimeout);
+            case ipinfo::EXCEPT: return G(excepttimeout);
+            default: break;
+        }
+        return 0;
+    }
+
+    int controllock(int type)
+    {
+        switch(type)
+        {
+            case ipinfo::ALLOW: return G(allowlock);
+            case ipinfo::BAN: return G(banlock);
+            case ipinfo::MUTE: return G(mutelock);
+            case ipinfo::LIMIT: return G(limitlock);
+            case ipinfo::EXCEPT: return G(exceptlock);
+            default: break;
+        }
+        return PRIV_MAX;
+    }
+
+    const char *controlname(int type)
+    {
+        return type >= 0 && type < ipinfo::SYNCTYPES ? ipinfotypes[type] : "control";
+    }
+
     void cleanup(bool init = false)
     {
         setpause(false);
@@ -1186,6 +1307,7 @@ namespace server
     void start()
     {
         cleanup(true);
+        webapi::addroutes();
     }
 
     void reload()
@@ -1205,6 +1327,7 @@ namespace server
     void deleteinfo(void *ci) { delete (clientinfo *)ci; }
 
     int numchannels() { return 3; }
+    bool validenttype(int type) { return isent(type); } // the rule N_EDITENT holds a type to, for the engine's undo records
     int spectatorslots() { return clamp(G(serverspectators) >= 0 ? G(serverspectators) : G(serverclients), 0, MAXCLIENTS); }
     int maxslots() { return clamp(G(serverclients)+spectatorslots(), 1, MAXCLIENTS); }
     int reserveclients() { return maxslots()+4; }
@@ -1214,6 +1337,11 @@ namespace server
     {
         if(!ci || (ci != cp && ci->clientnum != cp->clientnum && ci->ownernum != cp->clientnum)) return false;
         return true;
+    }
+
+    bool timedclient(clientinfo *cp, clientinfo *ci)
+    { // a timed event from ci for cp counts only once ci reported the map it is on, as earlier ones are stamped with the old map's clock
+        return hasclient(cp, ci) && ci->ready;
     }
 
     int peerowner(int n)
@@ -1354,7 +1482,7 @@ namespace server
         }
         if(colour&2)
         {
-            formatstring(colortmp, "\f[%d]", TEAM(ci->team, colour));
+            formatstring(colortmp, "\f[%d]", textcolour(TEAM(ci->team, colour)));
             concatstring(colored, colortmp);
         }
         concatstring(colored, name);
@@ -1378,7 +1506,7 @@ namespace server
         if(team < 0 || team > T_MAX) team = T_NEUTRAL;
         static string teamed; teamed[0] = '\0'; string teamtmp;
         concatstring(teamed, "\fs");
-        formatstring(teamtmp, "\f[%d]", TEAM(team, colour));
+        formatstring(teamtmp, "\f[%d]", textcolour(TEAM(team, colour)));
         concatstring(teamed, teamtmp);
         if(icon != NULL)
         {
@@ -1399,12 +1527,54 @@ namespace server
         return false;
     }
 
+    // the Privilege a player needs to set a server variable, before any raise a lock asks
+    int varlocklevel(ident *id)
+    {
+        return clamp(id->level, max(G(varslock), 0), int(PRIV_FOUNDER));
+    }
+
     bool cmppriv(clientinfo *ci, clientinfo *cp, const char *msg = NULL)
     {
         stringz(str);
         if(msg && *msg) formatstring(str, "%s %s", msg, colourname(cp));
         if(haspriv(ci, cp->local ? PRIV_ADMINISTRATOR : cp->privilege&PRIV_TYPE, str)) return true;
         return false;
+    }
+
+    // sends only the types the client may see, with addresses only to those who may see them
+    void sendcontrols(clientinfo *ci)
+    {
+        int types = 0, count = 0;
+        loopi(ipinfo::SYNCTYPES) if(haspriv(ci, controllock(i))) types |= 1<<i;
+        loopv(control) if(control[i].type >= 0 && control[i].type < ipinfo::SYNCTYPES && types&(1<<control[i].type)) count++;
+        bool iph = haspriv(ci, G(iphostlock));
+        packetbuf p(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_CONTROLS);
+        putint(p, types);
+        putint(p, count);
+        loopv(control)
+        {
+            ipinfo &c = control[i];
+            if(c.type < 0 || c.type >= ipinfo::SYNCTYPES || !(types&(1<<c.type))) continue;
+            int timeout = c.flag <= ipinfo::INTERNAL ? controltimeout(c.type) : 0;
+            bool global = c.global(); // sent as any server is sent it: the reasons and who added it stay on the master
+            putint(p, c.id);
+            putint(p, c.type);
+            putint(p, global ? int(ipinfo::GLOBAL) : c.flag);
+            putint(p, global ? int(ipinfo::SRC_MASTER) : c.source);
+            putint(p, (totalmillis-c.time)/1000);
+            putint(p, timeout ? max(timeout-(totalmillis-c.time), 0)/1000 : -1);
+            putint(p, iph ? int(c.ip) : 0);
+            putint(p, iph ? int(c.mask) : 0);
+            sendstring(!global && c.reason ? c.reason : "", p);
+            sendstring(global ? "" : c.name, p);
+            sendstring(global ? "" : c.handle, p);
+            sendstring(global ? "" : c.addname, p);
+            sendstring(global ? "" : c.addhandle, p);
+            putint(p, iph && !global ? int(c.addip) : 0);
+            putint(p, global ? 0 : c.addpriv);
+        }
+        sendpacket(ci->clientnum, 1, p.finalize());
     }
 
     const char *gameid() { return VERSION_GAMEID; }
@@ -1666,6 +1836,7 @@ namespace server
             gamelimit = min(gamelimit, gamemillis);
             if(smode) smode->intermission();
             mutate(smuts, mut->intermission());
+            webapi::matchended();
         }
 
         if(req || !G(intermlimit))
@@ -2121,6 +2292,14 @@ namespace server
         return true;
     }
 
+    bool checkaffinity(int i)
+    { // an affinity entity that belongs to this match's mode, variant and layout
+        if(!sents.inrange(i) || sents[i].type != AFFINITY || sents[i].attrs.length() < enttype[AFFINITY].numattrs) return false;
+        if(!m_check(sents[i].attrs[enttype[AFFINITY].modesattr], sents[i].attrs[enttype[AFFINITY].modesattr+1], gamemode, mutators)) return false;
+        if(!servermapvariant(sents[i].attrs[enttype[AFFINITY].mvattr])) return false;
+        return checktrigid(i);
+    }
+
     bool hasitem(int i, bool item = true)
     {
         if((m_speedrun(gamemode) && !m_sr_gauntlet(gamemode, mutators)) || !sents.inrange(i) || sents[i].type != WEAPON) return false;
@@ -2161,7 +2340,7 @@ namespace server
                 if(!servermapvariant(sents[i].attrs[enttype[sents[i].type].mvattr])) continue;
                 if(sents[i].attrs[0] < 0 || sents[i].attrs[0] >= A_TOTAL || !checktrigid(i)) continue;
                 if(!m_check(sents[i].attrs[3], sents[i].attrs[4], gamemode, mutators)) continue;
-                if(sents[i].attrs[0] == A_TURRET && m_insta(gamemode, mutators)) continue;
+                if(sents[i].attrs[0] + A_ENEMY == A_TURRET && m_insta(gamemode, mutators)) continue;
 
                 sents[i].millis = gamemillis + G(enemyspawndelay);
                 switch(G(enemyspawnstyle) == 3 ? rnd(2)+1 : G(enemyspawnstyle))
@@ -2206,7 +2385,7 @@ namespace server
         }
     }
 
-    void setuptriggers(bool update, int id)
+    void setuptriggers(bool update, int id = -1)
     {
         triggerid = id >= 0 ? id : 0;
         loopi(TRIGGERIDS+1) triggers[i].reset(i);
@@ -2329,11 +2508,14 @@ namespace server
                 {
                     loopv(sents) if(sents[i].type == PLAYERSTART && servermapvariant(sents[i].attrs[enttype[sents[i].type].mvattr]) && checktrigid(i) && m_check(sents[i].attrs[3], sents[i].attrs[4], gamemode, mutators))
                     {
-                        if(!k && (m_team(gamemode, mutators) ? !isteam(gamemode, mutators, sents[i].attrs[0], T_FIRST) : (sents[i].attrs[0] == T_ALPHA || sents[i].attrs[0] == T_OMEGA)))
+                        // a non-team duel keeps only the two opposing sides' spawns, which pickspawn alternates between
+                        if(!k && (m_team(gamemode, mutators) ? !isteam(gamemode, mutators, sents[i].attrs[0], T_FIRST) : (sents[i].attrs[0] != T_ALPHA && sents[i].attrs[0] != T_OMEGA)))
                             continue;
                         else if(k == 1 && sents[i].attrs[0] == T_NEUTRAL) continue;
                         else if(k == 2 && sents[i].attrs[0] != T_NEUTRAL) continue;
-                        spawns[k ? T_NEUTRAL : sents[i].attrs[0]].add(i);
+                        int t = k ? T_NEUTRAL : sents[i].attrs[0];
+                        if(t < 0 || t >= T_COUNT) continue; // the map's entities come from a player with N_GAMEINFO
+                        spawns[t].add(i);
                         totalspawns++;
                     }
 
@@ -2478,9 +2660,10 @@ namespace server
 
     void setupgameinfo(bool update = false)
     {
-        setuptriggers(true);
+        setuptriggers(true, G(forcetriggerid));
         setupitems(true);
         setupspawns(true);
+        if(smode) smode->setupaffinity();
         if(!update)
         {
             mapgameinfo = -1;
@@ -2488,6 +2671,11 @@ namespace server
         }
 
         sendf(-1, 1, "ri2", N_GAMESERVINFO, triggerid);
+    }
+
+    void changelayout()
+    { // everything that follows the layout is set up again for the one forced
+        if(hasgameinfo) setupgameinfo(true);
     }
 
     void changemapvariant(int variant)
@@ -2568,12 +2756,29 @@ namespace server
         }
     }
 
-    void senddemo(int cn, int num, int dni)
+    // a map or demo still queued to this client holds back another of its kind, so requests can't queue copies faster than they're taken
+    bool transferbusy(clientinfo *ci, int kind)
+    {
+        if(!clienttransfers(ci->clientnum, kind)) return false;
+        if(!ci->transferwarn || totalmillis-ci->transferwarn >= 1000)
+        {
+            ci->transferwarn = totalmillis ? totalmillis : 1;
+            srvmsgf(ci->clientnum, colouryellow, "Still sending you the last %s, please wait..", kind == TRANSFER_DEMO ? "demo" : "map");
+        }
+        return true;
+    }
+
+    void senddemo(clientinfo *ci, int num, int dni)
     {
         if(!num) num = demos.length();
-        if(!demos.inrange(num-1)) return;
+        if(!demos.inrange(num-1) || transferbusy(ci, TRANSFER_DEMO)) return;
         demofile &d = demos[num-1];
-        sendf(cn, 2, "ri3m", N_SENDDEMO, d.ctime, dni, d.len, d.data);
+        packetbuf p(MAXTRANS+d.len, ENET_PACKET_FLAG_RELIABLE);
+        putint(p, N_SENDDEMO);
+        putint(p, d.ctime);
+        putint(p, dni);
+        p.put(d.data, d.len);
+        sendtransfer(ci->clientnum, 2, p.finalize(), TRANSFER_DEMO);
     }
 
     void sendwelcome(clientinfo *ci);
@@ -2722,13 +2927,21 @@ namespace server
 
         if(G(demoautoserversave))
         {
+            // a player can vote for any valid map name, so only plain characters of it, and not too many, go in the file name
+            string dafilemap;
+            copystring(dafilemap, smapname, 64+1);
+            for(char *c = dafilemap; *c; c++) if(!isalnum(uchar(*c)) && *c != '-' && *c != '_') *c = '_';
             stringz(dafilepath);
-            if(*filetimeformat) formatstring(dafilepath, "demos/sv_%s_%s-%s.dmo", gettime(d.ctime, filetimeformat), gamename(gamemode, mutators, 1, 32, '_'), smapname);
-            else formatstring(dafilepath, "demos/sv_%u_%s-%s.dmo", uint(d.ctime), gamename(gamemode, mutators, 1, 32, '_'), smapname);
+            if(*filetimeformat) formatstring(dafilepath, "demos/sv_%s_%s-%s.dmo", gettime(d.ctime, filetimeformat), gamename(gamemode, mutators, 1, 32, '_'), dafilemap);
+            else formatstring(dafilepath, "demos/sv_%u_%s-%s.dmo", uint(d.ctime), gamename(gamemode, mutators, 1, 32, '_'), dafilemap);
             stream *dafile = openrawfile(dafilepath, "w");
-            dafile->write(d.data, d.len);
-            dafile->close();
-            DELETEP(dafile);
+            if(dafile)
+            {
+                dafile->write(d.data, d.len);
+                dafile->close();
+                DELETEP(dafile);
+            }
+            else conoutf(colourred, "Could not save demo: %s", dafilepath);
         }
 
         if(G(demoserverkeeptime))
@@ -2910,6 +3123,62 @@ namespace server
         return true;
     }
 
+    // the privilege votelock asks of this game, or 0 when it isn't locked
+    int votelocked(const char *reqmap, int reqmode, bool israndom)
+    {
+        if(G(votelock)) switch(G(votelocktype))
+        {
+            case 1: return G(votelock);
+            case 2:
+                if(!israndom && !m_edit(reqmode))
+                {
+                    int n = listincludes(sv_previousmaps, reqmap, strlen(reqmap));
+                    if(n >= 0 && n < G(maphistory)) return G(votelock);
+                }
+                break;
+            case 0: default: break;
+        }
+        return 0;
+    }
+
+    // the privilege modelock asks of this mode, or 0 when it isn't locked
+    int modelocked(int reqmode, int reqmuts)
+    {
+        if(G(modelock)) switch(G(modelocktype))
+        {
+            case 1: return G(modelock);
+            case 2: if(!((1<<reqmode)&G(modelockfilter)) || !mutscmp(reqmuts, G(mutslockfilter))) return G(modelock); break;
+            case 0: default: break;
+        }
+        return 0;
+    }
+
+    // the privilege mapslock asks of this map, or 0 when it isn't locked
+    int mapslocked(const char *reqmap, int reqmode, int reqmuts, bool israndom)
+    {
+        if(m_edit(reqmode) || !G(mapslock) || israndom) return 0;
+        char *list = NULL;
+        switch(G(mapslocktype))
+        {
+            case 1:
+            {
+                list = newstring(G(allowmaps));
+                mapcull(list, reqmode, reqmuts, numclients(), G(mapsfilter), true);
+                break;
+            }
+            case 2:
+            {
+                maplist(list, reqmode, reqmuts, numclients(), G(mapsfilter), true);
+                break;
+            }
+            case 0: default: break;
+        }
+        if(!list) return 0;
+        bool found = listincludes(list, reqmap, strlen(reqmap)) >= 0;
+        DELETEA(list);
+        return found ? 0 : G(mapslock);
+    }
+
     void vote(const char *reqmap, int &reqmode, int &reqmuts, int sender)
     {
         clientinfo *ci = (clientinfo *)getinfo(sender);
@@ -2919,6 +3188,11 @@ namespace server
         if(!m_game(reqmode)) return;
         if(!reqmap || !*reqmap) reqmap = "<random>";
         bool israndom = !strcmp(reqmap, "<random>");
+        if(!israndom && !validmapname(reqmap))
+        {
+            srvmsgf(ci->clientnum, colourred, "That isn't a map's name");
+            return;
+        }
         if(m_local(reqmode) && !ci->local)
         {
             srvmsgf(ci->clientnum, colourred, "Access denied, you must be a local client to start a %s game", gametype[reqmode].name);
@@ -2942,52 +3216,12 @@ namespace server
         }
         if(!hasvote)
         {
-            if(G(votelock)) switch(G(votelocktype))
-            {
-                case 1: if(!haspriv(ci, G(votelock), "vote for a new game")) return; break;
-                case 2:
-                    if(!israndom && !m_edit(reqmode))
-                    {
-                        int n = listincludes(sv_previousmaps, reqmap, strlen(reqmap));
-                        if(n >= 0 && n < G(maphistory) && !haspriv(ci, G(votelock), "vote for a recently played map")) return;
-                    }
-                    break;
-                case 0: default: break;
-            }
-            if(G(modelock)) switch(G(modelocktype))
-            {
-                case 1: if(!haspriv(ci, G(modelock), "change game modes")) return; break;
-                case 2: if((!((1<<reqmode)&G(modelockfilter)) || !mutscmp(reqmuts, G(mutslockfilter))) && !haspriv(ci, G(modelock), "change to a locked game mode")) return; break;
-                case 0: default: break;
-            }
-            if(!m_edit(reqmode) && G(mapslock))
-            {
-                char *list = NULL;
-                switch(G(mapslocktype))
-                {
-                    case 1:
-                    {
-                        list = newstring(G(allowmaps));
-                        mapcull(list, reqmode, reqmuts, numclients(), G(mapsfilter), true);
-                        break;
-                    }
-                    case 2:
-                    {
-                        maplist(list, reqmode, reqmuts, numclients(), G(mapsfilter), true);
-                        break;
-                    }
-                    case 0: default: break;
-                }
-                if(list)
-                {
-                    if(!israndom && listincludes(list, reqmap, strlen(reqmap)) < 0 && !haspriv(ci, G(modelock), "select maps not in the rotation"))
-                    {
-                        DELETEA(list);
-                        return;
-                    }
-                    DELETEA(list);
-                }
-            }
+            int lock = votelocked(reqmap, reqmode, israndom);
+            if(lock && !haspriv(ci, lock, G(votelocktype) == 2 ? "vote for a recently played map" : "vote for a new game")) return;
+            lock = modelocked(reqmode, reqmuts);
+            if(lock && !haspriv(ci, lock, G(modelocktype) == 2 ? "change to a locked game mode" : "change game modes")) return;
+            lock = mapslocked(reqmap, reqmode, reqmuts, israndom);
+            if(lock && !haspriv(ci, lock, "select maps not in the rotation")) return;
         }
         copystring(ci->mapvote, reqmap);
         ci->modevote = reqmode;
@@ -3186,6 +3420,7 @@ namespace server
             }
         }
         if(flags&TT_INFO) sendf(-1, 1, "ri3", N_SETTEAM, ci->clientnum, ci->team);
+        if(flags&TT_INFO) webapi::team(ci);
     }
 
     struct teamcheck
@@ -3316,6 +3551,10 @@ namespace server
     void welcomeinitclient(clientinfo *ci, packetbuf &p, int exclude = -1, bool nobots = false);
 
     #include "auth.h"
+    #include "webapi.h"
+
+    // every player slot is taken, counting those kept for others the Matchmaking queue sent here
+    bool slotsfull(clientinfo *ci) { return numclients(ci->clientnum, true) + webapi::reserved(ci) >= G(serverclients); }
 
     enum { ALST_TRY = 0, ALST_SPAWN, ALST_SPEC, ALST_EDIT, ALST_WALK, ALST_MAX };
 
@@ -3366,7 +3605,7 @@ namespace server
                 return false;
             }
             int nospawn = 0;
-            if(numclients(ci->clientnum, true) >= G(serverclients)) nospawn++;
+            if(slotsfull(ci)) nospawn++;
             if(smode && !smode->canspawn(ci, true)) { nospawn++; }
             mutate(smuts, if(!mut->canspawn(ci, true)) { nospawn++; });
             ci->state = CS_DEAD;
@@ -3393,11 +3632,33 @@ namespace server
         ~clientcrcs() { clients.setsize(0); }
     };
 
+    // Sends a player what was kept for them while they waited on a snapshot, and stops waiting. Given up on, the edits in
+    // it go to a map the next snapshot or their own copy replaces, but the rest (who left, joined or renamed) is needed.
+    void sendreplay(clientinfo *ci)
+    {
+        int len = ci->mapreplay.length();
+        uchar *data = ci->mapreplay.disown();
+        ci->clearsnapshot();
+        if(len > 0)
+        {
+            packetbuf p(len, ENET_PACKET_FLAG_RELIABLE);
+            p.put(data, len);
+            sendpacket(ci->clientnum, 1, p.finalize());
+        }
+        delete[] data;
+    }
+
     void resetmapdata(bool get = false)
     {
         smapcrc = 0;
         mapsending = -1;
         loopi(SENDMAP_MAX) if(mapdata[i]) DELETEP(mapdata[i]);
+        loopv(clients)
+        {
+            sendreplay(clients[i]);
+            clients[i]->mapstalls = 0;
+        }
+        mapwaitload = 0;
         if(get) getmap();
     }
 
@@ -3408,8 +3669,231 @@ namespace server
         return true;
     }
 
+    // in edit mode the map is streamed as a snapshot from another player; what would go to the joiner after the sender's marker,
+    // edits included, is held until the snapshot has loaded, so each edit arrives exactly once
+    #define SNAPSHOT_STALLS 2 // times a player may stop sending the map before they're no longer asked to
+
+    void abortsnapshot(clientinfo *ci, bool retry)
+    {
+        sendf(ci->clientnum, 2, "ri4", N_SNAPSHOTDATA, ci->mapsnap, 0, SNAPSHOT_ABORT);
+        sendreplay(ci);
+        ci->wantsmap = retry;
+        ci->gettingmap = false;
+    }
+
+    void finishsnapshot(clientinfo *ci)
+    {
+        if(!ci->mapsnap || !ci->mapmarked || !ci->mapready) return;
+        sendreplay(ci);
+    }
+
+    void addreplay(clientinfo *ci, const uchar *data, int len)
+    {
+        ci->mapreplay.put(data, len);
+    }
+
+    // checked once all of a packet is kept, so going over sends the whole of it
+    void checkreplay(clientinfo *ci)
+    {
+        if(!ci->mapsnap || ci->mapreplay.length() <= G(mapreplaylimit)<<10) return;
+        abortsnapshot(ci, true);
+        srvmsggamelogf(ci->clientnum, colourred, "Too much happened while the map was being sent, trying again..");
+    }
+
+    // Edits only go out queued with their sender's messages, so a packet sent straight to a player waiting on a snapshot
+    // holds no edit and none of it is in the snapshot; it's all kept, the clipboards a later paste needs included.
+    bool holdpacket(int n, ENetPacket *packet)
+    {
+        clientinfo *ci = (clientinfo *)getinfo(n);
+        if(!ci || !ci->mapsnap || !ci->online) return false;
+        addreplay(ci, packet->data, packet->dataLength);
+        checkreplay(ci);
+        return true;
+    }
+
+    // the messages that change the map, which a snapshot holds once they've been made
+    static inline bool ismapedit(int type) { return type >= N_EDITENT && type <= N_PRUNEBLENDMAP; }
+
+    // whether a player waits on a snapshot from this one that hasn't been marked yet, so its messages are told apart
+    static bool keepsmessages(clientinfo *ci)
+    {
+        loopv(clients) if(clients[i]->mapsnap && !clients[i]->mapmarked && clients[i]->mapsource == ci->clientnum) return true;
+        return false;
+    }
+
+    // copies what the last message queued, unless it changed the map, so players waiting on this one's snapshot get it
+    static int keepmessage(clientinfo *ci, int type, int from)
+    {
+        int len = ci->messages.length();
+        if(len > from && !ismapedit(type)) ci->keptmessages.put(&ci->messages[from], len - from);
+        return len;
+    }
+
+    bool snapshotsource(clientinfo *cs)
+    {
+        return cs && cs->actortype == A_PLAYER && cs->name[0] && cs->online && cs->ready && !cs->wantsmap && !cs->mapsnap && cs->mapstalls < SNAPSHOT_STALLS;
+    }
+
+    bool snapshotwaiting(clientinfo *cs)
+    {
+        return cs->actortype == A_PLAYER && cs->online && cs->wantsmap && !cs->mapsnap;
+    }
+
+    void checksnapshots()
+    {
+        if(mapsending >= 0)
+        {
+            if(!G(waitforplayermaps) || totalmillis-mapsendtime < G(waitforplayermaps)) return;
+            // the map source stopped sending, so ask someone else
+            clientinfo *cs = (clientinfo *)getinfo(mapsending);
+            if(cs)
+            {
+                srvoutf(4, colourred, "%s stopped sending the map, asking someone else..", colourname(cs));
+                cs->mapstalls++;
+            }
+            loopv(clients) if(clients[i]->mapsnap == mapsnapid) abortsnapshot(clients[i], true);
+            mapsending = -1;
+        }
+        if(gs_intermission(gamestate)) return;
+        bool waiting = false;
+        loopv(clients) if(snapshotwaiting(clients[i])) { waiting = true; break; }
+        if(!waiting)
+        {
+            mapwaitload = 0;
+            return;
+        }
+
+        clientinfo *best = (clientinfo *)getinfo(mapvoter);
+        if(!snapshotsource(best) || best->mapstalls) best = NULL;
+        // whoever stopped sending it before is only asked again when nobody else can
+        if(!best) loopv(clients)
+        {
+            clientinfo *cs = clients[i];
+            if(!snapshotsource(cs)) continue;
+            cs->updatetimeplayed();
+            if(!best || cs->mapstalls < best->mapstalls || (cs->mapstalls == best->mapstalls && cs->timeplayed > best->timeplayed)) best = cs;
+        }
+        if(!best)
+        {
+            // wait a while for anyone still loading the map, as they can send it once they have
+            loopv(clients)
+            {
+                clientinfo *cs = clients[i];
+                if(cs->actortype != A_PLAYER || !cs->online || cs->ready || cs->wantsmap || cs->mapsnap) continue;
+                if(!mapwaitload) mapwaitload = totalmillis ? totalmillis : 1;
+                if(totalmillis-mapwaitload < G(waitforplayerload)) return;
+                break;
+            }
+            mapwaitload = 0;
+            loopv(clients) if(snapshotwaiting(clients[i]))
+            {
+                clients[i]->wantsmap = false;
+                sendf(clients[i]->clientnum, 1, "ri", N_FAILMAP);
+            }
+            return;
+        }
+
+        mapwaitload = 0;
+        loopv(clients) if(snapshotwaiting(clients[i]) && clients[i]->state != CS_SPECTATOR) spectate(clients[i], true);
+        // everything already accepted reaches the map source before its request, so it's in the snapshot
+        flushserver(true);
+        mapsending = best->clientnum;
+        mapsendtime = totalmillis;
+        if(++mapsnapid <= 0) mapsnapid = 1;
+        loopv(clients)
+        {
+            clientinfo *cs = clients[i];
+            if(!snapshotwaiting(cs)) continue;
+            cs->clearsnapshot();
+            cs->mapsnap = mapsnapid;
+            cs->mapsource = best->clientnum;
+            cs->gettingmap = true;
+            cs->needclipboard = 0;
+        }
+        srvoutf(4, colouryellow, "The map is being sent by %s..", colourname(best));
+        sendf(best->clientnum, 1, "ri2", N_SNAPSHOT, mapsnapid);
+    }
+
+    void snapshotmarked(clientinfo *ci, int id, int size)
+    {
+        if(size < 0)
+        { // the map source has no map to send yet, so it is waiting for one too; try someone else
+            if(ci->clientnum != mapsending || id != mapsnapid) return;
+            loopv(clients) if(clients[i]->mapsnap == id) abortsnapshot(clients[i], true);
+            mapsending = -1;
+            ci->wantsmap = true;
+            return;
+        }
+        if(ci->clientnum == mapsending && id == mapsnapid) mapsendtime = totalmillis;
+        bool flushed = false;
+        loopv(clients)
+        {
+            clientinfo *cs = clients[i];
+            if(cs->mapsnap != id || cs->mapsource != ci->clientnum || cs->mapmarked) continue;
+            // send what came before the marker while it's still left out
+            if(!flushed) { flushserver(true); flushed = true; }
+            cs->mapmarked = true;
+            finishsnapshot(cs);
+        }
+    }
+
+    bool receivesnapshot(clientinfo *ci, packetbuf &p)
+    {
+        ucharbuf q(p.buf, p.maxlen);
+        if(getint(q) != N_SNAPSHOTDATA) return false;
+        int id = getint(q), size = getint(q), flags = getint(q);
+        if(!ci || ci->clientnum != mapsending || id != mapsnapid) return true;
+        if(size > G(mapsnapshotlimit)<<20)
+        {
+            srvoutf(4, colourred, "The map from %s is too large to send (\fs\fc%d\fS MB, the limit is \fs\fc%d\fS MB)", colourname(ci), size>>20, G(mapsnapshotlimit));
+            // anyone else would send much the same map, so those waiting use their own
+            loopv(clients) if(clients[i]->mapsnap == id)
+            {
+                abortsnapshot(clients[i], false);
+                sendf(clients[i]->clientnum, 1, "ri", N_FAILMAP);
+            }
+            mapsending = -1;
+            return true;
+        }
+        loopv(clients) if(clients[i]->mapsnap == id) sendpacket(clients[i]->clientnum, 2, p.packet);
+        mapsendtime = totalmillis;
+        if(flags&SNAPSHOT_LAST)
+        {
+            mapsending = -1; // they stay held until they've loaded it
+            ci->mapstalls = 0;
+        }
+        return true;
+    }
+
+    void snapshotleft(int n)
+    {
+        loopv(clients)
+        {
+            clientinfo *cs = clients[i];
+            if(!cs->mapsnap || cs->mapsource != n) continue;
+            if(n == mapsending && cs->mapsnap == mapsnapid) abortsnapshot(cs, true);
+            else
+            { // the snapshot arrived, anything else it sent has too
+                cs->mapmarked = true;
+                finishsnapshot(cs);
+            }
+        }
+        if(n == mapsending) mapsending = -1;
+    }
+
     bool getmap(clientinfo *ci, bool force)
     {
+        if(m_edit(gamemode))
+        {
+            if(ci)
+            { // asking again gives up on a snapshot it couldn't use
+                sendreplay(ci);
+                ci->clientcrc = 0;
+                ci->wantsmap = true;
+            }
+            return ci != NULL;
+        }
+
         if(gs_intermission(gamestate)) return false; // pointless
 
         if(ci && !numclients(ci->clientnum) && !hasmapdata())
@@ -3437,6 +3921,11 @@ namespace server
             if(hasmapdata())
             {
                 if(ci->gettingmap) return true;
+                if(transferbusy(ci, TRANSFER_MAP))
+                { // sent once the last copy is taken, rather than on the player's next request
+                    ci->mapheld = true;
+                    return true;
+                }
                 ci->gettingmap = true;
                 srvmsggamelogf(ci->clientnum, colouryellow, "Sending you the map, please wait..");
                 loopi(SENDMAP_MAX) if(mapdata[i]) sendfile(ci->clientnum, 2, mapdata[i], "ri3s", N_SENDMAPFILE, i, smapcrc, smapname);
@@ -3538,7 +4027,7 @@ namespace server
         {
             case ALST_TRY: // try spawn
             {
-                if(ci->quarantine || (ci->state == CS_SPECTATOR && numclients(ci->clientnum, true) >= G(serverclients))) return false;
+                if(ci->quarantine || (ci->state == CS_SPECTATOR && slotsfull(ci))) return false;
                 if(ci->actortype == A_PLAYER)
                     if(mastermode >= MASTERMODE_LOCKED && ip && !checkipinfo(control, ipinfo::ALLOW, ip) && !haspriv(ci, lock, "spawn"))
                         return false;
@@ -3553,7 +4042,7 @@ namespace server
             }
             case ALST_SPAWN: // spawn
             {
-                if(ci->quarantine || (ci->state == CS_SPECTATOR && numclients(ci->clientnum, true) >= G(serverclients))) return false;
+                if(ci->quarantine || (ci->state == CS_SPECTATOR && slotsfull(ci))) return false;
                 if(ci->state != CS_DEAD && ci->state != CS_WAITING) return false;
                 if(ci->lastdeath && gamemillis - ci->lastdeath <= DEATHMILLIS) return false;
                 if(crclocked(ci, true))
@@ -3567,7 +4056,7 @@ namespace server
             case ALST_WALK: if(ci->state != CS_EDITING) return false;
             case ALST_EDIT: // edit on/off
             {
-                if(ci->quarantine || (ci->state == CS_SPECTATOR && numclients(ci->clientnum, true) >= G(serverclients)) || ci->actortype != A_PLAYER || !m_edit(gamemode)) return false;
+                if(ci->quarantine || (ci->state == CS_SPECTATOR && slotsfull(ci)) || ci->actortype != A_PLAYER || !m_edit(gamemode)) return false;
                 if(mastermode >= MASTERMODE_LOCKED && ip && !checkipinfo(control, ipinfo::ALLOW, ip) && !haspriv(ci, lock, "edit")) return false;
                 break;
             }
@@ -3675,6 +4164,7 @@ namespace server
             if(m_demo(gamemode)) setupdemoplayback();
             else if(demonextmatch) setupdemorecord();
         }
+        webapi::mapchange();
     }
 
     void checkvar(ident *id, const char *arg)
@@ -3705,6 +4195,20 @@ namespace server
         }
     }
 
+    // runs a server command with what was sent as its arguments, taken as a list and never run as code itself
+    static char *runservcmd(ident *id, int nargs, const char *arg)
+    {
+        tagval args[MAXARGS];
+        int numargs = 0;
+        if(arg && nargs > 1)
+        {
+            vector<char *> words;
+            explodelist(arg, words, MAXARGS);
+            loopv(words) args[numargs++].setstr(words[i]);
+        }
+        return executestr(id, args, numargs);
+    }
+
     bool servcmd(int nargs, const char *cmd, const char *arg)
     { // incoming commands
 #ifndef STANDALONE
@@ -3718,14 +4222,12 @@ namespace server
             {
                 case ID_COMMAND:
                 {
-                    int slen = strlen(id->name);
-                    if(arg && nargs > 1) slen += strlen(arg)+1;
-                    char *s = newstring(slen);
-                    if(nargs <= 1 || !arg) nformatstring(s, slen+1, "%s", id->name);
-                    else nformatstring(s, slen+1, "%s %s", id->name, arg);
-                    char *ret = executestr(s);
+                    char *ret = NULL;
+                    {
+                        scriptscope scope(SCRIPT_REMOTE, id->name);
+                        ret = runservcmd(id, nargs, arg);
+                    }
                     conoutf(colouryellow, "\fs\fc%s\fS returned \fs\fc%s\fS", id->name, ret && *ret ? ret : "failed");
-                    DELETEA(s);
                     DELETEA(ret);
                     return true;
                 }
@@ -3852,12 +4354,12 @@ namespace server
         {
             const char *name = &id->name[3], *val = NULL, *oldval = NULL;
             bool needfreeoldval = false;
-            int locked = clamp(id->level, max(G(varslock), 0), int(PRIV_CREATOR));
+            int locked = varlocklevel(id);
             if(id->type == ID_VAR)
             {
                 int len = strlen(id->name);
                 if(len > 4 && !strcmp(&id->name[len-4], "lock"))
-                    locked = min(max(max(*id->storage.i, parseint(arg)), locked), int(PRIV_CREATOR));
+                    locked = min(max(max(*id->storage.i, parseint(arg)), locked), int(PRIV_FOUNDER));
             }
 #ifndef STANDALONE
             if(servertype < 3 && (!strcmp(id->name, "sv_gamespeed") || !strcmp(id->name, "sv_gamepaused"))) locked = PRIV_MAX;
@@ -3867,14 +4369,12 @@ namespace server
                 case ID_COMMAND:
                 {
                     if(locked && !haspriv(ci, locked, "execute that command")) return;
-                    int slen = strlen(id->name);
-                    if(arg && nargs > 1) slen += strlen(arg)+1;
-                    char *s = newstring(slen);
-                    if(nargs <= 1 || !arg) nformatstring(s, slen+1, "%s", id->name);
-                    else nformatstring(s, slen+1, "%s %s", id->name, arg);
-                    char *ret = executestr(s);
+                    char *ret = NULL;
+                    {
+                        scriptscope scope(SCRIPT_REMOTE, id->name, ci->name);
+                        ret = runservcmd(id, nargs, arg);
+                    }
                     srvoutf(3, colouryellow, "%s executed \fs\fc%s\fS (returned: \fs\fc%s\fS)", colourname(ci), name, ret && * ret ? ret : "failed");
-                    DELETEA(s);
                     DELETEA(ret);
                     return;
                 }
@@ -3996,12 +4496,13 @@ namespace server
 
     bool rewritecommand(ident *id, tagval *args, int numargs)
     {
+        if(!id) return false; // a name the client doesn't know, the server can't either
         bool found = false;
         const char *argstr = numargs > 2 ? conc(&args[1], numargs-1, true) : (numargs > 1 ? args[1].getstr() : "");
-        if(id && id->flags&IDF_MAP && identflags&IDF_MAP) found = true;
-        else if(id && id->flags&IDF_SERVER && id->type != ID_COMMAND) found = servcmd(numargs, args[0].getstr(), argstr);
+        if(id->flags&IDF_MAP && identflags&IDF_MAP) found = true;
+        else if(id->flags&IDF_SERVER && id->type != ID_COMMAND) found = servcmd(numargs, args[0].getstr(), argstr);
 #ifndef STANDALONE
-        else if(!id || id->flags&IDF_CLIENT) found = client::sendcmd(numargs, args[0].getstr(), argstr);
+        else if(id->flags&IDF_CLIENT) found = client::sendcmd(numargs, args[0].getstr(), argstr);
 #endif
         if(numargs > 2) delete[] (char *)argstr;
         return found;
@@ -4300,6 +4801,29 @@ namespace server
         return 1;
     }
 
+    // out of line so the virtual cost() isn't speculatively devirtualized at each parsepacket call site
+    void clientinfo::addevent(timedevent *e)
+    {
+        if(state == CS_SPECTATOR && !e->keepable())
+        {
+            delete e;
+            return;
+        }
+        bool future = G(eventfuture) && e->millis > gamemillis && e->millis-gamemillis > G(eventfuture);
+        if(future || (G(eventlimit) && eventcost+e->cost() > G(eventlimit)))
+        {
+            if(!eventwarned && canplay() && !paused) // not while the match clock is stopped, as in intermission
+            {
+                conoutf(colourorange, "Dropping events from %s [%d]: %s", name, clientnum, future ? "scheduled too far ahead" : "too many queued");
+                eventwarned = true;
+            }
+            delete e;
+            return;
+        }
+        eventcost += e->cost();
+        events.add(e);
+    }
+
     void clearevent(clientinfo *ci) { ci->delevent(ci->events.remove(0)); }
 
     void addhistory(clientinfo *m, clientinfo *v, int millis)
@@ -4349,19 +4873,21 @@ namespace server
        if(clear) m->damagelog.shrink(0);
     }
 
-    bool isghost(clientinfo *d, clientinfo *e)
-    {
+    bool isghost(clientinfo *d, clientinfo *e, bool team = true)
+    { // d is target, e is from, as the clients judge a shot, with team leaving out the team rules
         if(!e) return false;
+        if(!(A(d->actortype, abilities)&(1<<A_A_DAMAGE))) return true;
         if(d->actortype < A_ENEMY && e->actortype < A_ENEMY && m_ghost(gamemode, mutators)) return true;
 
         switch(d->actortype)
         {
+            case A_JANITOR: if(G(janitorghost) && d->weapselect == W_MELEE) return true; break;
             case A_PLAYER: if(!(A(e->actortype, collide)&(1<<A_C_PLAYERS))) return true; break;
             case A_BOT: if(!(A(e->actortype, collide)&(1<<A_C_BOTS))) return true; break;
             default: if(!(A(e->actortype, collide)&(1<<A_C_ENEMIES))) return true; break;
         }
 
-        if(m_team(gamemode, mutators) && d->team == e->team) switch(d->actortype)
+        if(team && m_team(gamemode, mutators) && d->team == e->team) switch(d->actortype)
         {
             case A_PLAYER: if(!(A(e->actortype, teamdamage)&(1<<A_T_PLAYERS))) return true; break;
             case A_BOT: if(!(A(e->actortype, teamdamage)&(1<<A_T_BOTS))) return true; break;
@@ -4371,30 +4897,46 @@ namespace server
         return false;
     }
 
-#define GETMATVAR(name, var, type) \
+#define SVMPV(name) (servermapvariant(MPV_ALTERNATE) ? sv_##name##alt : sv_##name)
+#define GETMATIDX(name, var, type, pick) \
     type get##name##var(int mat) \
     { \
         switch(mat&MATF_INDEX) \
         { \
-            default: case 0: \
-                if(servermapvariant(MPV_ALTERNATE)) return sv_##name##var##alt; \
-                return sv_##name##var; \
-            case 1: \
-                if(servermapvariant(MPV_ALTERNATE)) return sv_##name##2##var##alt; \
-                return sv_##name##2##var; \
-            case 2: \
-                if(servermapvariant(MPV_ALTERNATE)) return sv_##name##3##var##alt; \
-                return sv_##name##3##var; \
-            case 3: \
-                if(servermapvariant(MPV_ALTERNATE)) return sv_##name##4##var##alt; \
-                return sv_##name##4##var; \
+            default: case 0: return pick(name##var); \
+            case 1: return pick(name##2##var); \
+            case 2: return pick(name##3##var); \
+            case 3: return pick(name##4##var); \
         } \
     }
+#define GETMATVAR(name, var, type) GETMATIDX(name, var, type, SVMPV)
+#define GETMATSCALE(name, var) GETMATIDX(name, var, float, G) // the operator scales don't vary by Map variant
 
     GETMATVAR(lava, burntime, int)
     GETMATVAR(lava, burndelay, int)
     GETMATVAR(water, extinguish, float)
-    GETMATVAR(water, extinguishscale, float)
+    GETMATSCALE(water, extinguishscale)
+
+    void undoresiduals(clientinfo *m, int weap, int flags)
+    { // what a shot of this kind puts out on the actor it reaches
+        int undo = isweap(weap) ? WF(WK(flags), weap, residualundo, WS(flags)) : 0;
+        if(!undo) return;
+
+        if(undo&(1<<W_R_BURN) && m->burnfunc(gamemillis, m->burntime))
+        {
+            m->lastres[W_R_BURN] = m->lastrestime[W_R_BURN] = 0;
+            sendf(-1, 1, "ri3", N_SPHY, m->clientnum, SPHY_EXTINGUISH);
+        }
+
+        if(undo&(1<<W_R_BLEED) && m->bleedfunc(gamemillis, m->bleedtime))
+            m->lastres[W_R_BLEED] = m->lastrestime[W_R_BLEED] = 0;
+
+        if(undo&(1<<W_R_SHOCK) && m->shockfunc(gamemillis, m->shocktime))
+            m->lastres[W_R_SHOCK] = m->lastrestime[W_R_SHOCK] = 0;
+
+        if(undo&(1<<W_R_CORRODE) && m->corrodefunc(gamemillis, m->corrodetime))
+            m->lastres[W_R_CORRODE] = m->lastrestime[W_R_CORRODE] = 0;
+    }
 
     void dodamage(clientinfo *m, clientinfo *v, int damage, int weap, int flags, int fromweap, int fromflags, int material, const ivec &hitpush = ivec(0, 0, 0), const ivec &hitvel = ivec(0, 0, 0), float dist = 0, bool first = true)
     {
@@ -4417,23 +4959,7 @@ namespace server
             else if(isghost(m, v)) nodamage++;
         }
 
-        if(isweap(weap) && WF(WK(flags), weap, residualundo, WS(flags)) != 0)
-        {
-            if(WF(WK(flags), weap, residualundo, WS(flags))&(1<<W_R_BURN) && m->burnfunc(gamemillis, m->burntime))
-            {
-                m->lastres[W_R_BURN] = m->lastrestime[W_R_BURN] = 0;
-                sendf(-1, 1, "ri3", N_SPHY, m->clientnum, SPHY_EXTINGUISH);
-            }
-
-            if(WF(WK(flags), weap, residualundo, WS(flags))&(1<<W_R_BLEED) && m->bleedfunc(gamemillis, m->bleedtime))
-                m->lastres[W_R_BLEED] = m->lastrestime[W_R_BLEED] = 0;
-
-            if(WF(WK(flags), weap, residualundo, WS(flags))&(1<<W_R_SHOCK) && m->shockfunc(gamemillis, m->shocktime))
-                m->lastres[W_R_SHOCK] = m->lastrestime[W_R_SHOCK] = 0;
-
-            if(WF(WK(flags), weap, residualundo, WS(flags))&(1<<W_R_CORRODE) && m->corrodefunc(gamemillis, m->corrodetime))
-                m->lastres[W_R_CORRODE] = m->lastrestime[W_R_CORRODE] = 0;
-        }
+        undoresiduals(m, weap, flags);
 
         if(nodamage || !hitdealt(realflags))
         {
@@ -4739,6 +5265,7 @@ namespace server
             gethistory(m, v, gamemillis, dmglog, true, m_dm_oldschool(gamemode, mutators) ? 0 : 1);
 
             sendf(-1, 1, "ri9i7v", N_DIED, m->clientnum, m->deaths, m->totaldeaths, v->clientnum, v->frags, v->totalfrags, v->spree, style, weap, realflags, fromweap, fromflags, realdamage, material, dmglog.length(), dmglog.length(), dmglog.getbuf());
+            webapi::frag(m, v, weap, realflags);
 
             m->position.setsize(0);
             if(smode) smode->died(m, v);
@@ -4763,7 +5290,7 @@ namespace server
                         uint ip = getclientip(v->clientnum);
                         v->warnings[WARN_TEAMKILL][0]++;
                         v->warnings[WARN_TEAMKILL][1] = totalmillis ? totalmillis : 1;
-                        if(ip && G(teamkillban) && v->warnings[WARN_TEAMKILL][0] >= G(teamkillban) && !haspriv(v, PRIV_MODERATOR) && !checkipinfo(control, ipinfo::EXCEPT, ip))
+                        if(ip && G(teamkillban) && v->warnings[WARN_TEAMKILL][0] >= G(teamkillban) && !checkipinfo(control, ipinfo::EXCEPT, ip))
                         {
                             ipinfo &c = control.add();
                             c.ip = ip;
@@ -4772,6 +5299,7 @@ namespace server
                             c.flag = ipinfo::INTERNAL;
                             c.time = totalmillis ? totalmillis : 1;
                             c.reason = newstring("team killing is not permitted");
+                            setcontrolsource(c, ipinfo::SRC_AUTO, NULL, v);
                             srvoutgamelogf(3, colourcyan, "banned %s: %s", colourname(v), c.reason);
                             updatecontrols = true;
                         }
@@ -4861,6 +5389,7 @@ namespace server
         gethistory(ci, ci, gamemillis, dmglog, true, m_dm_oldschool(gamemode, mutators) ? 0 : 1, m_lasthit(gamemode, mutators) ? G(lasthitbonus) : 0);
 
         sendf(-1, 1, "ri9i7v", N_DIED, ci->clientnum, ci->deaths, ci->totaldeaths, ci->clientnum, ci->frags, ci->totalfrags, 0, 0, -1, flags, fromweap, fromflags, ci->health*2, material, dmglog.length(), dmglog.length(), dmglog.getbuf());
+        webapi::frag(ci, ci, -1, flags);
 
         ci->position.setsize(0);
         if(smode) smode->died(ci, NULL);
@@ -4950,6 +5479,19 @@ namespace server
         }
     }
 
+    void returntrident(clientinfo *ci)
+    { // a thrown trident that was never picked up goes back to its owner
+        if(!ci->tridentthrown || ci->state != CS_ALIVE) return;
+        ci->tridentthrown = false;
+
+        int sweap = m_weapon(ci->actortype, gamemode, mutators);
+        if(ci->getammo(W_TRIDENT) > 0) return;
+        if(!ci->hasweap(W_TRIDENT, sweap) && ci->carry(sweap) >= m_maxcarry(ci->actortype, gamemode, mutators)) return;
+
+        ci->weapammo[W_TRIDENT][W_A_CLIP] = W(W_TRIDENT, ammoclip);
+        sendf(-1, 1, "ri5", N_WEAPAMMO, ci->clientnum, W_TRIDENT, ci->weapammo[W_TRIDENT][W_A_CLIP], ci->weapammo[W_TRIDENT][W_A_STORE]);
+    }
+
     void destroyevent::process(clientinfo *ci)
     {
         switch(type)
@@ -4957,7 +5499,10 @@ namespace server
             case PROJ_ENTITY:
             {
                 if(ci->dropped.remove(id))
+                {
                     sendf(-1, 1, "ri5x", N_DESTROY, ci->clientnum, PROJ_ENTITY, 1, id, ci->clientnum);
+                    if(sents.inrange(id) && sents[id].type == WEAPON && sents[id].attrs[0] == W_TRIDENT) returntrident(ci);
+                }
                 break;
             }
             case PROJ_SHOT:
@@ -4982,6 +5527,7 @@ namespace server
                         }
                     }
                     sendf(-1, 1, "ri5x", N_DESTROY, ci->clientnum, PROJ_SHOT, 1, id, ci->clientnum);
+                    if(weap == W_TRIDENT && WS(flags) && id >= 0 && !sents.inrange(ci->getweapent(weap))) returntrident(ci);
                 }
                 else loopv(hits)
                 {
@@ -5003,6 +5549,11 @@ namespace server
                               size = rad > 0 ? (hflags&HIT_WAVE ? rad*WF(WK(flags), weap, wavepush, WS(flags)) : rad) : 0.f, dist = float(h.dist)/DNF;
                         if(m->state == CS_ALIVE && !m->protect(gamemillis, m_protect(gamemode, mutators)))
                         {
+                            if(m != ci && isghost(m, ci))
+                            { // the shot passes through them, only putting out what it removes on a team mate kept from it by the team rules
+                                if(!isghost(m, ci, false)) undoresiduals(m, weap, hflags);
+                                continue;
+                            }
                             int damage = calcdamage(ci, m, weap, hflags, rad, size, dist, skew, ci == m);
                             if(damage) dodamage(m, ci, damage, weap, hflags, fromweap, fromflags, 0, h.dir, h.vel, dist);
                         }
@@ -5086,6 +5637,13 @@ namespace server
                 ci->weapammo[weap][W_A_CLIP] = -1;
                 ci->weapammo[weap][W_A_STORE] = 0;
             }
+        }
+
+        if(weap == W_TRIDENT && WS(flags) && sub > 0)
+        { // clients drop the thrown trident as a pickup where the shot ends
+            int dropped = ci->getweapent(weap);
+            if(sents.inrange(dropped)) ci->dropped.add(dropped, sub);
+            ci->tridentthrown = true; // without an entity to drop as (edit mode has no virtuals), it returns when the shot ends
         }
     }
 
@@ -5277,6 +5835,7 @@ namespace server
         else setspawn(ent, false);
 
         ci->useitem(ent, sents[ent].type, attr, ammoamt, sweap, millis, W(attr, delayitem));
+        if(attr == W_TRIDENT) ci->tridentthrown = false;
 
         sendf(-1, 1, "ri9i", N_ITEMACC, ci->clientnum, cn, ent, ammoamt, cn < 0 && sents[ent].spawned ? 1 : 0, weap, dropped, ammo, sents[ent].millis - gamemillis);
     }
@@ -5290,11 +5849,11 @@ namespace server
     bool timedevent::flush(clientinfo *ci, int fmillis)
     {
         if(millis > fmillis) return false;
-        else if(millis >= ci->lastevent)
-        {
-            ci->lastevent = millis;
-            process(ci);
-        }
+        // one placed before the last is taken as happening with it, so the weapon's own checks refuse it with a sync error
+        // if it really came too soon, rather than it being lost without a word
+        if(millis < ci->lastevent) millis = ci->lastevent;
+        ci->lastevent = millis;
+        process(ci);
         return true;
     }
 
@@ -5335,6 +5894,7 @@ namespace server
             }
         }
         while(ci->events.length() > keep) ci->delevent(ci->events.pop());
+        ci->timesync = false;
     }
 
     int requestswap(clientinfo *ci, int team)
@@ -5433,6 +5993,16 @@ namespace server
 
             if(ci->state == CS_ALIVE)
             {
+                // an armed kamikaze explodes when its fuse runs out
+                if(ci->lastarm && gamemillis - ci->lastarm >= A(ci->actortype, fuse))
+                {
+                    suicideevent ev;
+                    ev.flags = 0;
+                    ev.material = ci->inmaterial;
+                    ev.process(ci);
+                    continue;
+                }
+
                 // hurt material
                 if(ci->inmaterial&MAT_HURT)
                 {
@@ -5594,8 +6164,32 @@ namespace server
         }
     }
 
+    // Steam couldn't vouch for a connecting client: refused when Steam is required, otherwise it joins without a Steam ID
+    // returns false when the client was disconnected
+    static bool steamfailed(clientinfo *ci, const char *msg)
+    {
+        ci->steamid[0] = '\0';
+        ci->connectsteam = -1;
+        if(cdpi::steam::serverauthmode() >= 2) { disconnect_client(ci->clientnum, DISC_AUTH); return false; }
+        int disc = auth::allowconnect(ci);
+        if(disc) { disconnect_client(ci->clientnum, disc); return false; }
+        if(!ci->connectauth) connected(ci);
+        srvmsgf(ci->clientnum, colourorange, "%s", msg); // after connecting, as nothing is sent to a client before then
+        return true;
+    }
+
     void serverupdate()
     {
+        webapi::checkscores();
+        webapi::checkpings();
+        webapi::checkobjectives();
+        webapi::checkstatus();
+        loopv(clients) if(clients[i]->mapheld && !clienttransfers(clients[i]->clientnum, TRANSFER_MAP))
+        {
+            clientinfo *ci = clients[i];
+            ci->mapheld = false;
+            if(ci->wantsmap && !ci->gettingmap) getmap(ci); // unless the player has the map by now
+        }
         loopvrev(connects) if(totalmillis - connects[i]->connectmillis >= G(connecttimeout))
         {
             clientinfo *ci = connects[i];
@@ -5614,22 +6208,17 @@ namespace server
                     if(ci->connectsteam <= 0) connected(ci);
                 }
             }
+            else if(ci->connectsteam > 0)
+            { // Steam never answered
+                if(ci->authsteam[0]) cdpi::steam::servercancelticket(ci->authsteam);
+                steamfailed(ci, "Steam identity could not be confirmed in time");
+            }
             else disconnect_client(ci->clientnum, DISC_TIMEOUT);
         }
 
         loopvrev(control) if(control[i].flag <= ipinfo::INTERNAL)
         {
-            int timeout = 0;
-            switch(control[i].type)
-            {
-                case ipinfo::ALLOW: timeout = G(allowtimeout); break;
-                case ipinfo::BAN: timeout = G(bantimeout); break;
-                case ipinfo::MUTE: timeout = G(mutetimeout); break;
-                case ipinfo::LIMIT: timeout = G(limittimeout); break;
-                case ipinfo::EXCEPT: timeout = G(excepttimeout); break;
-                default: break;
-            }
-
+            int timeout = controltimeout(control[i].type);
             if(timeout && totalmillis-control[i].time >= timeout) control.remove(i);
         }
 
@@ -5638,7 +6227,7 @@ namespace server
             loopvrev(clients)
             {
                 uint ip = getclientip(clients[i]->clientnum);
-                if(ip && !haspriv(clients[i], G(banlock)) && checkipinfo(control, ipinfo::BAN, ip) && !checkipinfo(control, ipinfo::EXCEPT, ip))
+                if(ip && !haspriv(clients[i], G(banlock)) && checkcontrol(control, ipinfo::BAN, ip))
                 {
                     disconnect_client(clients[i]->clientnum, DISC_IPBAN);
                     continue;
@@ -5652,6 +6241,8 @@ namespace server
             }
             updatecontrols = false;
         }
+
+        if(m_edit(gamemode)) checksnapshots();
 
         if(numclients())
         {
@@ -5703,7 +6294,7 @@ namespace server
 
                             if(numnotready && timewait() >= totalmillis) break;
 
-                            if(!hasmapdata())
+                            if(!m_edit(gamemode) && !hasmapdata())
                             {
                                 if(mapsending < 0) getmap(NULL, true);
 
@@ -5911,12 +6502,14 @@ namespace server
     void clientdisconnect(int n, bool local, int reason)
     {
         clientinfo *ci = (clientinfo *)getinfo(n);
+        if(!ci) return; // the slot was already emptied by an earlier disconnect
         bool complete = !numclients(n);
         if(local && m_demo(gamemode)) enddemoplayback();
         if(ci->steamid[0]) cdpi::steam::servercancelticket(ci->steamid);
 
         if(ci->connected)
         {
+            webapi::leave(ci, reason); // while they still have their team, account and privilege
             if(reason != DISC_SHUTDOWN)
             {
                 aiman::removeai(ci, complete);
@@ -5955,7 +6548,8 @@ namespace server
         if(complete) cleanup();
         else shouldcheckvotes = true;
 
-        if(n == mapsending) resetmapdata(true);
+        if(m_edit(gamemode)) snapshotleft(n);
+        else if(n == mapsending) resetmapdata(true);
         if(n == mapgameinfo) mapgameinfo = -1;
         if(n == mapvoter) mapvoter = -1;
     }
@@ -5966,30 +6560,31 @@ namespace server
         {
             clientinfo *ci = connects[i];
             if(ci->connectsteam <= 0 || strcmp(ci->authsteam, id)) continue;
-            ci->connectsteam = -1;
-
-            if(result)
+            if(!result)
             {
-                copystring(ci->steamid, id);
-                srvmsgf(ci->clientnum, colourgreen, "Steam identity confirmed (%s)", ci->steamid);
-                int disc = auth::allowconnect(ci);
-                if(disc) { disconnect_client(ci->clientnum, disc); return; }
-                if(!ci->connectauth) connected(ci);
-                break;
+                cdpi::steam::servercancelticket(id);
+                defformatstring(msg, "Steam identity could not be confirmed (%s)", id);
+                steamfailed(ci, msg);
+                return;
             }
-
-            srvmsgf(ci->clientnum, colourred, "Steam identity could not be confirmed (%s)", id);
-
-            if(cdpi::steam::serverauthmode() >= 2) disconnect_client(ci->clientnum, DISC_AUTH);
-            else ci->steamid[0] = '\0';
-
-            break;
+            ci->connectsteam = -1;
+            copystring(ci->steamid, id);
+            int disc = auth::allowconnect(ci);
+            if(disc) { disconnect_client(ci->clientnum, disc); return; }
+            if(!ci->connectauth) connected(ci);
+            srvmsgf(ci->clientnum, colourgreen, "Steam identity confirmed (%s)", ci->steamid);
+            return;
         }
     }
 
     void queryreply(ucharbuf &req, ucharbuf &p)
     {
         if(!getint(req)) return;
+        if(req.remaining() && getint(req) == -1)
+        {
+            sendqueryreply(p); // only a ping, the rest is in the Server list; older servers ignore the marker and send it all
+            return;
+        }
 
         if(!lastquerysort || totalmillis-lastquerysort >= G(queryinterval))
         {
@@ -6100,20 +6695,20 @@ namespace server
         -1, N_CONNECT, N_SERVERINIT, N_WELCOME, N_CLIENTINIT,N_GAMELOG, N_DISCONNECT,
             N_DIED, N_POINTS,
             N_DAMAGE, N_BURNRES, N_BLEEDRES, N_SHOCKRES, N_CORRODERES,
-            N_SHOTFX, N_LOADOUT, N_SPAWNSTATE,
+            N_SHOTFX, N_LOADOUT, N_SPAWNSTATE, N_WEAPAMMO,
             N_PONG, N_TICK, N_ITEMACC, N_SERVMSG, N_GAMESERVINFO, N_ATTRMAP,
             N_MAPCHANGE, N_ITEMSPAWN,
-            N_SENDMAP, N_FAILMAP,
+            N_SENDMAP, N_FAILMAP, N_SNAPSHOTDATA,
             N_CURRENTPRIV, N_WAITING,
             N_INFOAFFIN,
             N_SCOREAFFIN, N_SCORE,
             N_SENDDEMOLIST, N_SENDDEMO, N_DEMOREADY, N_DEMOPLAYBACK,
             N_CLIENT, N_REGEN, N_INITAI,
-            N_AUTHCHAL, N_QUEUEPOS, N_STEAMCHAL,
-        -2, N_REMIP, N_CLIPBOARD, N_NEWMAP,
+            N_AUTHCHAL, N_QUEUEPOS, N_STEAMCHAL, N_CONTROLS, N_BRIDGETEXT,
+        -2, N_REMIP, N_CLIPBOARD, N_NEWMAP, N_SHRINKMAP, N_COMPACTVSLOTS, N_FIXINSIDEFACES, N_PRUNEBLENDMAP,
         -3, N_EDITENT, N_EDITLINK, N_EDITVAR, N_EDITF, N_EDITT, N_EDITM, N_FLIP,
             N_COPY, N_PASTE, N_ROTATE, N_REPLACE, N_DELCUBE,
-            N_CALCLIGHT, N_EDITVSLOT, N_UNDO, N_REDO,
+            N_CALCLIGHT, N_EDITVSLOT, N_UNDO, N_REDO, N_EDITBLEND, N_EDITPAINT, N_EDITBLOCK,
         -4, N_POS, N_DESTROY, N_STICKY, N_SPAWN, NUMMSG
     ), connectfilter(
         -1, N_CONNECT,
@@ -6152,6 +6747,8 @@ namespace server
         if(ci && !haspriv(ci, G(overflowlock)) && ++ci->overflow >= G(overflowsize)) return -2;
         return type;
     }
+
+    #define WORLDSTATEMILLIS 40 // how often the server sends a world update
 
     struct worldstate
     {
@@ -6217,6 +6814,38 @@ namespace server
         else ci.wslen += len;
     }
 
+    // Keeps a player's messages while they wait on a snapshot, so each edit reaches them exactly once: the map source's
+    // messages before its marker are swapped for the ones among them that aren't edits, as its edits are in the snapshot.
+    static void holdmessages(clientinfo &ci, uchar *buf, int wslen, uchar *data, int size)
+    {
+        clientinfo *src = ci.mapmarked ? NULL : (clientinfo *)getinfo(ci.mapsource);
+        if(src && src->wsdata >= buf && src->wsdata < buf + wslen)
+        {
+            int start = data - buf, skip = src->wsdata - buf;
+            if(skip < start) skip += wslen;
+            if(skip < start + size)
+            {
+                int rest = start + size - (skip + src->wslen);
+                if(skip > start) addreplay(&ci, data, skip - start);
+                if(src->wskept.length())
+                {
+                    uchar header[16];
+                    ucharbuf h(header, sizeof(header));
+                    putint(h, N_CLIENT);
+                    putint(h, src->clientnum);
+                    putuint(h, src->wskept.length());
+                    addreplay(&ci, header, h.length());
+                    addreplay(&ci, src->wskept.getbuf(), src->wskept.length());
+                }
+                if(rest > 0) addreplay(&ci, buf + skip + src->wslen, rest);
+                checkreplay(&ci);
+                return;
+            }
+        }
+        addreplay(&ci, data, size);
+        checkreplay(&ci);
+    }
+
     static void sendmessages(worldstate &ws, ucharbuf &wsbuf)
     {
         if(wsbuf.empty()) return;
@@ -6231,6 +6860,11 @@ namespace server
             int size = wslen;
             if(ci.wsdata >= wsbuf.buf) { data = ci.wsdata + ci.wslen; size -= ci.wslen; }
             if(size <= 0) continue;
+            if(ci.mapsnap && ci.online)
+            {
+                holdmessages(ci, wsbuf.buf, wslen, data, size);
+                continue;
+            }
             ENetPacket *packet = enet_packet_create(data, size, (reliablemessages ? ENET_PACKET_FLAG_RELIABLE : 0) | ENET_PACKET_FLAG_NO_ALLOCATE);
             sendpacket(ci.clientnum, 1, packet);
             if(packet->referenceCount) { ws.uses++; packet->freeCallback = cleanworldstate; }
@@ -6249,19 +6883,82 @@ namespace server
         putuint(wsbuf, bi.messages.length());
         wsbuf.put(bi.messages.getbuf(), bi.messages.length());
         bi.messages.setsize(0);
+        bi.wskept.move(bi.keptmessages);
         int len = wsbuf.length() - offset;
         if(ci.wsdata < wsbuf.buf) { ci.wsdata = &wsbuf.buf[offset]; ci.wslen = len; }
         else ci.wslen += len;
     }
 
+    // takes an edit's cost (see editselcost) from the client's allowance of editcost a second, saved up to editburst's worth;
+    // false when that leaves it short, to kick them
+    bool chargeedit(clientinfo *ci, int64_t cost)
+    {
+        int64_t rate = editcostrate();
+        if(!rate || ci->local || haspriv(ci, G(overflowlock))) return true;
+        int64_t burst = rate * max(G(editburst), 1000) / 1000;
+        if(!ci->lastedit) ci->editallowance = burst;
+        else ci->editallowance = min(ci->editallowance + int64_t(totalmillis - ci->lastedit) * rate / 1000, burst);
+        ci->lastedit = totalmillis ? totalmillis : 1;
+        ci->editallowance -= cost;
+        return ci->editallowance >= 0;
+    }
+
+    // the cost of a packed edit a client sent, which must hold what it claims (see checkpackededit): 0 if it doesn't, to
+    // drop it, or -1 when the client can't afford it, to kick them; one that doesn't is still charged for what it claimed
+    // to unpack, as the inflating is done either way
+    int64_t packededit(clientinfo *ci, int type, const uchar *buf, int packlen, int unpacklen)
+    {
+        int kind = type == N_CLIPBOARD ? PACKEDIT_COPY : (type == N_EDITPAINT ? PACKEDIT_PAINT : PACKEDIT_UNDO);
+        int len = uncompressedit(buf, packlen, unpacklen, kind);
+        if(len < 0)
+        {
+            conoutf(colouryellow, "[edit error] from: %d, msg: %d, an edit that isn't a valid one", ci->clientnum, type);
+            return chargeedit(ci, editpackedcost(clamp(unpacklen, 0, PACKEDIT_MAXLEN))) ? 0 : -1;
+        }
+        int64_t cost = editpackedcost(len);
+        return chargeedit(ci, cost) ? cost : -1;
+    }
+
+    // the cost of any other map edit, read ahead of the message without taking it from p (see editselcost)
+    int64_t editcostof(clientinfo *ci, int type, ucharbuf p)
+    {
+        switch(type)
+        {
+            case N_EDITF: case N_EDITT: case N_EDITM: case N_FLIP: case N_COPY: case N_ROTATE: case N_REPLACE: case N_DELCUBE: case N_EDITVSLOT:
+            {
+                int args[16]; // the selection's origin, size, grid, orientation, corners, then the edit's own
+                loopi(16) args[i] = getint(p);
+                // replacing a texture everywhere goes over the whole map
+                int64_t cost = type == N_REPLACE && args[15] <= 0 ? editmapcost() : editselcost(args[3], args[4], args[5], args[6], type == N_FLIP || type == N_COPY || type == N_ROTATE);
+                if(type == N_COPY) ci->copycost = cost;
+                return cost;
+            }
+            case N_PASTE: return max(ci->copycost, int64_t(1));
+            case N_CALCLIGHT: case N_REMIP: case N_NEWMAP: case N_SHRINKMAP: case N_COMPACTVSLOTS: case N_FIXINSIDEFACES: case N_PRUNEBLENDMAP:
+                return editmapcost();
+            case N_EDITBLEND:
+            {
+                int args[BLENDEDIT_ARGS];
+                loopi(BLENDEDIT_ARGS) args[i] = getint(p);
+                return editblendcost(args);
+            }
+            case N_EDITENT: case N_EDITLINK: return EDITCOST_ENT;
+            case N_EDITVAR: return EDITCOST_VAR;
+            default: return 0;
+        }
+    }
+
     bool buildworldstate()
     {
         int wsmax = 0;
+        // each update gives a client overflowsize more messages, and what it leaves unused is saved up to overflowburst's worth
+        int64_t saved = clamp(int64_t(G(overflowburst)) * G(overflowsize) / WORLDSTATEMILLIS - G(overflowsize), int64_t(0), int64_t(VAR_MAX));
         loopv(clients)
         {
             clientinfo &ci = *clients[i];
-            ci.overflow = 0;
+            ci.overflow = int(max(int64_t(ci.overflow) - G(overflowsize), -saved));
             ci.wsdata = NULL;
+            ci.wskept.setsize(0);
             wsmax += ci.position.length();
             if(ci.messages.length()) wsmax += 10 + ci.messages.length();
         }
@@ -6302,9 +6999,9 @@ namespace server
     {
         if(clients.empty() || (!hasnonlocalclients() && !demorecord)) return false;
         enet_uint32 millis = enet_time_get()-lastsend;
-        if(millis < 40 && !force) return false;
+        if(millis < WORLDSTATEMILLIS && !force) return false;
         bool flush = buildworldstate();
-        lastsend += millis - (millis%40);
+        lastsend += millis - (millis%WORLDSTATEMILLIS);
         return flush;
     }
 
@@ -6315,7 +7012,7 @@ namespace server
         loopv(clients)
         {
             clientinfo &e = *clients[i];
-            if(e.clientnum != ci->clientnum && e.needclipboard < ci->lastclipboard)
+            if(e.clientnum != ci->clientnum && e.actortype == A_PLAYER && e.needclipboard < ci->lastclipboard)
             {
                 if(!flushed) { flushserver(true); flushed = true; }
                 sendpacket(e.clientnum, 1, ci->clipboard);
@@ -6326,12 +7023,14 @@ namespace server
 
     void connected(clientinfo *ci)
     {
+        if(ci->connected) return;
         if(!m_demo(gamemode) && !numclients() && demonextmatch) setupdemorecord();
 
         connects.removeobj(ci);
         clients.add(ci);
 
         ci->connected = true;
+        webapi::join(ci);
         ci->needclipboard = 0;
         ci->lasttimeplayed = totalmillis ? totalmillis : 1;
 
@@ -6374,7 +7073,7 @@ namespace server
                 disconnect_client(sender, DISC_MSGERR);
                 return;
             }
-            else while(p.length() < p.maxlen)
+            else while(!ci->connected && p.length() < p.maxlen) // anything after the connect is dropped
             {
                 int curtype = getint(p);
                 prevtype = type;
@@ -6384,7 +7083,7 @@ namespace server
                     {
                         getstring(text, p);
                         stringz(namestr);
-                        filterstring(namestr, text, true, true, true, true, MAXNAMELEN);
+                        filterstring(namestr, text, true, true, true, true, true, MAXNAMELEN);
                         if(!*namestr) copystring(namestr, "unnamed");
                         copystring(ci->name, namestr, MAXNAMELEN+1);
                         loopk(2) ci->colours[k] = max(getint(p), 0);
@@ -6406,7 +7105,7 @@ namespace server
                         stringz(authname);
                         getstring(password, p);
                         getstring(text, p);
-                        filterstring(authname, text, true, true, true, true, 100);
+                        filterstring(authname, text, true, true, true, true, false, 100);
 
                         ci->version.get(p);
 
@@ -6426,7 +7125,7 @@ namespace server
                     {
                         uint id = (uint)getint(p);
                         getstring(text, p);
-                        if(!auth::answerchallenge(ci, id, text)) auth::authfailed(ci->authreq);
+                        if(ci->authreq && !auth::answerchallenge(ci, id, text)) auth::authfailed(ci);
                         break;
                     }
 
@@ -6434,31 +7133,18 @@ namespace server
                     {
                         getstring(text, p);
                         uint tokenlen = getuint(p);
-                        if(tokenlen <= 0 || tokenlen > (1<<16))
-                        {
-                            if(tokenlen > 0) p.subbuf(tokenlen);
-                            tokenlen = 0;
-                        }
-                        if(tokenlen < 0 || ci->connectsteam <= 0) break;
+                        if(tokenlen > uint(p.remaining())) { p.forceoverread(); return; } // the ticket is longer than what was sent
                         const uchar *token = p.subbuf(tokenlen).buf;
-                        if(cdpi::steam::serverparseticket(text, token, tokenlen))
-                        {
-                            srvmsgf(ci->clientnum, colouryellow, "Steam identity in progress (%s [%u])", text, tokenlen);
-                            copystring(ci->authsteam, text);
-                        }
-                        else srvmsgf(ci->clientnum, colourorange, "Steam identity could not be verified! (%s [%u])", text, tokenlen);
+                        if(!tokenlen || tokenlen > (1<<16) || ci->connectsteam <= 0) break;
+                        if(cdpi::steam::serverparseticket(text, token, tokenlen)) copystring(ci->authsteam, text);
+                        else if(!steamfailed(ci, "Steam identity could not be verified!")) return;
                         break;
                     }
 
                     case N_STEAMFAIL:
                     {
-                        if(!ci->connectsteam) break;
-                        srvmsgf(ci->clientnum, colourorange, "Steam identity could not be verified!");
-                        ci->steamid[0] = '\0';
-                        ci->connectsteam = -1;
-                        int disc = auth::allowconnect(ci);
-                        if(disc) { disconnect_client(ci->clientnum, disc); return; }
-                        if(!ci->connectauth) connected(ci);
+                        if(ci->connectsteam <= 0) break;
+                        if(!steamfailed(ci, "Steam identity could not be verified!")) return;
                         break;
                     }
 
@@ -6476,6 +7162,7 @@ namespace server
         }
         else if(chan == 2)
         {
+            if(m_edit(gamemode) && receivesnapshot((clientinfo *)getinfo(sender), p)) return;
             int ret = receivefile(sender, p.buf, p.maxlen);
             if(ret == SENDMAP_ALL)
             {
@@ -6515,12 +7202,21 @@ namespace server
         #define QUEUE_FLT(n) QUEUE_BUF(putfloat(ci->messages, n))
         #define QUEUE_STR(text) QUEUE_BUF(sendstring(text, ci->messages))
 
-        int curmsg;
+        bool keep = ci && keepsmessages(ci);
+        int curmsg, keptfrom = ci ? ci->messages.length() : 0;
+        bool acceptedgameinfo = false; // affinities are only taken from the packet carrying the accepted game info
         while((curmsg = p.length()) < p.maxlen)
         {
+            if(keep) keptfrom = keepmessage(ci, type, keptfrom);
             int curtype = getint(p);
             prevtype = type;
-            switch(type = checktype(curtype, ci))
+            type = checktype(curtype, ci);
+            if(type >= 0 && ci)
+            {
+                int64_t cost = editcostof(ci, type, p);
+                if(cost > 0 && !chargeedit(ci, cost)) type = -2;
+            }
+            switch(type)
             {
                 case N_POS:
                 {
@@ -6658,19 +7354,49 @@ namespace server
                         }
                         case SPHY_PRIZE:
                         {
-                            if(cp->actortype != A_JANITOR || cp->state != CS_ALIVE) break;
+                            if(!proceed || cp->actortype != A_JANITOR || cp->state != CS_ALIVE) break;
                             setprize(cp, G(janitorprize));
                             break;
                         }
-                        case SPHY_WALLRUN: getint(p); // eat the data
+                        case SPHY_ARM:
+                        {
+                            if(!proceed || cp->state != CS_ALIVE || cp->lastarm || !(A(cp->actortype, abilities)&(1<<A_A_KAMIKAZE))) break;
+                            if(A(cp->actortype, fuse) <= 0)
+                            {
+                                suicideevent ev;
+                                ev.flags = 0;
+                                ev.material = cp->inmaterial;
+                                ev.process(cp); // no fuse, explode at once
+                                break;
+                            }
+                            cp->lastarm = max(gamemillis, 1);
+                            sendf(-1, 1, "ri3", N_SPHY, cp->clientnum, SPHY_ARM);
+                            break;
+                        }
+                        case SPHY_WALLRUN: case SPHY_LOCK: case SPHY_SPOT: getint(p); // eat the data
                         default:
                         {
-                            if(!proceed || cp->state != CS_ALIVE || (SPHY_SERVER&(1<<idx))) break;
+                            if(!proceed || cp->state != CS_ALIVE || idx < 0 || idx >= SPHY_MAX || (SPHY_SERVER&(1<<idx))) break;
                             qmsg = true;
                             break;
                         }
                     }
                     if(qmsg) QUEUE_MSG;
+                    break;
+                }
+
+                case N_EMOTE:
+                {
+                    int lcn = getint(p), emote = getint(p);
+                    clientinfo *cp = (clientinfo *)getinfo(lcn);
+                    if(!hasclient(cp, ci) || cp->actortype != A_PLAYER) break;
+                    if(emote >= 0)
+                    { // half the delay the client keeps to, so latency jitter doesn't drop emotes the player already sees
+                        if(!G(emoteallow) || emote >= EMOTE_MAX || cp->state != CS_ALIVE) break;
+                        if(cp->lastemote && totalmillis-cp->lastemote < G(emotedelay)/2) break;
+                        cp->lastemote = totalmillis ? totalmillis : 1;
+                    }
+                    QUEUE_MSG;
                     break;
                 }
 
@@ -6710,10 +7436,23 @@ namespace server
                     if(!ci) break;
                     copystring(ci->clientmap, text);
                     ci->clientcrc = crc;
+                    if(!ci->ready) aiman::refresh(); // a new possible bot host, only once so resending can't force the AI checks every frame
                     ci->ready = true;
+                    if(ci->mapsnap)
+                    {
+                        ci->mapready = true;
+                        finishsnapshot(ci);
+                    }
+                    // a snapshot thrown out after it loaded still needs replacing
+                    else if(m_edit(gamemode) && ci->wantsmap) break;
                     ci->wantsmap = ci->gettingmap = false;
-                    if(!m_edit(gamemode) && hasmapdata() && ci->clientcrc != smapcrc) srvoutgamelogf(4, colouryellow, "%s has a modified map (CRC \fs\fc0x%.8x\fS, server has \fs\fc0x%.8x\fS)", colourname(ci), ci->clientcrc, smapcrc);
-                    else srvoutf(4, colouryellow, "%s has map CRC: \fs\fc0x%.8x\fS", colourname(ci), ci->clientcrc);
+                    if(!ci->crcannounced || ci->clientcrc != ci->announcedcrc) // each CRC is said once a map, so resending can't flood everyone
+                    {
+                        ci->crcannounced = true;
+                        ci->announcedcrc = ci->clientcrc;
+                        if(!m_edit(gamemode) && hasmapdata() && ci->clientcrc != smapcrc) srvoutgamelogf(4, colouryellow, "%s has a modified map (CRC \fs\fc0x%.8x\fS, server has \fs\fc0x%.8x\fS)", colourname(ci), ci->clientcrc, smapcrc);
+                        else srvoutf(4, colouryellow, "%s has map CRC: \fs\fc0x%.8x\fS", colourname(ci), ci->clientcrc);
+                    }
                     if(crclocked(ci, true)) getmap(ci);
                     break;
                 }
@@ -6743,7 +7482,7 @@ namespace server
                 {
                     int lcn = getint(p), id = getint(p), weap = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    if(!hasclient(cp, ci) || !isweap(weap) || weap >= W_ALL || cp->needsresume) break;
+                    if(!timedclient(cp, ci) || !isweap(weap) || weap >= W_ALL || cp->needsresume) break;
                     switchevent *ev = new switchevent;
                     ev->id = id;
                     ev->weap = weap;
@@ -6756,12 +7495,12 @@ namespace server
                 {
                     int lcn = getint(p), id = getint(p), weap = getint(p), etype = getint(p), offtime = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    if(!hasclient(cp, ci) || !isweap(weap) || weap >= W_ALL || cp->needsresume) break;
+                    if(!timedclient(cp, ci) || !isweap(weap) || weap >= W_ALL || cp->needsresume) break;
                     cookevent *ev = new cookevent;
                     ev->id = id;
                     ev->weap = weap;
                     ev->etype = etype;
-                    ev->offtime = offtime;
+                    ev->offtime = clamp(offtime, 0, clamp(id, 0, EVENTSTAMPMAX)); // a charge resumed on this map began no earlier than it
                     ev->millis = cp->getmillis(gamemillis, ev->id);
                     cp->addevent(ev);
                     break;
@@ -6814,7 +7553,7 @@ namespace server
                 {
                     int lcn = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    bool havecn = hasclient(cp, ci) && !cp->needsresume;
+                    bool havecn = timedclient(cp, ci) && !cp->needsresume;
                     shotevent *ev = new shotevent;
                     ev->id = getint(p);
                     ev->weap = getint(p);
@@ -6845,7 +7584,10 @@ namespace server
                     if(havecn)
                     {
                         int rays = min(W2(ev->weap, rays, WS(ev->flags)), MAXPARAMS);
-                        if(rays > 1 && W2(ev->weap, cooktime, WS(ev->flags))) rays = int(ceilf(rays*ev->scale/float(W2(ev->weap, cooktime, WS(ev->flags)))));
+                        int cooktime = W2(ev->weap, cooktime, WS(ev->flags));
+                        // the same rule the client fires by, or the rays it fires that are dropped here fail to sync
+                        if(rays > 1 && W2(ev->weap, cooked, WS(ev->flags))&W_C_RAYS && cooktime && ev->scale < cooktime)
+                            rays = max(1, int(ceilf(rays*ev->scale/float(cooktime))));
                         while(ev->shots.length() > rays) ev->shots.remove(rnd(ev->shots.length()));
                         cp->addevent(ev);
                         cp->lastshoot = gamemillis;
@@ -6858,7 +7600,7 @@ namespace server
                 {
                     int lcn = getint(p), id = getint(p), weap = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    if(!hasclient(cp, ci) || cp->needsresume) break;
+                    if(!timedclient(cp, ci) || cp->needsresume) break;
                     dropevent *ev = new dropevent;
                     ev->id = id;
                     ev->weap = weap;
@@ -6871,7 +7613,7 @@ namespace server
                 {
                     int lcn = getint(p), id = getint(p), weap = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    if(!hasclient(cp, ci) || cp->needsresume) break;
+                    if(!timedclient(cp, ci) || cp->needsresume) break;
                     reloadevent *ev = new reloadevent;
                     ev->id = id;
                     ev->weap = weap;
@@ -6884,7 +7626,7 @@ namespace server
                 {
                     int lcn = getint(p), millis = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    bool havecn = hasclient(cp, ci);
+                    bool havecn = timedclient(cp, ci);
                     destroyevent *ev = new destroyevent;
                     ev->type = getint(p);
                     if(ev->type != PROJ_SHOT && ev->type != PROJ_ENTITY) havecn = false;
@@ -6918,7 +7660,7 @@ namespace server
                 {
                     int lcn = getint(p), millis = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    bool havecn = hasclient(cp, ci);
+                    bool havecn = timedclient(cp, ci);
                     stickyevent *ev = new stickyevent;
                     ev->weap = getint(p);
                     ev->flags = getint(p);
@@ -6936,7 +7678,7 @@ namespace server
                 {
                     int lcn = getint(p), id = getint(p), cn = getint(p), ent = getint(p);
                     clientinfo *cp = (clientinfo *)getinfo(lcn);
-                    if(!hasclient(cp, ci) || cp->needsresume) break;
+                    if(!timedclient(cp, ci) || cp->needsresume) break;
                     useevent *ev = new useevent;
                     ev->id = id;
                     ev->cn = cn;
@@ -7121,7 +7863,7 @@ namespace server
                     if(!hasclient(fcp, ci)) break;
                     if(!haspriv(fcp, G(messagelock), "send messages on this server")) break;
                     uint ip = getclientip(fcp->clientnum);
-                    if(ip && checkipinfo(control, ipinfo::MUTE, ip) && !checkipinfo(control, ipinfo::EXCEPT, ip) && !haspriv(fcp, G(mutelock), "send messages while muted")) break;
+                    if(ip && checkcontrol(control, ipinfo::MUTE, ip) && !haspriv(fcp, G(mutelock), "send messages while muted")) break;
                     if(G(floodlock))
                     {
                         int numlines = 0;
@@ -7132,7 +7874,7 @@ namespace server
                         }
                         if(numlines >= G(floodlines))
                         {
-                            if((!fcp->warnings[WARN_CHAT][1] || totalmillis-fcp->warnings[WARN_CHAT][1] >= 1000) && !haspriv(fcp, G(floodlock), "send too many messages consecutively"))
+                            if((!fcp->warnings[WARN_CHAT][1] || totalmillis-fcp->warnings[WARN_CHAT][1] >= G(floodwarntime)) && !haspriv(fcp, G(floodlock), "send too many messages consecutively"))
                             {
                                 fcp->warnings[WARN_CHAT][0]++;
                                 fcp->warnings[WARN_CHAT][1] = totalmillis ? totalmillis : 1;
@@ -7145,6 +7887,7 @@ namespace server
                                     c.flag = ipinfo::INTERNAL;
                                     c.time = totalmillis ? totalmillis : 1;
                                     c.reason = newstring("exceeded the number of allowed flood warnings");
+                                    setcontrolsource(c, ipinfo::SRC_AUTO, NULL, fcp);
                                     srvoutf(3, colourcyan, "mute added on %s: %s", colourname(fcp), c.reason);
                                 }
                             }
@@ -7153,11 +7896,14 @@ namespace server
                         fcp->chatmillis.add(totalmillis ? totalmillis : 1);
                     }
                     bigstring output;
-                    copystring(output, text, G(messagelength));
-                    filterstring(text, text, true, true, true, true, G(messagelength));
+                    copystring(output, text);
+                    cutmessage(output, G(messagelength)); // the client cuts it already, so this only catches others
+                    filterstring(text, text, true, true, true, true, false, G(messagelength));
                     if(*(G(censorwords))) filterword(output, G(censorwords));
                     if(flags&SAY_TEAM && !m_team(gamemode, mutators)) flags &= ~SAY_TEAM;
-                    sendf(-1, -1, "ri4s", N_TEXT, fcp->clientnum, tcp ? tcp->clientnum : -1, flags, output); // sent to negative chan for recordpacket
+                    // only chat everyone could see goes in the demo, which any player may download
+                    if(!(flags&(SAY_TEAM|SAY_WHISPER))) sendf(-1, -1, "ri4s", N_TEXT, fcp->clientnum, tcp ? tcp->clientnum : -1, flags, output); // sent to negative chan for recordpacket
+                    webapi::chat(fcp, output, flags);
                     if(flags&SAY_WHISPER && tcp)
                     {
                         int scn = allowbroadcast(tcp->clientnum) ? tcp->clientnum : tcp->ownernum;
@@ -7225,55 +7971,65 @@ namespace server
                     uint ip = getclientip(ci->clientnum);
                     getstring(text, p);
                     stringz(namestr);
-                    filterstring(namestr, text, true, true, true, true, MAXNAMELEN);
+                    filterstring(namestr, text, true, true, true, true, true, MAXNAMELEN);
                     if(!namestr[0]) copystring(namestr, ci->name[0] ? ci->name : "unnamed");
+                    // the first info after connecting is always taken, later ones only within setinfolock, a mute and setinfowait;
+                    // the answer to a loadout request is the exception, and only its loadout is taken if the rest isn't allowed
+                    bool allow = true;
                     if(ci->lastplayerinfo)
                     {
-                        bool allow = true;
-                        if(!haspriv(ci, G(setinfolock), "change player info on this server")) allow = false;
-                        else if(ip && strcmp(ci->name, namestr) && checkipinfo(control, ipinfo::MUTE, ip) && !checkipinfo(control, ipinfo::EXCEPT, ip) && !haspriv(ci, G(mutelock), "change player name while muted")) allow = false;
+                        if(!haspriv(ci, G(setinfolock), ci->wantloadout ? NULL : "change player info on this server")) allow = false;
+                        else if(ip && strcmp(ci->name, namestr) && checkcontrol(control, ipinfo::MUTE, ip) && !haspriv(ci, G(mutelock), ci->wantloadout ? NULL : "change player name while muted")) allow = false;
                         else if(totalmillis-ci->lastplayerinfo < G(setinfowait)) allow = false;
-                        if(!allow)
-                        {
-                            loopk(3) getint(p);
-                            loopk(2) getstring(text, p);
-                            int lw = getint(p);
-                            loopk(lw) getint(p);
-                            int rw = getint(p);
-                            loopk(rw) getint(p);
-                            sendinitclientself(ci);
-                            break;
-                        }
                     }
-                    defformatstring(oldname, "%s", colourname(ci));
-                    if(strcmp(ci->name, namestr))
-                    {
-                        copystring(ci->name, namestr, MAXNAMELEN+1);
-                        relayf(2, colourmagenta, "* %s is now known as %s", oldname, colourname(ci));
-                    }
-                    loopk(2) ci->colours[k] = max(getint(p), 0);
-                    ci->model = max(getint(p), 0);
-                    ci->checkpointspawn = max(getint(p), 0);
-                    getstring(text, p);
-                    ci->setvanity(text);
-                    getstring(text, p);
-                    ci->setmixer(text);
-                    ci->loadweap.shrink(0);
+                    int infocolours[2], infomodel, infocheckpoint;
+                    loopk(2) infocolours[k] = max(getint(p), 0);
+                    infomodel = max(getint(p), 0);
+                    infocheckpoint = max(getint(p), 0);
+                    string infovanity, infomixer;
+                    getstring(infovanity, p);
+                    getstring(infomixer, p);
+                    vector<int> infoload, inforand;
                     int lw = getint(p);
-                    vector<int> lweaps;
                     loopk(lw)
                     {
-                        if(k >= W_LOADOUT) getint(p);
-                        else ci->loadweap.add(getint(p));
+                        int weap = getint(p);
+                        if(p.overread()) break;
+                        if(k < W_LOADOUT) infoload.add(weap);
                     }
-                    ci->randweap.shrink(0);
                     int rw = getint(p);
                     loopk(rw)
                     {
-                        if(k >= W_LOADOUT) getint(p);
-                        else ci->randweap.add(getint(p));
+                        int weap = getint(p);
+                        if(p.overread()) break;
+                        if(k < W_LOADOUT) inforand.add(weap);
                     }
-                    ci->lastplayerinfo = totalmillis ? totalmillis : 1;
+                    if(!allow && !ci->wantloadout)
+                    {
+                        sendinitclientself(ci);
+                        break;
+                    }
+                    if(allow)
+                    {
+                        defformatstring(oldname, "%s", colourname(ci));
+                        if(strcmp(ci->name, namestr))
+                        {
+                            copystring(ci->name, namestr, MAXNAMELEN+1);
+                            relayf(2, colourmagenta, "* %s is now known as %s", oldname, colourname(ci));
+                        }
+                        loopk(2) ci->colours[k] = infocolours[k];
+                        ci->model = infomodel;
+                        ci->checkpointspawn = infocheckpoint;
+                        ci->setvanity(infovanity);
+                        ci->setmixer(infomixer);
+                        ci->lastplayerinfo = totalmillis ? totalmillis : 1;
+                    }
+                    else sendinitclientself(ci); // its other info stays as it was
+                    ci->wantloadout = 0;
+                    ci->loadweap.shrink(0);
+                    loopv(infoload) ci->loadweap.add(infoload[i]);
+                    ci->randweap.shrink(0);
+                    loopv(inforand) ci->randweap.add(inforand[i]);
                     QUEUE_INT(N_SETPLAYERINFO);
                     QUEUE_STR(ci->name);
                     loopk(2) QUEUE_INT(ci->colours[k]);
@@ -7303,7 +8059,7 @@ namespace server
                         break;
                     }
                     uint ip = getclientip(ci->clientnum);
-                    if(ip && checkipinfo(control, ipinfo::LIMIT, ip) && !checkipinfo(control, ipinfo::EXCEPT, ip) && !haspriv(ci, G(limitlock), "change teams while limited")) break;
+                    if(ip && checkcontrol(control, ipinfo::LIMIT, ip) && !haspriv(ci, G(limitlock), "change teams while limited")) break;
                     int newteam = requestswap(ci, team);
                     if(newteam != team || newteam == ci->team) break;
                     bool reset = true;
@@ -7450,7 +8206,11 @@ namespace server
                             }
                         }
                     }
-                    if(!skip) setupgameinfo();
+                    if(!skip)
+                    {
+                        setupgameinfo();
+                        acceptedgameinfo = true;
+                    }
                     break;
                 }
 
@@ -7472,7 +8232,7 @@ namespace server
                     break;
 
                 case N_SETUPAFFIN:
-                    if(smode == &defendmode) defendmode.parseaffinity(p);
+                    defendmode.parsenames(p, acceptedgameinfo && smode == &defendmode);
                     break;
 
                 case N_MOVEAFFIN:
@@ -7521,26 +8281,20 @@ namespace server
                     break;
                 }
 
-                case N_INITAFFIN:
-                {
-                    if(smode == &capturemode) capturemode.parseaffinity(p);
-                    else if(smode == &bombermode) bombermode.parseaffinity(p);
-                    break;
-                }
-
                 case N_PING:
                     sendf(sender, 1, "i2", N_PONG, getint(p));
                     break;
 
                 case N_CLIENTPING:
                 {
-                    int ping = getint(p);
+                    int ping = clamp(getint(p), 0, CLIENTPINGMAX); // whatever the client says, so kept to what can be shown
                     if(ci)
                     {
                         ci->ping = ping;
                         loopv(clients) if(clients[i]->ownernum == ci->clientnum) clients[i]->ping = ping;
                     }
-                    QUEUE_MSG;
+                    QUEUE_INT(N_CLIENTPING);
+                    QUEUE_INT(ping);
                     break;
                 }
 
@@ -7549,7 +8303,7 @@ namespace server
                     int mm = getint(p);
                     if(haspriv(ci, G(masterlock), "change mastermode") && mm >= MASTERMODE_OPEN && mm <= MASTERMODE_PRIVATE)
                     {
-                        if(haspriv(ci, PRIV_ADMINISTRATOR) || (mastermask()&(1<<mm)))
+                        if(haspriv(ci, G(serveropenlock)) || (mastermask()&(1<<mm)))
                         {
                             mastermode = mm;
                             resetcontrols(ipinfo::ALLOW);
@@ -7561,6 +8315,7 @@ namespace server
                                 allow.type = ipinfo::ALLOW;
                                 allow.time = totalmillis ? totalmillis : 1;
                                 allow.reason = newstring("mastermode set private");
+                                setcontrolsource(allow, ipinfo::SRC_PLAYER, ci, clients[i]);
                             }
                             sendf(-1, 1, "ri3", N_MASTERMODE, ci->clientnum, mastermode);
                         }
@@ -7611,8 +8366,13 @@ namespace server
                                 if(!ip) break; \
                                 if(checkipinfo(control, ipinfo::EXCEPT, ip)) \
                                 { \
-                                    if(!haspriv(ci, PRIV_ADMINISTRATOR, #y " protected players")) break; \
-                                    else if(value >= ipinfo::BAN) loopvrev(control) \
+                                    if(!haspriv(ci, G(protectlock), #y " protected players")) break; \
+                                    if(value >= ipinfo::BAN && globalexcept(control, ip)) \
+                                    { \
+                                        srvmsgf(ci->clientnum, colourorange, "%s is protected by the master server", colourname(cp)); \
+                                        break; \
+                                    } \
+                                    if(value >= ipinfo::BAN) loopvrev(control) \
                                         if(control[i].type == ipinfo::EXCEPT && (ip & control[i].mask) == control[i].ip) \
                                             control.remove(i); \
                                 } \
@@ -7626,10 +8386,12 @@ namespace server
                                     c.type = value; \
                                     c.time = totalmillis ? totalmillis : 1; \
                                     c.reason = newstring(text); \
+                                    setcontrolsource(c, ipinfo::SRC_PLAYER, ci, cp); \
                                     if(text[0]) srvoutf(3, colouryellow, "%s added \fs\fc" #y "\fS on %s: %s", name, colourname(cp), text); \
                                     else srvoutf(3, colouryellow, "%s added \fs\fc" #y "\fS on %s", name, colourname(cp)); \
                                     if(value == ipinfo::BAN) updatecontrols = true; \
                                     else if(value == ipinfo::LIMIT) cp->swapteam = 0; \
+                                    webapi::controlchanged(c, true, name); \
                                 } \
                                 else \
                                 { \
@@ -7651,6 +8413,36 @@ namespace server
                         default: break;
                     }
                     #undef CONTROLSWITCH
+                    break;
+                }
+
+                case N_GETCONTROLS:
+                {
+                    sendcontrols(ci);
+                    break;
+                }
+
+                case N_DELCONTROL:
+                {
+                    int id = getint(p);
+                    loopv(control) if(control[i].id == id)
+                    {
+                        ipinfo &c = control[i];
+                        if(c.type < 0 || c.type >= ipinfo::SYNCTYPES) break;
+                        if(c.global())
+                        {
+                            srvmsgf(ci->clientnum, colourorange, "That \fs\fc%s\fS comes from the master server and can't be removed here", controlname(c.type));
+                            break;
+                        }
+                        defformatstring(msg, "remove %ss", controlname(c.type));
+                        if(!haspriv(ci, controllock(c.type), msg)) break;
+                        if(c.name[0]) srvoutf(3, colouryellow, "%s removed \fs\fc%s\fS on %s", colourname(ci), controlname(c.type), c.name);
+                        else srvoutf(3, colouryellow, "%s removed a \fs\fc%s\fS", colourname(ci), controlname(c.type));
+                        if(c.type == ipinfo::EXCEPT) updatecontrols = true;
+                        webapi::controlchanged(c, false, colourname(ci));
+                        control.remove(i);
+                        break;
+                    }
                     break;
                 }
 
@@ -7749,7 +8541,7 @@ namespace server
                 {
                     int n = getint(p);
                     int dni = getint(p);
-                    senddemo(sender, n, dni);
+                    senddemo(ci, n, dni);
                     break;
                 }
 
@@ -7757,17 +8549,19 @@ namespace server
                 {
                     int n = getint(p), oldtype = NOTUSED, newtype = NOTUSED;
                     ivec o(0, 0, 0);
-                    bool tweaked = false, inrange = n < MAXENTS;
+                    bool tweaked = false, inrange = n >= 0 && n < MAXENTS;
                     loopk(3) o[k] = getint(p);
                     if(p.overread()) break;
                     if(sents.inrange(n)) oldtype = sents[n].type;
                     else if(inrange) while(sents.length() <= n) sents.add();
-                    if((newtype = getint(p)) != oldtype && inrange)
+                    newtype = getint(p);
+                    if(!isent(newtype)) newtype = NOTUSED; // an unknown type would index past the table of them
+                    if(newtype != oldtype && inrange)
                     {
                         sents[n].type = newtype;
                         tweaked = true;
                     }
-                    int numattrs = getint(p), realattrs =  min(max(5, numattrs), MAXENTATTRS);
+                    int numattrs = getint(p), realattrs = min(max(max(5, numattrs), inrange ? enttype[sents[n].type].numattrs : 0), MAXENTATTRS);
                     if(inrange) while(sents[n].attrs.length() < realattrs) sents[n].attrs.add(0);
                     loopk(numattrs)
                     {
@@ -7779,24 +8573,20 @@ namespace server
                     {
                         hasgameinfo = true;
                         sents[n].o = vec(o).div(DMF);
-                        packetbuf q(MAXTRANS, ENET_PACKET_FLAG_RELIABLE);
-                        uchar s[MAXTRANS];
-                        ucharbuf r(s, MAXTRANS);
-                        putint(q, N_CLIENT);
-                        putint(q, ci->clientnum);
-                        putint(r, N_EDITENT);
-                        putint(r, n);
-                        putint(r, o.x);
-                        putint(r, o.y);
-                        putint(r, o.z);
-                        putint(r, sents[n].type);
-                        putint(r, sents[n].attrs.length());
-                        loopvk(sents[n].attrs) putint(r, sents[n].attrs[k]);
-                        putuint(q, r.length());
-                        q.put(r.getbuf(), r.length());
-                        sendpacket(-1, 1, q.finalize(), ci->clientnum);
+                        // sent as the server has it, queued like other edits so it stays in order with them
+                        QUEUE_BUF({
+                            putint(ci->messages, N_EDITENT);
+                            putint(ci->messages, n);
+                            putint(ci->messages, o.x);
+                            putint(ci->messages, o.y);
+                            putint(ci->messages, o.z);
+                            putint(ci->messages, sents[n].type);
+                            putint(ci->messages, sents[n].attrs.length());
+                            loopvk(sents[n].attrs) putint(ci->messages, sents[n].attrs[k]);
+                        });
                         if(tweaked)
                         {
+                            flushserver(true); // what these send about the entity has to arrive after it
                             if(enttype[sents[n].type].usetype == EU_ITEM) setspawn(n, true, false, true);
                             if(oldtype == PLAYERSTART || sents[n].type == PLAYERSTART) setupspawns(true);
                             if(oldtype == TRIGGER || sents[n].type == TRIGGER) setuptriggers(true);
@@ -7819,7 +8609,8 @@ namespace server
                             {
                                 int vlen = getint(p);
                                 if(vlen < 0 || vlen > p.remaining()) break;
-                                getstring(text, p, vlen+1);
+                                // discard the value without a buffer, consuming what getstring(val, p, vlen+1) would
+                                loopj(vlen+1) if(!p.remaining() || !getint(p)) break;
                                 break;
                             }
                             default: break;
@@ -7875,8 +8666,16 @@ namespace server
 
                 case N_GETMAP:
                 {
+                    if(!ci->ready) aiman::refresh(); // a new possible bot host, only once so resending can't force the AI checks every frame
                     ci->ready = true;
                     getmap(ci);
+                    break;
+                }
+
+                case N_SNAPSHOT:
+                {
+                    int id = getint(p), size = getint(p);
+                    if(ci && m_edit(gamemode)) snapshotmarked(ci, id, size);
                     break;
                 }
 
@@ -7889,7 +8688,8 @@ namespace server
                     QUEUE_INT(size);
                     if(size >= 0)
                     {
-                        if(*text) formatstring(smapname, strstr(text, "maps/") == text || strstr(text, "maps\\") == text ? "%s" : "maps/%s", text);
+                        const char *name = !strncasecmp(text, "maps/", 5) || !strncasecmp(text, "maps\\", 5) ? text + 5 : text;
+                        if(*name && validmapname(name)) formatstring(smapname, "maps/%s", name);
                         else copystring(smapname, "maps/untitled");
                         sents.shrink(0);
                         hasgameinfo = true;
@@ -7911,8 +8711,12 @@ namespace server
                         if(text[0])
                         {
                             if(!adminpass[0]) srvmsgf(ci->clientnum, colourred, "Access denied, no administrator password set");
-                            else if(!checkpassword(ci, adminpass, text)) srvmsgf(ci->clientnum, colourred, "Access denied, invalid administrator password");
-                            else auth::setprivilege(ci, 1, PRIV_ADMINISTRATOR|PRIV_LOCAL);
+                            else switch(trypasswords(ci, text, adminpass))
+                            {
+                                case 0: auth::setprivilege(ci, 1, PRIV_ADMINISTRATOR|PRIV_LOCAL); break;
+                                case -1: srvmsgf(ci->clientnum, colourred, "Access denied, too many failed attempts, try again in a minute"); break;
+                                default: srvmsgf(ci->clientnum, colourred, "Access denied, invalid administrator password"); break;
+                            }
                         }
                         else if((ci->privilege&PRIV_TYPE) < PRIV_ELEVATED)
                         {
@@ -7939,7 +8743,7 @@ namespace server
                 {
                     getstring(text, p);
                     stringz(authname);
-                    filterstring(authname, text, true, true, true, true, 100);
+                    filterstring(authname, text, true, true, true, true, false, 100);
                     auth::tryauth(ci, authname);
                     break;
                 }
@@ -7975,6 +8779,19 @@ namespace server
                     {
                         if(packlen > 0) p.subbuf(packlen);
                         packlen = unpacklen = 0;
+                        ci->copycost = 1; // the others paste nothing, as the client reckons it
+                    }
+                    else
+                    {
+                        if(p.remaining() < packlen) { disconnect_client(sender, DISC_MSGERR); return; }
+                        int64_t cost = packededit(ci, type, &p.buf[p.len], packlen, unpacklen);
+                        if(cost < 0) { disconnect_client(sender, DISC_OVERFLOW); return; }
+                        if(!cost)
+                        {
+                            p.subbuf(packlen);
+                            packlen = unpacklen = 0;
+                        }
+                        ci->copycost = max(cost, int64_t(1));
                     }
                     packetbuf q(32 + packlen, ENET_PACKET_FLAG_RELIABLE);
                     putint(q, N_CLIPBOARD);
@@ -7990,6 +8807,7 @@ namespace server
                 case N_EDITT:
                 case N_REPLACE:
                 case N_EDITVSLOT:
+                case N_FIXINSIDEFACES:
                 {
                     int size = msgsizelookup(type);
                     if(size <= 0) { disconnect_client(sender, DISC_MSGERR); return; }
@@ -8004,6 +8822,8 @@ namespace server
 
                 case N_UNDO:
                 case N_REDO:
+                case N_EDITPAINT:
+                case N_EDITBLOCK:
                 {
                     int unpacklen = getint(p), packlen = getint(p);
                     if(!ci || ci->state == CS_SPECTATOR || packlen <= 0 || packlen > (1<<16) || unpacklen <= 0)
@@ -8012,6 +8832,9 @@ namespace server
                         break;
                     }
                     if(p.remaining() < packlen) { disconnect_client(sender, DISC_MSGERR); return; }
+                    int64_t cost = packededit(ci, type, &p.buf[p.len], packlen, unpacklen);
+                    if(cost < 0) { disconnect_client(sender, DISC_OVERFLOW); return; }
+                    if(!cost) { p.subbuf(packlen); break; }
                     packetbuf q(32 + packlen, ENET_PACKET_FLAG_RELIABLE);
                     putint(q, type);
                     putint(q, ci->clientnum);
@@ -8037,12 +8860,20 @@ namespace server
                         srvmsgf(ci->clientnum, colourred, "You may not add that privilege");
                         break;
                     }
-                    if(priv == -1 && ((ci->privilege&PRIV_TYPE) <= (cp->privilege&PRIV_TYPE)) && ((ci->privilege&PRIV_TYPE) < PRIV_ADMINISTRATOR))
+                    // nobody but the host and founders gives or changes a standing at or above their own
+                    int mine = ci->privilege&PRIV_TYPE;
+                    bool outranks = ci->local || mine >= PRIV_LAST || cp == ci;
+                    if(!outranks && (cp->privilege&PRIV_TYPE) >= mine)
                     {
-                        srvmsgf(ci->clientnum, colourred, "You must be a \fs\fc%s\fS to reset that client's privileges", privname((cp->privilege & PRIV_TYPE) + 1));
+                        srvmsgf(ci->clientnum, colourred, "You must be a \fs\fc%s\fS to change that client's privileges", privname((cp->privilege & PRIV_TYPE) + 1));
                         break;
                     }
-                    if(!((ci->privilege&PRIV_TYPE) >= PRIV_ADMINISTRATOR) && !haspriv(ci, priv, "add that privilege")) break;
+                    if(priv != -1 && !outranks && priv >= mine)
+                    {
+                        srvmsgf(ci->clientnum, colourred, "You may only add a privilege below your own");
+                        break;
+                    }
+                    if(priv != -1 && !haspriv(ci, priv, "add that privilege")) break;
                     if(priv == -1)
                     {
                         if(cp->oldprivilege == -1)
@@ -8092,14 +8923,15 @@ namespace server
             }
             if(verbose > 5) conoutf(colouryellow, "[server] from: %d, cur: %d, msg: %d, prev: %d", sender, curtype, type, prevtype);
         }
+        if(keep) keepmessage(ci, type, keptfrom);
     }
 
     bool serveroption(char *arg)
     {
         if(arg[0] == '-' && arg[1] == 's') switch(arg[2])
         {
-            case 'P': setsvar("adminpass", &arg[3]); return true;
-            case 'k': setsvar("serverpass", &arg[3]); return true;
+            case 'P': copystring(adminpass, &arg[3]); return true;
+            case 'k': copystring(serverpass, &arg[3]); return true;
             default: break;
         }
         return false;

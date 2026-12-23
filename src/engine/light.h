@@ -45,14 +45,14 @@ struct PackNode
 
 extern int fullbright, fullbrightlevel;
 
-extern bool getlightfx(const extentity &e, int *radius = NULL, int *spotlight = NULL, vec *color = NULL, bool normalize = true);
+extern bool getlightfx(const extentity &e, int *radius = NULL, int *spotlight = NULL, vec *color = NULL, bool normalize = true, bool mapcheck = false);
 
 extern void clearlights();
 extern void initlights();
 extern void brightencube(cube &c);
-extern void setsurfaces(cube &c, const surfaceinfo *surfs, const vertinfo *verts, int numverts);
 extern void setsurface(cube &c, int orient, const surfaceinfo &surf, const vertinfo *verts, int numverts);
-extern void previewblends(const ivec &bo, const ivec &bs);
+extern bool calcblendsurfaces(const ivec &bbmin, const ivec &bbmax);
+extern void previewblends(const ivec &bbmin, const ivec &bbmax);
 
 extern void calcnormals(bool lerptjoints = false);
 extern void clearnormals();

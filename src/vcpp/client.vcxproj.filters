@@ -13,6 +13,9 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
+    <Filter Include="Source Files\master">
+      <UniqueIdentifier>{03d51ea0-d392-59dd-b9a5-78f4d866a87f}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\engine">
       <UniqueIdentifier>{76da81b9-bd58-4d55-bb87-207cf5958c55}</UniqueIdentifier>
       <Extensions>cpp;c</Extensions>
@@ -31,6 +34,9 @@
     </Filter>
     <Filter Include="Source Files\tests">
       <UniqueIdentifier>{6f319698-ba9d-4066-bb47-297c17c07b47}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\master">
+      <UniqueIdentifier>{2021717a-2349-5346-881d-6af3a717c99e}</UniqueIdentifier>
     </Filter>
     <Filter Include="Header Files\engine">
       <UniqueIdentifier>{25b571ea-9908-4655-ad37-a435b132d5ad}</UniqueIdentifier>
@@ -74,6 +80,12 @@
     <ClInclude Include="..\engine\http.h">
       <Filter>Header Files\engine</Filter>
     </ClInclude>
+    <ClInclude Include="..\master\master.h">
+      <Filter>Header Files\master</Filter>
+    </ClInclude>
+    <ClInclude Include="..\engine\json.h">
+      <Filter>Header Files\engine</Filter>
+    </ClInclude>
     <ClInclude Include="..\engine\iqm.h">
       <Filter>Header Files\engine</Filter>
     </ClInclude>
@@ -87,6 +99,9 @@
       <Filter>Header Files\engine</Filter>
     </ClInclude>
     <ClInclude Include="..\engine\lightning.h">
+      <Filter>Header Files\engine</Filter>
+    </ClInclude>
+    <ClInclude Include="..\engine\mcube.h">
       <Filter>Header Files\engine</Filter>
     </ClInclude>
     <ClInclude Include="..\engine\md2.h">
@@ -125,7 +140,7 @@
     <ClInclude Include="..\engine\soundenvprop.h">
       <Filter>Header Files\engine</Filter>
     </ClInclude>
-    <ClInclude Include="..\engine\textedit.h">
+    <ClInclude Include="..\engine\textbuffer.h">
       <Filter>Header Files\engine</Filter>
     </ClInclude>
     <ClInclude Include="..\engine\texture.h">
@@ -283,7 +298,22 @@
     <ClCompile Include="..\engine\http.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
+    <ClCompile Include="..\engine\htmlpage.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
+    <ClCompile Include="..\engine\httpnet.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
+    <ClCompile Include="..\engine\json.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
     <ClCompile Include="..\engine\irc.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
+    <ClCompile Include="..\engine\docs.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
+    <ClCompile Include="..\engine\joinlink.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
     <ClCompile Include="..\engine\light.cpp">
@@ -292,13 +322,46 @@
     <ClCompile Include="..\engine\main.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
-    <ClCompile Include="..\engine\master.cpp">
-      <Filter>Source Files\engine</Filter>
+    <ClCompile Include="..\master\accounts.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\admin.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\files.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\link.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\mail.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\master.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\queue.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\relay.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\shield.cpp">
+      <Filter>Source Files\master</Filter>
+    </ClCompile>
+    <ClCompile Include="..\master\signin.cpp">
+      <Filter>Source Files\master</Filter>
     </ClCompile>
     <ClCompile Include="..\engine\material.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
+    <ClCompile Include="..\engine\mcube.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
     <ClCompile Include="..\engine\menus.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
+    <ClCompile Include="..\engine\movie.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
     <ClCompile Include="..\engine\normal.cpp">
@@ -358,6 +421,9 @@
     <ClCompile Include="..\engine\stain.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
+    <ClCompile Include="..\engine\textbuffer.cpp">
+      <Filter>Source Files\engine</Filter>
+    </ClCompile>
     <ClCompile Include="..\engine\texture.cpp">
       <Filter>Source Files\engine</Filter>
     </ClCompile>
@@ -409,6 +475,9 @@
     <ClCompile Include="..\game\scoreboard.cpp">
       <Filter>Source Files\game</Filter>
     </ClCompile>
+    <ClCompile Include="..\game\spectv.cpp">
+      <Filter>Source Files\game</Filter>
+    </ClCompile>
     <ClCompile Include="..\game\server.cpp">
       <Filter>Source Files\game</Filter>
     </ClCompile>
@@ -439,14 +508,17 @@
     <ClCompile Include="..\shared\zip.cpp">
       <Filter>Source Files\shared</Filter>
     </ClCompile>
-    <ClCompile Include="..\support\jsmn.c">
-      <Filter>Source Files\support</Filter>
-    </ClCompile>
     <ClCompile Include="..\tests\slotmanager.cpp">
       <Filter>Source Files\tests</Filter>
     </ClCompile>
     <ClCompile Include="..\shared\pch.cpp">
       <Filter>Source Files\shared</Filter>
+    </ClCompile>
+    <ClCompile Include="..\support\mbedtls\library\*.c">
+      <Filter>Source Files\support</Filter>
+    </ClCompile>
+    <ClCompile Include="..\support\md4c\*.c">
+      <Filter>Source Files\support</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

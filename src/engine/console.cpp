@@ -1,14 +1,13 @@
 // console.cpp: the console buffer, its display, and control
 
 #include "engine.h"
+#include "textbuffer.h"
 
 reversequeue<cline, MAXCONLINES> conlines[CON_MAX];
 
-bigstring consolebuf;
-int consolemillis = 0, consolepos = -1;
-char *consoleaction = NULL, *consoleprompt = NULL;
+TextBuffer consoleline; // what the player is typing into the console
+int consolemillis = 0, consolerevision = 0; // the revision counts the times the console replaced the line
 bool consolerun = false;
-SVAR(0, consolestr, "");
 
 VAR(IDF_PERSIST, consolestay, 0, 1, 1);
 VAR(IDF_PERSIST, consoleecho, 0, 1, 1);
@@ -172,7 +171,6 @@ hashtable<int, keym> keyms(128);
 
 void keymap(int *code, char *key)
 {
-    if(identflags&IDF_MAP) { conoutf(colourred, "Cannot override keymap"); return; }
     keym &km = keyms[*code];
     km.code = *code;
     DELETEA(km.name);
@@ -328,11 +326,13 @@ void getkeypressed(int limit, const char *s1, const char *s2, const char *sep1, 
     names.add('\0');
 }
 
+int numkeycodes() { return keyms.numelems; }
+
 int findkeycode(char *key)
 {
     enumerate(keyms, keym, km,
     {
-        if(!strcasecmp(km.name, key)) return i;
+        if(!strcasecmp(km.name, key)) return km.code;
     });
     return 0;
 }
@@ -356,7 +356,6 @@ int changedkeys = 0;
 
 void bindkey(char *key, char *action, int state, const char *cmd, int modifiers = 0)
 {
-    if(identflags&IDF_MAP) { conoutf(colourred, "Cannot override %s \"%s\"", cmd, key); return; }
     keym *km = findbind(key);
     if(!km) { conoutf(colourred, "Unknown key \"%s\"", key); return; }
     char *&binding = km->getbinding(state, modifiers);
@@ -402,19 +401,28 @@ ICOMMAND(0, clearallbinds, "", (), enumerate(keyms, keym, km, km.clear()));
 
 ICOMMAND(0, keyspressed, "issss", (int *limit, char *s1, char *s2, char *sep1, char *sep2), { vector<char> list; getkeypressed(max(*limit, 0), s1, s2, sep1, sep2, list); result(list.getbuf()); });
 
+static void setconsoleline(const char *str) // replaces the line with the caret at its end, forgetting its undo history
+{
+    consoleline.setup(false, 0, NULL);
+    consoleline.set(str ? str : "");
+    consoleline.setcaret(consoleline.length());
+    consolerevision++;
+}
+
+static void resethistory();
+
 void closeconsole()
 {
     if(consolemillis <= 0) return;
+    resethistory();
     consolemillis = -totalmillis;
     textinput(false, TI_CONSOLE);
     keyrepeat(false, KR_CONSOLE);
-    copystring(consolebuf, "", BIGSTRLEN);
-    DELETEA(consoleaction);
-    DELETEA(consoleprompt);
-    consolepos = -1;
+    UI::consolefocus(false);
+    setconsoleline("");
 }
 
-void inputconsole(const char *init, const char *prompt = NULL, const char *action = NULL) // turns input to the console on or off
+void inputconsole(const char *init) // opens the console with init on its line
 {
     if(consolemillis <= 0)
     {
@@ -422,23 +430,89 @@ void inputconsole(const char *init, const char *prompt = NULL, const char *actio
         textinput(true, TI_CONSOLE);
         keyrepeat(true, KR_CONSOLE);
     }
-    copystring(consolebuf, init ? init : "", BIGSTRLEN);
-    DELETEA(consoleaction);
-    DELETEA(consoleprompt);
-    consolepos = -1;
-    if(action && action[0]) consoleaction = newstring(action);
-    if(prompt && prompt[0]) consoleprompt = newstring(prompt);
+    UI::consolefocus(true);
+    resethistory();
+    setconsoleline(init);
     for(int surf = 0; surf <= SURFACE_FOREGROUND && !UI::showui("console", surf); ++surf);
 }
 
-ICOMMAND(0, inputconsole, "sss", (char *init, char *prompt, char *action), inputconsole(init, prompt, action));
+ICOMMAND(0, inputconsole, "s", (char *init), inputconsole(init));
 ICOMMAND(0, closeconsole, "", (), closeconsole());
 
 ICOMMANDV(0, consolemillis, consolemillis);
-ICOMMANDVS(0, consolebuf, consolemillis > 0 ? consolebuf : "");
-ICOMMANDVS(0, consoleaction, consolemillis > 0 && consoleaction ? consoleaction : "");
-ICOMMANDVS(0, consoleprompt, consolemillis > 0 && consoleprompt ? consoleprompt : "");
-ICOMMANDV(0, consolepos, consolemillis > 0 ? (consolepos >= 0 ? consolepos : strlen(consolebuf)) : -1);
+ICOMMANDVS(0, consolebuf, consolemillis > 0 ? consoleline.str() : "");
+ICOMMANDV(0, consolepos, consolemillis > 0 ? consoleline.caret : -1);
+
+// where the command at pos starts in str, past spaces and tabs: a finished string or block is one of its arguments, and an open string or a comment has none (-1)
+// lookup is set when pos is in a $ or @ variable lookup, which then starts after the last $ or @
+static int consolecommandstart(const char *str, int pos, bool &lookup)
+{
+    static vector<int> starts;
+    starts.setsize(0);
+    starts.add(0);
+    int lookupstart = -1;
+    for(int i = 0; i < pos; i++) switch(str[i])
+    {
+        case '\"':
+        {
+            const char *end = parsestring(&str[i+1]);
+            if(*end != '\"' || end-str >= pos) return -1;
+            i = end-str;
+            lookupstart = -1;
+            break;
+        }
+        case '/':
+            if(i+1 < pos && str[i+1] == '/') return -1;
+            break;
+        case ';': case '\n':
+            starts.last() = i+1;
+            lookupstart = -1;
+            break;
+        case '(': case '[':
+            starts.add(i+1);
+            lookupstart = -1;
+            break;
+        case ')': case ']':
+            if(starts.length() > 1) starts.pop();
+            lookupstart = -1;
+            break;
+        case '$': // only at the start of a word, or after another $, as $$name
+            if(!i || lookupstart == i || strchr(" \t\r\n;()[]\"", str[i-1])) lookupstart = i+1;
+            break;
+        case '@': // substitutes anywhere in a word inside a block
+            lookupstart = i+1;
+            break;
+        case ' ': case '\t': case '\r':
+            lookupstart = -1;
+            break;
+    }
+    lookup = lookupstart >= 0;
+    int start = lookup ? lookupstart : starts.last();
+    while(start < pos && (str[start] == ' ' || str[start] == '\t')) start++;
+    return start;
+}
+
+// the known command or variable the cursor is in, for the usage hint, up to the end of the cursor's word
+static const char *consolehintname()
+{
+    static bigstring name;
+    name[0] = '\0';
+    if(consolemillis <= 0) return name;
+    const char *str = consoleline.str();
+    int len = consoleline.length(), skip = str[0] == '/' ? 1 : 0, end = clamp(consoleline.caret, skip, max(len, skip));
+    while(end < len && !strchr(" \t\r\n;()[]\"@", str[end]) && (str[end] != '/' || str[end+1] != '/')) end++;
+    bool lookup = false;
+    int start = consolecommandstart(&str[skip], end-skip, lookup);
+    if(start < 0) return name;
+    start += skip;
+    int n = 0;
+    while(start+n < end && !strchr(" \t\"", str[start+n])) n++;
+    if(n <= 0 || n >= BIGSTRLEN) return name;
+    copystring(name, &str[start], n+1);
+    if(!idents.access(name)) name[0] = '\0';
+    return name;
+}
+ICOMMANDVS(0, consoleidname, consolehintname());
 
 char *pastetext(char *buf, size_t len)
 {
@@ -460,59 +534,38 @@ char *pastetext(char *buf, size_t len)
 
 struct hline
 {
-    char *buf, *action, *prompt;
+    char *buf;
 
-    hline() : buf(NULL), action(NULL), prompt(NULL) {}
-    ~hline()
-    {
-        DELETEA(buf);
-        DELETEA(action);
-        DELETEA(prompt);
-    }
+    hline() : buf(NULL) {}
+    ~hline() { DELETEA(buf); }
 
-    void restore()
-    {
-        copystring(consolebuf, buf);
-        if(consolepos >= (int)strlen(consolebuf)) consolepos = -1;
-        DELETEA(consoleaction);
-        DELETEA(consoleprompt);
-        if(action) consoleaction = newstring(action);
-        if(prompt) consoleprompt = newstring(prompt);
-    }
-
-    bool shouldsave()
-    {
-        return strcmp(consolebuf, buf) || (consoleaction ? !action || strcmp(consoleaction, action) : action!=NULL) || (consoleprompt ? !prompt || strcmp(consoleprompt, prompt) : prompt!=NULL);
-    }
-
-    void create(const char *b, const char *a, const char *p)
-    {
-        buf = newstring(b);
-        if(a && *a) action = newstring(a);
-        if(p && *p) prompt = newstring(p);
-    }
-
-    void save()
-    {
-        create(consolebuf, consoleaction, consoleprompt);
-    }
+    void restore() { setconsoleline(buf); }
+    bool shouldsave() { return !consoleline.equals(buf); }
+    void create(const char *b) { buf = newstring(b); }
+    void save() { create(consoleline.str()); }
 
     void run()
     {
-        const char *str = action && *action ? action : buf;
+        const char *str = buf;
         if(str && *str == '/') str++; // workaround for old style
         if(consoleecho) conoutf(colourwhite, "\fs\fa>\fS %s", str);
 
         bool oldconsolerun = consolerun;
         consolerun = true;
-        setsvar("consolestr", buf);
+        scriptscope scope(SCRIPT_CONSOLE);
         execute(str);
-        setsvar("consolestr", "");
         consolerun = oldconsolerun;
     }
 };
 vector<hline *> history;
 int histpos = 0;
+static hline *historydraft = NULL; // the unsent line, below the newest entry while stepping through them
+
+static void resethistory()
+{
+    histpos = history.length();
+    DELETEP(historydraft);
+}
 
 VAR(IDF_PERSIST, maxhistory, 1, 1000, 10000);
 
@@ -529,33 +582,30 @@ void history_(int *n)
 
 COMMANDN(0, history, history_, "i");
 
-void addhistory(char *buf, char *action, char *prompt)
+void addhistory(char *buf, char *action) // a line saved with an action was chat from the old console prompts, not a command
 {
-    if(!buf || !*buf) return;
+    if(!buf || !*buf || *action) return;
     if(maxhistory && history.length() >= maxhistory)
     {
         loopi(history.length()-maxhistory+1) delete history[i];
         history.remove(0, history.length()-maxhistory+1);
     }
-    history.add(new hline)->create(buf, action, prompt);
+    history.add(new hline)->create(buf);
     histpos = history.length();
 }
 
-COMMAND(0, addhistory, "sss");
+COMMAND(0, addhistory, "ss");
 
 void writehistory()
 {
     stream *f = openfile("history.cfg", "w");
     if(!f) return;
-    f->printf("// console history written automatically by Red Eclipse\n\n");
+    f->printf("// console history written automatically by %s\n\n", versionname);
     loopv(history)
     {
         hline *h = history[i];
         if(!h->buf) continue;
-        f->printf("addhistory %s", escapestring(h->buf));
-        if(h->action || h->prompt) f->printf("%s", h->action ? escapestring(h->action) : "[]");
-        if(h->prompt) f->printf("%s", escapestring(h->prompt));
-        f->printf("\n");
+        f->printf("addhistory %s\n", escapestring(h->buf));
     }
     delete f;
 }
@@ -568,7 +618,7 @@ struct releaseaction
         char *action;
         ident *id;
     };
-    int numargs;
+    int numargs, flags;
     tagval args[3];
 };
 vector<releaseaction> releaseactions;
@@ -580,6 +630,7 @@ const char *addreleaseaction(char *s)
     ra.key = keypressed;
     ra.action = s;
     ra.numargs = -1;
+    ra.flags = identflags;
     return keypressed->name;
 }
 
@@ -590,6 +641,7 @@ tagval *addreleaseaction(ident *id, int numargs)
     ra.key = keypressed;
     ra.id = id;
     ra.numargs = numargs;
+    ra.flags = identflags;
     return ra.args;
 }
 
@@ -624,17 +676,22 @@ static int getkeymodifiers()
 
 void execbind(keym &k, bool isdown)
 {
+    scriptscope scope(SCRIPT_BIND, k.name);
     loopv(releaseactions)
     {
         releaseaction &ra = releaseactions[i];
         if(ra.key==&k)
         {
+            // the action runs as the script that queued it, as sleep does
+            int oldflags = identflags;
+            identflags = ra.flags;
             if(ra.numargs < 0)
             {
                 if(!isdown) execute(ra.action);
                 delete[] ra.action;
             }
             else execute(isdown ? NULL : ra.id, ra.args, ra.numargs);
+            identflags = oldflags;
             releaseactions.remove(i--);
         }
     }
@@ -663,180 +720,107 @@ void execbind(keym &k, bool isdown)
 }
 
 bool consoleinput(const char *str, int len)
-{
+{   // typing before the console's field is built, or with none in the console UI
     if(consolemillis <= 0) return false;
-
-    resetcomplete();
-    int maxlen = int(sizeof(consolebuf)), cmdlen = (int)strlen(consolebuf), cmdspace = maxlen - (cmdlen+1);
-    len = min(len, cmdspace);
-    if(len <= 0) return true;
-
-    if(consolepos<0)
-    {
-        memcpy(&consolebuf[cmdlen], str, len);
-    }
-    else
-    {
-        memmove(&consolebuf[consolepos+len], &consolebuf[consolepos], cmdlen - consolepos);
-        memcpy(&consolebuf[consolepos], str, len);
-        consolepos += len;
-    }
-    consolebuf[cmdlen + len] = '\0';
-
+    if(consoleline.insert(str, len, TextBuffer::EDIT_TYPE, totalmillis)) consolerevision++;
     return true;
 }
 
-static char *skipword(char *s)
+static bigstring completedline = ""; // the line and caret as the last Tab left them, so the next Tab carries on cycling
+static int completedcaret = -1;
+
+static void completeline(bool reverse) // completes the word ending at the caret, keeping what's after it
 {
-    while(int c = *s++) if(!iscubespace(c))
+    int caret = consoleline.caret;
+    if(caret >= BIGSTRLEN) return; // a full line has no room to complete into
+    if(caret != completedcaret || !consoleline.equals(completedline)) resetcomplete();
+    bigstring s;
+    copystring(s, consoleline.str(), caret+1);
+    complete(s, reverse);
+    if(strncmp(s, consoleline.str(), caret) || (int)strlen(s) != caret)
     {
-        while(int c = *s++) if(iscubespace(c)) break;
-        break;
+        consoleline.replacerange(0, caret, s, TextBuffer::EDIT_CYCLE, totalmillis);
+        consolerevision++;
     }
-    return s-1;
+    copystring(completedline, consoleline.str());
+    completedcaret = consoleline.caret;
 }
 
-static char *skipwordrev(char *s, int n = -1)
+static void runconsole()
 {
-    char *e = s + strlen(s);
-    if(n >= 0) e = min(e, &s[n]);
-    while(--e >= s) if(!iscubespace(*e))
+    hline *h = NULL;
+    if(!consoleline.empty())
     {
-        while(--e >= s && !iscubespace(*e));
-        break;
+        if(history.empty() || history.last()->shouldsave())
+        {
+            if(maxhistory && history.length() >= maxhistory)
+            {
+                loopi(history.length()-maxhistory+1) delete history[i];
+                history.remove(0, history.length()-maxhistory+1);
+            }
+            history.add(h = new hline)->save();
+        }
+        else h = history.last();
     }
-    return e+1;
+    resethistory();
+
+    if(consolestay) inputconsole(NULL);
+    else closeconsole();
+
+    if(h) h->run();
 }
 
+// the console's own keys come first, the rest edit the line through its text field
 bool consolekey(int code, bool isdown)
 {
     if(consolemillis <= 0 || code < 0) return false;
 
-    if(isdown)
+    int mods = getmodstate();
+    switch(code)
     {
-        switch(code)
-        {
-            case SDLK_RETURN:
-            case SDLK_KP_ENTER:
-                break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:
+            if(!isdown) runconsole(); // on release, so the key's own bind doesn't see it afterwards
+            return true;
 
-            case SDLK_HOME:
-                if(consolebuf[0]) consolepos = 0;
-                break;
+        case SDLK_ESCAPE:
+            if(!isdown) closeconsole();
+            return true;
 
-            case SDLK_END:
-                consolepos = -1;
-                break;
-
-            case SDLK_DELETE:
+        case SDLK_UP:
+            if(!isdown) return true;
+            if(histpos >= history.length())
             {
-                int len = (int)strlen(consolebuf);
-                if(consolepos<0) break;
-                int end = consolepos+1;
-                if(SDL_GetModState()&SKIP_KEYS) end = skipword(&consolebuf[consolepos]) - consolebuf;
-                memmove(&consolebuf[consolepos], &consolebuf[end], len + 1 - end);
-                resetcomplete();
-                if(consolepos>=len-1) consolepos = -1;
-                break;
+                histpos = history.length();
+                if(histpos <= 0) return true;
+                DELETEP(historydraft);
+                (historydraft = new hline)->save();
             }
-
-            case SDLK_BACKSPACE:
+            if(histpos > 0)
             {
-                int len = (int)strlen(consolebuf), i = consolepos>=0 ? consolepos : len;
-                if(i<1) break;
-                int start = i-1;
-                if(SDL_GetModState()&SKIP_KEYS) start = skipwordrev(consolebuf, i) - consolebuf;
-                memmove(&consolebuf[start], &consolebuf[i], len - i + 1);
-                resetcomplete();
-                if(consolepos>0) consolepos = start;
-                else if(!consolepos && len<=1) consolepos = -1;
-                break;
+                if(mods&SKIP_KEYS) histpos = 0;
+                else --histpos;
+                history[histpos]->restore();
             }
+            return true;
 
-            case SDLK_LEFT:
-                if(SDL_GetModState()&SKIP_KEYS) consolepos = skipwordrev(consolebuf, consolepos) - consolebuf;
-                else if(consolepos>0) consolepos--;
-                else if(consolepos<0) consolepos = (int)strlen(consolebuf)-1;
-                break;
-
-            case SDLK_RIGHT:
-                if(consolepos>=0)
-                {
-                    if(SDL_GetModState()&SKIP_KEYS) consolepos = skipword(&consolebuf[consolepos]) - consolebuf;
-                    else ++consolepos;
-                    if(consolepos>=(int)strlen(consolebuf)) consolepos = -1;
-                }
-                break;
-
-            case SDLK_UP:
-                if(histpos > history.length()) histpos = history.length();
-                if(histpos > 0)
-                {
-                    if(SDL_GetModState()&SKIP_KEYS) histpos = 0;
-                    else --histpos;
-                    history[histpos]->restore();
-                }
-                break;
-
-            case SDLK_DOWN:
-                if(histpos + 1 < history.length())
-                {
-                    if(SDL_GetModState()&SKIP_KEYS) histpos = history.length()-1;
-                    else ++histpos;
-                    history[histpos]->restore();
-                }
-                break;
-
-            case SDLK_TAB:
-                complete(consolebuf, SDL_GetModState()&KMOD_SHIFT);
-                if(consolepos>=0 && consolepos>=(int)strlen(consolebuf)) consolepos = -1;
-                break;
-
-            case SDLK_v:
-                if(SDL_GetModState()&MOD_KEYS)
-                {
-                    char *pastebuf = pastetext();
-                    if(pastebuf)
-                    {
-                        consoleinput(pastebuf, strlen(pastebuf));
-                        delete[] pastebuf;
-                    }
-                }
-                break;
-        }
-    }
-    else
-    {
-        if(code==SDLK_RETURN || code==SDLK_KP_ENTER)
-        {
-            hline *h = NULL;
-            if(consolebuf[0])
-            {
-                if(history.empty() || history.last()->shouldsave())
-                {
-                    if(maxhistory && history.length() >= maxhistory)
-                    {
-                        loopi(history.length()-maxhistory+1) delete history[i];
-                        history.remove(0, history.length()-maxhistory+1);
-                    }
-                    history.add(h = new hline)->save();
-                }
-                else h = history.last();
+        case SDLK_DOWN:
+            if(!isdown || histpos >= history.length()) return true;
+            if(histpos + 1 < history.length() && !(mods&SKIP_KEYS)) history[++histpos]->restore();
+            else
+            {   // back to the line being typed before stepping into the history
+                histpos = history.length();
+                if(historydraft) historydraft->restore();
+                DELETEP(historydraft);
             }
-            histpos = history.length();
+            return true;
 
-            if(consolestay) inputconsole(NULL);
-            else closeconsole();
-
-            if(h) h->run();
-        }
-        else if(code==SDLK_ESCAPE || code < 0)
-        {
-            histpos = history.length();
-            closeconsole();
-        }
+        case SDLK_TAB:
+            if(isdown) completeline((mods&MOD_SHIFTS) != 0);
+            return true;
     }
 
+    UI::consolekey(code, isdown);
     return true;
 }
 
@@ -849,7 +833,7 @@ void processtextinput(const char *str, int len)
 #define keyintercept(name,body) \
 { \
     static bool key##name = false; \
-    if(SDL_GetModState()&MOD_ALTS && isdown) \
+    if(getmodstate()&MOD_ALTS && isdown) \
     { \
         if(!key##name) \
         { \
@@ -883,12 +867,6 @@ void processkey(int code, bool isdown)
             keyintercept(iconify, SDL_MinimizeWindow(screen));
             break;
 #endif
-        case SDLK_CAPSLOCK:
-            if(!isdown) capslockon = capslocked();
-            break;
-        case SDLK_NUMLOCKCLEAR:
-            if(!isdown) numlockon = numlocked();
-            break;
         default: break;
     }
     keym *haskey = keyms.access(code);
@@ -1008,11 +986,6 @@ void resetcomplete()
 
 void addcomplete(char *command, int type, char *dir, char *ext)
 {
-    if(identflags&IDF_MAP)
-    {
-        conoutf(colourred, "Cannot override complete %s", command);
-        return;
-    }
     if(!dir[0])
     {
         filesval **hasfiles = filecompletions.access(command);
@@ -1052,6 +1025,14 @@ void addfilecomplete(char *command, char *dir, char *ext)
 void addlistcomplete(char *command, char *list)
 {
     addcomplete(command, FILES_LIST, list, NULL);
+    // a Variant variable completes the same on its Alternate name
+    ident *id = idents.access(command);
+    if(id && id->flags&IDF_VARIANT) if(ident *alt = variantsibling(id))
+    {
+        string altname;
+        copystring(altname, alt->name);
+        addcomplete(altname, FILES_LIST, list, NULL);
+    }
 }
 
 void addplayercomplete(char *command, int *remove)
@@ -1073,18 +1054,10 @@ void complete(char *str, bool reverse)
 
     if(completeescaped[0]) copystring(s, completeescaped, BIGSTRLEN);
 
-    const char chrlist[7] = { ';', '(', ')', '[', ']', '\"', '$', };
     bool variable = false;
-    loopi(7)
-    {
-        char *semi = strrchr(start, chrlist[i]);
-        if(semi)
-        {
-            start = semi+1;
-            if(chrlist[i] == '$') variable = true;
-        }
-    }
-    while(*start == ' ') start++;
+    int offset = consolecommandstart(start, strlen(start), variable);
+    if(offset < 0) return;
+    start += offset;
     if(!start[0]) return;
     if(start-s != completeoffset || !completesize)
     {
@@ -1111,7 +1084,7 @@ void complete(char *str, bool reverse)
             );
         }
     }
-    const char *nextcomplete = NULL;
+    const char *nextcomplete = NULL; // with nothing completed yet, either direction may take any match
     int prefixlen = start-s;
     if(f) // complete using filenames
     {
@@ -1121,7 +1094,7 @@ void complete(char *str, bool reverse)
         loopv(f->files)
         {
             if(strncmp(f->files[i], &start[commandsize], completesize-commandsize)==0 &&
-                strcmp(f->files[i], lastcomplete)*(reverse ? -1 : 1) > 0 && (!nextcomplete || strcmp(f->files[i], nextcomplete)*(reverse ? -1 : 1) < 0))
+                (!lastcomplete[0] || strcmp(f->files[i], lastcomplete)*(reverse ? -1 : 1) > 0) && (!nextcomplete || strcmp(f->files[i], nextcomplete)*(reverse ? -1 : 1) < 0))
                     nextcomplete = f->files[i];
         }
     }
@@ -1135,7 +1108,7 @@ void complete(char *str, bool reverse)
     {
         enumerate(idents, ident, id,
             if((variable ? id.type == ID_VAR || id.type == ID_SVAR || id.type == ID_FVAR || id.type == ID_ALIAS: id.flags&IDF_COMPLETE) && strncmp(id.name, start, completesize)==0 &&
-                strcmp(id.name, lastcomplete)*(reverse ? -1 : 1) > 0 && (!nextcomplete || strcmp(id.name, nextcomplete)*(reverse ? -1 : 1) < 0))
+                (!lastcomplete[0] || strcmp(id.name, lastcomplete)*(reverse ? -1 : 1) > 0) && (!nextcomplete || strcmp(id.name, nextcomplete)*(reverse ? -1 : 1) < 0))
                     nextcomplete = id.name;
         );
     }
@@ -1152,46 +1125,14 @@ void complete(char *str, bool reverse)
     }
 }
 
-bool capslockon = false, numlockon = false;
-#if !defined(WIN32) && !defined(__APPLE__)
-#include <X11/XKBlib.h>
-#endif
 bool capslocked()
 {
-    #ifdef WIN32
-    if(GetKeyState(VK_CAPITAL)) return true;
-    #elif defined(__APPLE__)
-    if(SDL_GetModState()&KMOD_CAPS) return true;
-    #else
-    Display *d = XOpenDisplay((char*)0);
-    if(d)
-    {
-        uint n = 0;
-        XkbGetIndicatorState(d, XkbUseCoreKbd, &n);
-        XCloseDisplay(d);
-        return (n&0x01)!=0;
-    }
-    #endif
-    return false;
+    return (SDL_GetModState() & KMOD_CAPS) != 0;
 }
-ICOMMANDV(0, getcapslock, capslockon ? 1 : 0);
+ICOMMANDV(0, getcapslock, capslocked() ? 1 : 0);
 
 bool numlocked()
 {
-    #ifdef WIN32
-    if(GetKeyState(VK_NUMLOCK)) return true;
-    #elif defined(__APPLE__)
-    if(SDL_GetModState()&KMOD_NUM) return true;
-    #else
-    Display *d = XOpenDisplay((char*)0);
-    if(d)
-    {
-        uint n = 0;
-        XkbGetIndicatorState(d, XkbUseCoreKbd, &n);
-        XCloseDisplay(d);
-        return (n&0x02)!=0;
-    }
-    #endif
-    return false;
+    return (SDL_GetModState() & KMOD_NUM) != 0;
 }
-ICOMMANDV(0, getnumlock, numlockon ? 1 : 0);
+ICOMMANDV(0, getnumlock, numlocked() ? 1 : 0);

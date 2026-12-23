@@ -7,17 +7,7 @@ namespace physics
     FVAR(IDF_MAP, wallz, 0, 0.2f, 1);
     FVAR(IDF_MAP, stepspeed, 1e-4f, 1.f, 1000);
 
-    #define MPVVARS(type) \
-        FVAR(IDF_MAP, deathplane##type, 0, 0, 1);
-    MPVVARS();
-    MPVVARS(alt);
-
-    #define GETMPV(name, type) \
-        type get##name() \
-        { \
-            if(checkmapvariant(MPV_ALTERNATE)) return name##alt; \
-            return name; \
-        }
+    MPVDECL(FVAR, IDF_MAP, deathplane, 0, 0, 1);
     GETMPV(deathplane, float);
 
     VAR(IDF_PERSIST, showphyslayers, 0, 1, 1);
@@ -46,25 +36,38 @@ namespace physics
     VAR(IDF_PERSIST, grabstyle, 0, 2, 2); // 0 = up=up down=down, 1 = up=down down=up, 2 = up=up, down=up
     VAR(IDF_PERSIST, grabplayerstyle, 0, 3, 3); // 0 = up=up down=down, 1 = up=down down=up, 2 = up=up, down=up, 3 = directly toward player
 
+    // the operator scales of each liquid don't vary by Map variant
+    #define GETMATIDXSCALE(name, var) \
+        float get##name##var(int mat) \
+        { \
+            switch(mat&MATF_INDEX) \
+            { \
+                default: case 0: return name##var; \
+                case 1: return name##2##var; \
+                case 2: return name##3##var; \
+                case 3: return name##4##var; \
+            } \
+        }
+
     #define GETLIQUIDVARS(name) \
         GETMATIDXVAR(name, buoyancy, float) \
-        GETMATIDXVAR(name, buoyancyscale, float) \
+        GETMATIDXSCALE(name, buoyancyscale) \
         GETMATIDXVAR(name, falldist, float) \
         GETMATIDXVAR(name, fallspeed, float) \
         GETMATIDXVAR(name, fallpush, float) \
         GETMATIDXVAR(name, speed, float) \
-        GETMATIDXVAR(name, speedscale, float) \
+        GETMATIDXSCALE(name, speedscale) \
         GETMATIDXVAR(name, coast, float) \
-        GETMATIDXVAR(name, coastscale, float) \
+        GETMATIDXSCALE(name, coastscale) \
         GETMATIDXVAR(name, boost, float) \
-        GETMATIDXVAR(name, boostscale, float) \
+        GETMATIDXSCALE(name, boostscale) \
         GETMATIDXVAR(name, submerge, float) \
-        GETMATIDXVAR(name, submergescale, float)
+        GETMATIDXSCALE(name, submergescale)
 
     GETLIQUIDVARS(water)
     GETLIQUIDVARS(lava)
-    GETMATIDXVAR(water, extinguish, float) \
-    GETMATIDXVAR(water, extinguishscale, float)
+    GETMATIDXVAR(water, extinguish, float)
+    GETMATIDXSCALE(water, extinguishscale)
 
     int physsteps = 0, lastphysframe = 0, lastmove = 0, lastdirmove = 0, laststrafe = 0, lastdirstrafe = 0, lastcrouch = 0, lastwalk = 0;
 
@@ -167,8 +170,8 @@ namespace physics
         return false;
     }
 
-    bool isghost(gameent *d, gameent *e, bool proj)
-    { // d is target, e is from
+    bool isghost(gameent *d, gameent *e, bool proj, bool team)
+    { // d is target, e is from, with team leaving out the team rules
         if(!e || (!proj && d == e)) return false;
         if(!(A(d->actortype, abilities)&(1<<A_A_DAMAGE))) return true;
         if(d->actortype < A_ENEMY && e->actortype < A_ENEMY && m_ghost(game::gamemode, game::mutators)) return true;
@@ -181,7 +184,7 @@ namespace physics
             default: if(!(A(e->actortype, collide)&(1<<A_C_ENEMIES))) return true; break;
         }
 
-        if(m_team(game::gamemode, game::mutators) && d->team == e->team && (proj || A(e->actortype, teamdamage)&(1<<A_T_GHOST)))
+        if(team && m_team(game::gamemode, game::mutators) && d->team == e->team && (proj || A(e->actortype, teamdamage)&(1<<A_T_GHOST)))
         {
             switch(d->actortype)
             {
@@ -192,6 +195,11 @@ namespace physics
         }
 
         return false;
+    }
+
+    bool douses(gameent *d, gameent *e, int weap, int flags)
+    { // a shot from e that passes through team mate d only by the team rules still puts out what it removes on them, and does nothing else to them
+        return e && d != e && isghost(d, e, true) && !isghost(d, e, true, false) && d->undoes(lastmillis, weap, flags);
     }
 
     bool issolid(physent *d, physent *e, bool esc, bool impact, bool reverse)
@@ -783,11 +791,12 @@ namespace physics
         vec old(d->o), obstacle(0, 0, 0);
         d->o.add(dir);
 
-        bool collided = false, slidecollide = false;
+        bool collided = false, slidecollide = false, byplayer = false;
         if(gameent::is(d))
         {
             if(collide(d, dir))
             {
+                byplayer = collideplayer != NULL;
                 obstacle = collidewall;
                 /* check to see if there is an obstacle that would prevent this one from being used as a floor */
                 if(((collidewall.z >= slopez && dir.z < 0) || (collidewall.z <= -slopez && dir.z > 0)) && (dir.x || dir.y) && collide(d, vec(dir.x, dir.y, 0)))
@@ -843,6 +852,7 @@ namespace physics
         {
             slideagainst(d, dir, slide ? obstacle : floor, found, slidecollide);
             d->blocked = true;
+            if(gameent::is(d) && !(collided && byplayer)) ((gameent *)d)->blockedworld = true;
         }
 
         if(found) landing(d, dir, floor, collided);
@@ -1242,6 +1252,18 @@ namespace physics
         return lookupvslot(lookupcube(ivec(o)).texture[O_TOP], false).coastscale;
     }
 
+    float coastscale(physent *d)
+    {
+        float scale = d->coastscale;
+        if(gameent::is(d)) scale *= A(((gameent *)d)->actortype, coastscale);
+        return scale;
+    }
+
+    float coastfactor(float coast, float exponent)
+    {
+        return coast > 0 ? pow(max(1.0f - 1.0f / coast, 0.0f), exponent) : 1.0f; // zero coast disables drag
+    }
+
     void modifyvelocity(physent *d, bool local, int millis)
     {
         vec m(0, 0, 0);
@@ -1309,9 +1331,9 @@ namespace physics
             float c = onfloor ? (slide ? PHYS(slidecoast) : PHYS(floorcoast)) * coastscale(d->feetpos(-1)) : (slide ? PHYS(slidecoast) : PHYS(aircoast));
             coast = inliquid ? liquidmerge(d, c, LIQUIDPHYS(coast, d->inmaterial)) : c;
         }
-        coast *= d->coastscale;
+        coast *= coastscale(d);
 
-        d->vel.lerp(m, d->vel, pow(max(1.0f - 1.0f / coast, 0.0f), millis / 20.0f));
+        d->vel.lerp(m, d->vel, coastfactor(coast, millis / 20.0f));
 
         bool floorchk = d->floor.z > 0 && d->floor.z < floorz;
         if(floating || (onfloor && !floorchk)) d->resetphys(false);
@@ -1324,10 +1346,10 @@ namespace physics
 
             if(inliquid || d->physstate >= PHYS_SLOPE || sticktospecial(d))
             {
-                float scoast = (inliquid ? liquidmerge(d, PHYS(aircoast), LIQUIDPHYS(coast, d->inmaterial)) : PHYS(floorcoast) * coastscale(d->feetpos(-1))) * d->coastscale,
+                float scoast = (inliquid ? liquidmerge(d, PHYS(aircoast), LIQUIDPHYS(coast, d->inmaterial)) : PHYS(floorcoast) * coastscale(d->feetpos(-1))) * coastscale(d),
                         floordiff = floorz-slopez, c = inliquid || floordiff == 0 ? 1.0f : clamp((d->floor.z-slopez)/floordiff, 0.0f, 1.0f);
 
-                d->falling.mul(pow(max(1.0f - c / scoast, 0.0f), millis / 20.0f));
+                if(scoast > 0) d->falling.mul(pow(max(1.0f - c / scoast, 0.0f), millis / 20.0f));
             }
         }
     }
@@ -1420,9 +1442,9 @@ namespace physics
 
         float coast = (collided ? (
                 isliquid(matid&MATF_VOLUME) ? PHYS(aircoast) - ((PHYS(aircoast) - LIQUIDPHYS(coast, matid)) * submerged) : PHYS(floorcoast) * coastscale(vec(pos).subz(radius + 1))
-              ) : PHYS(aircoast)) * d->coastscale;
+              ) : PHYS(aircoast)) * coastscale(d);
 
-        dpos.mul(pow(max(1.0f - 1.0f/coast, 0.0f), millis/20.0f));
+        dpos.mul(coastfactor(coast, millis/20.0f));
     }
 
     // main physics routine, moves an actor for a time step
@@ -1435,6 +1457,7 @@ namespace physics
         float secs = millis/1000.f;
 
         d->blocked = false;
+        if(gameent::is(d)) ((gameent *)d)->blockedworld = false;
         if(!floating) updatematerial(d, d->center(), d->feetpos(), local); // no material in editing, camera updates itself
         modifyvelocity(d, local, millis);
 
@@ -1463,6 +1486,7 @@ namespace physics
 
                     if(timeinair >= PHYSMILLIS)
                     {
+                        game::joltland(e, -prevel.z);
                         if(mag >= 20)
                         {
                             float gain = min(mag*1.25f, 1.f);
@@ -1478,7 +1502,7 @@ namespace physics
                 if(e->impulseready(IM_T_ALL, false, false) && e->impulseready(IM_T_ALL, false, true))
                 {
                     if(e->impulse[IM_TYPE] == IM_T_WALLRUN) checkvault(e);
-                    e->clearimpulse((1<<IM_TYPE), IM_T_ALL);
+                    e->clearimpulse((1<<IM_TYPE), 0); // keep the impulse times so waits can count from them
                 }
             }
         }

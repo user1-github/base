@@ -10,6 +10,7 @@ ALCint al_sample_rate = ALC_INVALID;
 const char *al_errfunc = NULL, *al_errfile = NULL;
 uint al_errline = 0;
 static int mapsoundmillis;
+static bool mapsoundsynced = false;
 
 LPALGENAUXILIARYEFFECTSLOTS    alGenAuxiliaryEffectSlots    = NULL;
 LPALDELETEAUXILIARYEFFECTSLOTS alDeleteAuxiliaryEffectSlots = NULL;
@@ -55,6 +56,7 @@ vector<soundsource> soundsources;
 SDL_Thread *music_thread = NULL;
 SDL_mutex *music_mutex = NULL;
 musicstream *music = NULL;
+vector<soundstream *> soundstreams; // only touched with the music mutex held
 
 vector<Sharedptr<soundenv>> soundenvs;
 vector<soundenvzone> envzones;
@@ -71,6 +73,12 @@ FVAR(IDF_PERSIST,  musicduckfactor,  0.0f,  0.33f, 1.0f);
 FVAR(IDF_PERSIST,  soundduckfactor,  0.0f,  0.67f, 1.0f);
 FVAR(IDF_PERSIST,  soundduckattack,  0.0f, 0.005f, 1.0f);
 FVAR(IDF_PERSIST,  soundduckrelease, 0.0f, 0.001f, 1.0f);
+
+// music in a match gives way to the loudest map sound heard that asks for it, down to silence at that sound's full volume
+static float musicyieldpeak = 0;
+FVAR(IDF_READONLY, musicyieldstate, 0.0f,   0.0f, 1.0f);
+FVAR(IDF_PERSIST,  musicyield,      0.0f,   1.0f, 1.0f); // how far it gives way, 0 = never
+FVAR(IDF_PERSIST,  musicyieldspeed, 0.0f, 0.002f, 1.0f);
 
 static Sharedptr<soundenv> soundenvfroment(entity *ent)
 {
@@ -403,10 +411,34 @@ void initmapsound()
 {
     buildenvzones();
     mapsoundmillis = lastmillis;
+    mapsoundsynced = false;
+}
+
+// looping map sounds play from the match clock so every player hears the same part, or from the map load when it isn't running
+static int mapsoundclock()
+{
+    int sync = game::gettimesync();
+    return sync > 0 ? sync : lastmillis - mapsoundmillis;
+}
+
+// when the match clock starts they move to its position once, or those there from the start never match those who join later
+static void syncmapsounds()
+{
+    bool synced = game::gettimesync() > 0;
+    if(synced && !mapsoundsynced) loopv(soundsources)
+    {
+        soundsource &s = soundsources[i];
+        if(s.valid() && s.flags&SND_MAP && s.flags&SND_LOOP) s.resync();
+    }
+    mapsoundsynced = synced;
 }
 
 SVARF(IDF_INIT, sounddevice, "", initwarning("sound configuration", INIT_RESET, CHANGE_SOUND));
 VARF(IDF_INIT, soundmaxsources, 1, 200, 1000, initwarning("sound configuration", INIT_RESET, CHANGE_SOUND));
+VAR(IDF_PERSIST, soundmaxstreams, 1, 4, 16); // streamed sounds read at once, the loudest first
+FVAR(IDF_PERSIST, soundstreamswap, 1, 1.25f, 100); // how much louder a streamed sound must be to take a playing one's place
+FVAR(IDF_PERSIST, soundmapfloor, 0, 0.02f, 0.5f); // map sounds fade to nothing where their distance falloff reaches this, 0 = they carry on forever
+VARF(IDF_INIT, soundlimiter, 0, 1, 1, initwarning("sound configuration", INIT_RESET, CHANGE_SOUND)); // keeps a loud mix from clipping
 
 #define SOUNDVOL(oldname, newname, def) \
     FVAR(IDF_PERSIST, sound##newname##vol, 0, def, 1.0f); \
@@ -418,7 +450,25 @@ VARF(IDF_INIT, soundmaxsources, 1, 200, 1000, initwarning("sound configuration",
 
 SOUNDVOL(master, master, 1.0f);
 SOUNDVOL(sound, effect, 1.0f);
-SOUNDVOL(music, music, 0.3f);
+SOUNDVOL(musicmenu, musicmenu, 0.75f);
+SOUNDVOL(musicprogress, musicprogress, 0.5f);
+SOUNDVOL(musicintermission, musicintermission, 0.5f);
+SOUNDVOL(musicgame, musicgame, 0.25f);
+SOUNDVOL(musicedit, musicedit, 0.25f);
+
+int musiccontext = MUSIC_MENU; // set by the game as it changes
+
+float soundmusicvolume()
+{
+    switch(musiccontext)
+    {
+        case MUSIC_PROGRESS: return soundmusicprogressvol;
+        case MUSIC_INTERMISSION: return soundmusicintermissionvol;
+        case MUSIC_GAME: return soundmusicgamevol;
+        case MUSIC_EDIT: return soundmusiceditvol;
+        case MUSIC_MENU: default: return soundmusicmenuvol;
+    }
+}
 
 int musicfademillis = 0, muiscfadetime = 0;
 bool musicstopping = false, musicfadeout = false;
@@ -547,13 +597,14 @@ int musicloop(void *data)
     {
         SDL_LockMutex(music_mutex);
 
-        if(!music_thread || SDL_GetThreadID(music_thread) != SDL_ThreadID() || !music)
+        if(!music_thread || SDL_GetThreadID(music_thread) != SDL_ThreadID() || (!music && soundstreams.empty()))
         {
             SDL_UnlockMutex(music_mutex);
             break;
         }
 
         if(music && music->update() != AL_NO_ERROR) musicstopping = true;
+        loopv(soundstreams) soundstreams[i]->update();
 
         SDL_UnlockMutex(music_mutex);
         SDL_Delay(10);
@@ -562,10 +613,180 @@ int musicloop(void *data)
     return 0;
 }
 
+// movies render the sound themselves through a loopback device, a frame's worth at a time, rather than playing it
+int soundloopback = 0; // the rate to open the loopback device at instead of the real device, 0 = off
+bool soundcapturing = false;
+static LPALCRENDERSAMPLESSOFT alcRenderSamplesSOFT_ = NULL;
+
+bool soundcapture(void *buf, int samples)
+{
+    if(nosound || !soundcapturing || !alcRenderSamplesSOFT_ || samples <= 0) return false;
+
+    // keep the music queued here, as frames can come faster than the music thread wakes up to refill it
+    SDL_LockMutex(music_mutex);
+    if(music && music->update() != AL_NO_ERROR) musicstopping = true;
+    loopv(soundstreams) soundstreams[i]->update();
+    SDL_UnlockMutex(music_mutex);
+
+    alcRenderSamplesSOFT_(snddev, buf, samples);
+    return true;
+}
+
+static ALCdevice *openloopback()
+{
+    if(!alcIsExtensionPresent(NULL, "ALC_SOFT_loopback")) return NULL;
+
+    LPALCLOOPBACKOPENDEVICESOFT alcLoopbackOpenDeviceSOFT_ = (LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(NULL, "alcLoopbackOpenDeviceSOFT");
+    LPALCISRENDERFORMATSUPPORTEDSOFT alcIsRenderFormatSupportedSOFT_ = (LPALCISRENDERFORMATSUPPORTEDSOFT)alcGetProcAddress(NULL, "alcIsRenderFormatSupportedSOFT");
+    alcRenderSamplesSOFT_ = (LPALCRENDERSAMPLESSOFT)alcGetProcAddress(NULL, "alcRenderSamplesSOFT");
+    if(!alcLoopbackOpenDeviceSOFT_ || !alcIsRenderFormatSupportedSOFT_ || !alcRenderSamplesSOFT_) return NULL;
+
+    alGetError();
+    ALCdevice *dev = alcLoopbackOpenDeviceSOFT_(NULL);
+    if(!dev) return NULL;
+    if(!alcIsRenderFormatSupportedSOFT_(dev, soundloopback, ALC_STEREO_SOFT, ALC_SHORT_SOFT))
+    {
+        alcCloseDevice(dev);
+        return NULL;
+    }
+    return dev;
+}
+
+static ALCdevice *opendevice()
+{
+    ALCdevice *dev = NULL;
+    if(*sounddevice)
+    {
+        alGetError();
+        dev = alcOpenDevice(sounddevice);
+        if(!dev) conoutf(colourred, "Sound device initialisation failed: %s (with '%s', retrying default device)", sounderror(), sounddevice);
+    }
+    if(!dev)
+    {
+        alGetError();
+        dev = alcOpenDevice(NULL); // fallback to default device
+    }
+    return dev;
+}
+
+// the loopback device replaces the speakers while recording, so its sound is passed on to the same device the game would use,
+// through a thread context so the music thread stays on the game's context
+#define MONITORBUFS 32
+static ALCdevice *monitordev = NULL;
+static ALCcontext *monitorctx = NULL;
+static ALuint monitorsrc = 0, monitorbufs[MONITORBUFS];
+static int monitorrate = 0, monitorfree = 0, monitorqueued = 0;
+static PFNALCSETTHREADCONTEXTPROC alcSetThreadContext_ = NULL;
+
+// hand back the buffers it has finished with
+static void monitorunqueue()
+{
+    ALint processed = 0;
+    alGetSourcei(monitorsrc, AL_BUFFERS_PROCESSED, &processed);
+    if(processed <= 0) return;
+    alSourceUnqueueBuffers(monitorsrc, processed, &monitorbufs[monitorfree]);
+    loopi(processed)
+    {
+        ALint bytes = 0;
+        alGetBufferi(monitorbufs[monitorfree+i], AL_SIZE, &bytes);
+        monitorqueued -= bytes/4;
+    }
+    monitorfree += processed;
+}
+
+void soundmonitorstop()
+{
+    if(!monitordev) return;
+    if(monitorctx)
+    {
+        alcSetThreadContext_(monitorctx);
+        if(monitorsrc)
+        {
+            alSourceStop(monitorsrc);
+            monitorunqueue();
+            alDeleteSources(1, &monitorsrc);
+            alDeleteBuffers(MONITORBUFS, monitorbufs);
+        }
+        alcSetThreadContext_(NULL);
+        alcDestroyContext(monitorctx);
+    }
+    alcCloseDevice(monitordev);
+    monitordev = NULL;
+    monitorctx = NULL;
+    monitorsrc = 0;
+    monitorrate = monitorfree = monitorqueued = 0;
+}
+
+bool soundmonitorstart(int rate)
+{
+    soundmonitorstop();
+    if(!alcIsExtensionPresent(NULL, "ALC_EXT_thread_local_context")) return false;
+    alcSetThreadContext_ = (PFNALCSETTHREADCONTEXTPROC)alcGetProcAddress(NULL, "alcSetThreadContext");
+    if(!alcSetThreadContext_) return false;
+
+    monitordev = opendevice();
+    if(!monitordev) return false;
+    alGetError();
+    monitorctx = alcCreateContext(monitordev, NULL);
+    if(!monitorctx || !alcSetThreadContext_(monitorctx))
+    {
+        soundmonitorstop();
+        return false;
+    }
+
+    alGetError();
+    alGenSources(1, &monitorsrc);
+    if(alGetError() == AL_NO_ERROR) alGenBuffers(MONITORBUFS, monitorbufs);
+    else monitorsrc = 0;
+    if(!monitorsrc || alGetError() != AL_NO_ERROR)
+    {
+        if(monitorsrc) alDeleteSources(1, &monitorsrc);
+        monitorsrc = 0;
+        alcSetThreadContext_(NULL);
+        soundmonitorstop();
+        return false;
+    }
+    alSourcei(monitorsrc, AL_SOURCE_RELATIVE, AL_TRUE);
+    // the recording is already mixed for stereo, so keep HRTF or surround from mixing it again
+    if(alIsExtensionPresent("AL_SOFT_direct_channels")) alSourcei(monitorsrc, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
+    alcSetThreadContext_(NULL);
+
+    monitorrate = rate;
+    monitorfree = MONITORBUFS;
+    monitorqueued = 0;
+    return true;
+}
+
+// takes 16 bit stereo at the rate it was started with
+void soundmonitor(const void *buf, int samples)
+{
+    if(!monitorsrc || samples <= 0) return;
+    alcSetThreadContext_(monitorctx);
+    monitorunqueue();
+
+    // only keep a quarter second queued, so it doesn't lag behind when recording runs faster than real time
+    ALint offset = 0;
+    alGetSourcei(monitorsrc, AL_SAMPLE_OFFSET, &offset);
+    if(monitorfree > 0 && monitorqueued - offset < monitorrate/4)
+    {
+        ALuint b = monitorbufs[--monitorfree];
+        alBufferData(b, AL_FORMAT_STEREO16, buf, samples*4, monitorrate);
+        alSourceQueueBuffers(monitorsrc, 1, &b);
+        monitorqueued += samples;
+
+        ALint srcstate = AL_STOPPED;
+        alGetSourcei(monitorsrc, AL_SOURCE_STATE, &srcstate);
+        if(srcstate != AL_PLAYING) alSourcePlay(monitorsrc); // starts it, or restarts it after running dry
+    }
+
+    alcSetThreadContext_(NULL);
+}
+
+// the thread runs for as long as there's music or a streamed sound to keep filled
 void musicloopinit()
 {
     SDL_LockMutex(music_mutex);
-    music_thread = SDL_CreateThread(musicloop, "music", NULL);
+    if(!music_thread) music_thread = SDL_CreateThread(musicloop, "music", NULL);
     SDL_UnlockMutex(music_mutex);
 }
 
@@ -573,7 +794,7 @@ void musicloopstop()
 {
     SDL_LockMutex(music_mutex);
 
-    if(music_thread)
+    if(music_thread && !music && soundstreams.empty())
     {
         SDL_DetachThread(music_thread);
         music_thread = NULL;
@@ -588,18 +809,15 @@ void initsound()
     {
         soundvfsetup(); // create virtual io interface
 
-        if(*sounddevice)
+        soundcapturing = false;
+        if(soundloopback)
         {
-            alGetError();
-            snddev = alcOpenDevice(sounddevice);
-            if(!snddev) conoutf(colourred, "Sound device initialisation failed: %s (with '%s', retrying default device)", sounderror(), sounddevice);
+            snddev = openloopback();
+            if(snddev) soundcapturing = true;
+            else conoutf(colourred, "Sound loopback initialisation failed at %dHz, using the sound device instead", soundloopback);
         }
 
-        if(!snddev)
-        {
-            alGetError();
-            snddev = alcOpenDevice(NULL); // fallback to default device
-        }
+        if(!snddev) snddev = opendevice();
 
         if(!snddev)
         {
@@ -608,12 +826,17 @@ void initsound()
         }
 
         alGetError();
-        sndctx = alcCreateContext(snddev, NULL);
+        const ALCint limiter = soundlimiter ? ALC_TRUE : ALC_FALSE;
+        const ALCint deviceattrs[] = { ALC_OUTPUT_LIMITER_SOFT, limiter, 0 };
+        const ALCint loopbackattrs[] = { ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT, ALC_FORMAT_TYPE_SOFT, ALC_SHORT_SOFT,
+            ALC_FREQUENCY, soundloopback, ALC_OUTPUT_LIMITER_SOFT, limiter, 0 };
+        sndctx = alcCreateContext(snddev, soundcapturing ? loopbackattrs : deviceattrs);
         if(!sndctx)
         {
             conoutf(colourred, "Sound context initialisation failed: %s", sounderror());
             alcCloseDevice(snddev);
             snddev = NULL;
+            soundcapturing = false;
             return;
         }
 
@@ -696,10 +919,10 @@ void clearsound()
     envzones.shrink(0);
 }
 
-soundfile *loadsoundfile(const char *name, int mixtype)
+soundfile *loadsoundfile(const char *name, int mixtype, bool streamed = false)
 {
     soundfile *w = new soundfile;
-    if(!w->setup(name, al_ext_float32 ? soundfile::FLOAT : soundfile::SHORT, mixtype))
+    if(!w->setup(name, al_ext_float32 ? soundfile::FLOAT : soundfile::SHORT, mixtype, streamed))
     {
         delete w;
         return NULL;
@@ -774,10 +997,13 @@ bool playmusic(const char *name, bool looping)
 
     SDL_LockMutex(music_mutex);
     string buf;
-    loopi(SOUND_MDRS) loopk(SOUND_EXTS)
+    int passes = redirectpasses();
+    loopj(passes) loopi(SOUND_MDRS) loopk(SOUND_EXTS)
     {
         formatstring(buf, "%s%s%s", musicdirs[i], name, soundexts[k]);
+        int prevpass = startredirectpass(j, passes);
         soundfile *w = loadsoundfile(buf, soundfile::MUSIC);
+        endredirectpass(prevpass);
         if(!w) continue;
 
         music = new musicstream;
@@ -840,13 +1066,13 @@ bool musicinfo(char *title, char *artist, char *album, size_t len)
     return result;
 }
 
-SVAR(0, musictheme, "sounds/music/theme");
-SVAR(0, musicprogress, "sounds/music/progress");
-SVAR(0, musicintermission, "sounds/egmusic/antumbra");
+SVAR(IDF_PERSIST, musictheme, "sounds/music/wearetheglitch");
+SVAR(IDF_PERSIST, musicprogress, "sounds/music/progress");
+SVAR(IDF_PERSIST, musicintermission, "sounds/egmusic/antumbra");
 
 bool canplaymusic()
 {
-    return !nosound && soundmastervol && soundmusicvol && canmusic;
+    return !nosound && soundmastervol && soundmusicvolume() > 0 && canmusic;
 }
 
 void smartmusic(int type, bool init)
@@ -897,7 +1123,7 @@ void smartmusic(int type, bool init)
 }
 ICOMMAND(0, smartmusic, "i", (int *a), smartmusic(*a));
 
-static soundsample *loadsoundsample(const char *name)
+static soundsample *loadsoundsample(const char *name, bool streamed = false)
 {
     soundsample *sample = NULL;
     if(!(sample = soundsamples.access(name)))
@@ -908,14 +1134,26 @@ static soundsample *loadsoundsample(const char *name)
         sample->reset();
     }
 
-    if(sample->valid()) return sample;
+    if(sample->valid(streamed)) return sample;
 
     string buf;
-    loopi(SOUND_FDRS) loopk(SOUND_EXTS)
+    int passes = redirectpasses();
+    loopj(passes) loopi(SOUND_FDRS) loopk(SOUND_EXTS)
     {
         formatstring(buf, "%s%s%s", sounddirs[i], sample->name, soundexts[k]);
-        soundfile *w = loadsoundfile(buf, al_soft_spatialize ? soundfile::SPATIAL : soundfile::MONO);
+        int prevpass = startredirectpass(j, passes);
+        soundfile *w = loadsoundfile(buf, al_soft_spatialize ? soundfile::SPATIAL : soundfile::MONO, streamed);
+        endredirectpass(prevpass);
         if(!w) continue;
+        if(streamed)
+        { // only note where it is and how long it runs, each source playing it opens the file for itself
+            DELETEA(sample->file);
+            sample->file = newstring(buf);
+            sample->filepass = j;
+            sample->time = w->time();
+            delete w;
+            return sample;
+        }
         SOUNDCHECK(sample->setup(w), {
             delete w;
             return sample;
@@ -939,10 +1177,50 @@ static void loadsamples(soundslot &slot)
         copystring(sam, slot.name);
         if(i) concatstring(sam, intstr(i + 1));
 
-        sample = loadsoundsample(sam);
+        sample = loadsoundsample(sam, slot.streamed);
         slot.samples.add(sample);
 
-        if(!sample || !sample->valid()) conoutf(colourred, "Failed to load sample: %s (%s)", sam, sample ? "Invalid sample" : "Not found");
+        if(!sample) filemissing(sam);
+        if(!sample || !sample->valid(slot.streamed)) conoutf(colourred, "Failed to load sample: %s (%s)", sam, sample ? "Invalid sample" : "Not found");
+    }
+}
+
+// the name a sound that's gone is saved as instead, found the way it's loaded from each folder with each extension,
+// without the replacement's extension; each of its variants has to be there under the new name too
+bool portsound(const char *name, bool music, int variants, string &out)
+{
+    const char *const *dirs = music ? musicdirs : sounddirs;
+    int numdirs = music ? SOUND_MDRS : SOUND_FDRS;
+    redirectprobed found;
+    if(redirectprobe(name, dirs, numdirs, soundexts, SOUND_EXTS, found) != REDIRECT_REPLACED) return false;
+    copystring(out, found.replacement);
+    loopi(SOUND_EXTS) if(soundexts[i][0])
+    {
+        int len = strlen(out) - strlen(soundexts[i]);
+        if(len > 0 && !strcmp(&out[len], soundexts[i])) { out[len] = '\0'; break; }
+    }
+    for(int i = 2; i <= variants; i++)
+    {
+        defformatstring(variant, "%s%d", out, i);
+        if(redirectprobe(variant, dirs, numdirs, soundexts, SOUND_EXTS, found) != REDIRECT_PRESENT)
+        {
+            scriptconoutf(colouryellow, "Sound %s is redirected to %s, which has no variant %d", name, out, i);
+            return false;
+        }
+    }
+    return true;
+}
+
+void portmapsounds()
+{
+    loopv(mapsounds)
+    {
+        soundslot &slot = mapsounds[i];
+        string name;
+        if(!slot.name || !portsound(slot.name, false, slot.variants, name)) continue;
+        conoutf(colourwhite, "Ported map sound %s to %s", slot.name, name);
+        DELETEA(slot.name);
+        slot.name = newstring(name);
     }
 }
 
@@ -960,7 +1238,7 @@ soundslot &addsoundslot(const char *id, int &index, vector<soundslot> &soundset)
 }
 
 template<class SetType>
-int addsound(const char *id, const char *name, float gain, float pitch, float rolloff, float refdist, float maxdist, int variants, SetType &soundset)
+int addsound(const char *id, const char *name, float gain, float pitch, float rolloff, float refdist, float maxdist, int variants, SetType &soundset, bool streamed = false)
 {
     if(nosound || !strcmp(name, "<none>")) return -1;
 
@@ -975,6 +1253,7 @@ int addsound(const char *id, const char *name, float gain, float pitch, float ro
     slot.refdist = refdist >= 0 ? refdist : -1.f;
     slot.maxdist = maxdist >= 0 ? maxdist : -1.f;
     slot.variants = clamp(variants, 1, 32); // keep things sane please
+    slot.streamed = streamed;
 
     loadsamples(slot);
 
@@ -996,43 +1275,163 @@ ICOMMAND(0, registersound, "ssissi", (char *id, char *name, int *vol, char *maxr
     intret(addsoundcompat(id, name, *vol, *maxrad ? parseint(maxrad) : -1, *minrad ? parseint(minrad) : -1, *variants, gamesounds))
 );
 
-ICOMMAND(0, mapsound, "sgggggi", (char *name, float *gain, float *pitch, float *rolloff, float *refdist, float *maxdist, int *variants),
+ICOMMAND(IDF_SAFE, mapsound, "sgggggii", (char *name, float *gain, float *pitch, float *rolloff, float *refdist, float *maxdist, int *variants, int *streamed),
     if(maploading && hdr.version <= 51)
     {
         intret(addsoundcompat(NULL, name, *gain, *pitch, *rolloff, int(*refdist), mapsounds));
         return;
     }
-    intret(addsound(NULL, name, *gain, *pitch, *rolloff, *refdist, *maxdist, *variants, mapsounds));
+    intret(addsound(NULL, name, *gain, *pitch, *rolloff, *refdist, *maxdist, *variants, mapsounds, *streamed != 0));
 );
 
-ICOMMAND(0, mapsound, "sissi", (char *name, int *vol, char *maxrad, char *minrad, int *variants),
-    intret(addsoundcompat(NULL, name, *vol, *maxrad ? parseint(maxrad) : -1, *minrad ? parseint(minrad) : -1, *variants, mapsounds))
-);
-
-void clearmapsounds()
+static void clearmapsoundslots()
 {
     loopv(soundsources) if(soundsources[i].flags&SND_MAP) soundsources[i].clear();
     mapsounds.shrink(0);
 }
+
+void clearmapsounds()
+{
+    intret(0);
+    if(noslotedit() || !entslotfree(ET_SOUND, "map sound slot")) return;
+    clearmapsoundslots();
+    intret(1);
+}
 COMMAND(0, clearmapsounds, "");
+
+// what loadmapsounds keeps of a slot it replaces
+struct mapsoundold
+{
+    char *name;
+    int variants;
+    float gain, pitch, rolloff, refdist, maxdist;
+    bool streamed;
+};
+
+// a map's config saves a slot's settings through floatstr, which needn't read back as exactly the float hand-written text gives
+#define MAPSOUNDPARAMEPS 1e-3f
+static inline bool mapsoundparamsame(float a, float b) { return fabs(a - b) <= MAPSOUNDPARAMEPS*max(1.f, max(fabs(a), fabs(b))); }
+
+static bool mapsoundsame(const soundslot &a, const mapsoundold &b)
+{
+    return a.variants == b.variants && a.streamed == b.streamed && mapsoundparamsame(a.gain, b.gain) && mapsoundparamsame(a.pitch, b.pitch) &&
+        mapsoundparamsame(a.rolloff, b.rolloff) && mapsoundparamsame(a.refdist, b.refdist) && mapsoundparamsame(a.maxdist, b.maxdist);
+}
+
+// replaces the map sound slots with those a file adds, everything on a slot moving to the new slot for its file, preferring one with the same settings
+// over the first with that file; a slot in use whose file the new list lacks is kept after them, so nothing changes what it plays
+void loadmapsounds(char *file)
+{
+    if(noslotedit()) return;
+    vector<entslotuse> use;
+    findentslotuse(ET_SOUND, use);
+    vector<mapsoundold> old;
+    loopv(mapsounds)
+    {
+        const soundslot &slot = mapsounds[i];
+        mapsoundold &o = old.add();
+        o.name = newstring(slot.name ? slot.name : "");
+        o.variants = slot.variants;
+        o.gain = slot.gain;
+        o.pitch = slot.pitch;
+        o.rolloff = slot.rolloff;
+        o.refdist = slot.refdist;
+        o.maxdist = slot.maxdist;
+        o.streamed = slot.streamed;
+    }
+    clearmapsoundslots();
+    execfile(file);
+
+    static vector<int> remap;
+    remap.setsize(0);
+    int kept = 0;
+    loopv(old)
+    {
+        int slot = -1;
+        loopvj(mapsounds)
+        {
+            if(!mapsounds[j].name || strcmp(mapsounds[j].name, old[i].name)) continue;
+            if(slot < 0) slot = j;
+            if(mapsoundsame(mapsounds[j], old[i]))
+            {
+                slot = j;
+                break;
+            }
+        }
+        if(slot < 0 && use.inrange(i) && use[i].used())
+        {
+            const mapsoundold &o = old[i];
+            slot = addsound(NULL, o.name, o.gain, o.pitch, o.rolloff, o.refdist, o.maxdist, o.variants, mapsounds, o.streamed);
+            kept++;
+        }
+        remap.add(slot);
+        DELETEA(old[i].name);
+    }
+    remapentslots(ET_SOUND, remap);
+    if(kept) conoutf(colourwhite, "Kept %d map sound slot%s in use that %s doesn't have", kept, kept == 1 ? "" : "s", file);
+}
+COMMAND(0, loadmapsounds, "s");
 
 void remmapsound(int *index)
 {
-    if(!mapsounds.inrange(*index)) return;
+    intret(0);
+    if(!mapsounds.inrange(*index) || noslotedit() || !entslotfree(ET_SOUND, "map sound slot", *index)) return;
 
     loopv(soundsources) if(soundsources[i].flags&SND_MAP) soundsources[i].clear();
+    static vector<int> remap;
+    remap.setsize(0);
+    loopv(mapsounds) remap.add(i == *index ? -1 : (i > *index ? i-1 : i));
     mapsounds.remove(*index);
-
-    // Correct entities
-    vector<extentity *> &ents = entities::getents();
-    loopv(ents)
-    {
-        extentity &e = *ents[i];
-        if(e.flags&EF_VIRTUAL) continue; // skip virtual entities
-        if(e.type == ET_SOUND && e.attrs[0] && e.attrs[0] >= *index) e.attrs[0]--;
-    }
+    remapentslots(ET_SOUND, remap);
+    intret(1);
 }
 COMMAND(0, remmapsound, "i");
+
+// removes the map sound slots from to to that nothing refers to, all of them without a range
+void mapsoundcull(int *from, int *to, int *numargs)
+{
+    if(noslotedit()) return;
+    static vector<int> remap;
+    int held = 0, removed = cullentslots(ET_SOUND, *numargs > 0 ? *from : 0, *numargs > 1 ? *to : -1, remap, held);
+    if(removed)
+    {
+        loopv(soundsources) if(soundsources[i].flags&SND_MAP) soundsources[i].clear();
+        loopvrev(mapsounds) if(remap[i] < 0) mapsounds.remove(i);
+        remapentslots(ET_SOUND, remap);
+    }
+    cullentslotsmsg("map sound slot", removed, held);
+}
+COMMAND(0, mapsoundcull, "iiN");
+
+// a sample's whole buffer is only worth keeping while a slot that isn't streamed plays it
+static bool samplewhole(soundsample *sample)
+{
+    loopv(mapsounds) if(!mapsounds[i].streamed && mapsounds[i].samples.find(sample) >= 0) return true;
+    loopv(gamesounds) if(!gamesounds[i].streamed && gamesounds[i].samples.find(sample) >= 0) return true;
+    return !previewslot.streamed && previewslot.samples.find(sample) >= 0;
+}
+
+void mapsoundstream(int *index, int *streamed, int *numargs)
+{
+    if(!mapsounds.inrange(*index)) return;
+    soundslot &slot = mapsounds[*index];
+    if(*numargs < 2)
+    {
+        intret(slot.streamed ? 1 : 0);
+        return;
+    }
+    if(slot.streamed == (*streamed != 0)) return;
+
+    loopv(soundsources) if(soundsources[i].flags&SND_MAP) soundsources[i].clear();
+    vector<soundsample *> old;
+    loopv(slot.samples) old.add(slot.samples[i]);
+    slot.streamed = *streamed != 0;
+    slot.samples.shrink(0);
+    loadsamples(slot);
+    loopv(old) if(old[i] && !samplewhole(old[i])) old[i]->cleanup();
+}
+COMMAND(0, mapsoundstream, "iiN");
+
 
 static inline bool sourcecmp(const soundsource *x, const soundsource *y) // sort with most likely to be culled first!
 {
@@ -1113,6 +1512,8 @@ void updatesounds()
 
     sortenvzones();
     panenvzones();
+    syncmapsounds();
+    musicyieldpeak = 0;
 
     loopv(soundsources) if(soundsources[i].valid())
     {
@@ -1143,7 +1544,7 @@ void updatesounds()
             soundslot *slot = &soundset[n];
             int variant = slot->variants > 1 ? rnd(slot->variants) : 0;
             soundsample *sample = slot->samples.inrange(variant) ? slot->samples[variant] : slot->samples[0];
-            if(!sample || !sample->valid()) continue;
+            if(!sample || !sample->valid(slot->streamed)) continue;
 
             s.slot = slot;
             s.slotnum = n;
@@ -1153,19 +1554,21 @@ void updatesounds()
         if(!s.active()) s.clear();
     }
 
+    musicyieldstate = lerpstep(musicyieldstate, clamp(musicyieldpeak, 0.f, 1.f), musicyieldspeed * curtime);
+
     SDL_LockMutex(music_mutex);
     bool hasmusic = music != NULL;
     bool musicvalid = music && music->valid();
     SDL_UnlockMutex(music_mutex);
 
-    if(!musicvalid || (hasmusic && (musicstopping || nosound || !soundmastervol || !soundmusicvol || !playingmusic())))
+    if(!musicvalid || (hasmusic && (musicstopping || nosound || !soundmastervol || soundmusicvolume() <= 0 || !playingmusic())))
         stopmusic();
 
     game::updatemusic();
 
-    dynent *d = game::focusedent();
+    vec vel = game::listenervel();
     ALfloat orient[6] = { camdir.x, camdir.y, camdir.z, -camup.x, -camup.y, -camup.z },
-            position[3] = { camera1->o.x, camera1->o.y, camera1->o.z }, velocity[3] = { d->vel.x, d->vel.y, d->vel.z };
+            position[3] = { camera1->o.x, camera1->o.y, camera1->o.z }, velocity[3] = { vel.x, vel.y, vel.z };
     alListenerf(AL_GAIN, soundmastervol);
     alListenerfv(AL_ORIENTATION, (ALfloat *) &orient);
     alListenerfv(AL_POSITION, (ALfloat *) &position);
@@ -1173,6 +1576,74 @@ void updatesounds()
     if(al_ext_efx) alListenerf(AL_METERS_PER_UNIT, 0.125f); // 8 units = 1 meter
 
     alcProcessContext(sndctx);
+}
+
+// how much of a sound's gain is left at a distance, as OpenAL's clamped inverse distance model works it out
+static float soundatten(float dist, float rolloff, float refdist, float maxdist)
+{
+    if(refdist <= 0) return 1.f;
+    float d = max(dist, refdist);
+    if(maxdist >= refdist) d = min(d, maxdist);
+    float denom = refdist + rolloff * (d - refdist);
+    return denom > 0 ? refdist / denom : 1.f;
+}
+
+// a map sound's falloff taken down to nothing at the floor, as its distance model alone only ever gets quieter
+static float soundfloored(float atten)
+{
+    return max(atten - soundmapfloor, 0.f) / (1.f - soundmapfloor);
+}
+
+float soundsource::loudness()
+{
+    float atten = 1.f;
+    if(!(flags&(SND_NOATTEN|SND_NODIST))) atten = soundatten(camera1->o.dist(pos), finalrolloff, finalrefdist, maxdist >= 0 ? maxdist : slot->maxdist);
+    return atten * gain * slot->gain;
+}
+
+// how much of its full volume a sound is heard at, for music to give way by: its distance falloff taken from full at refdist
+// to nothing at maxdist where it has one, less what walls and sound environment zones take off it
+float soundsource::yield()
+{
+    float level = fade;
+    if(occluded && soundoccluded < 1.0f) level *= soundoccluded;
+    if(flags&(SND_NOATTEN|SND_NODIST)) return level;
+
+    float limit = maxdist >= 0 ? maxdist : slot->maxdist, atten = soundatten(camera1->o.dist(pos), finalrolloff, finalrefdist, limit),
+          low = flags&SND_MAP ? soundmapfloor : 0.f;
+    if(limit > finalrefdist) low = max(low, soundatten(limit, finalrolloff, finalrefdist, limit));
+    if(low < 1.f) atten = max(atten - low, 0.f) / (1.f - low);
+    return level * atten;
+}
+
+// streamed sounds each hold a decoder and an open file, so only the loudest few play and the rest stay silent until there's room
+static bool streamroom(soundslot *slot, const vec &pos, int flags, float gain, float rolloff, float refdist, float maxdist, int *hook)
+{
+    soundsource *quietest = NULL;
+    float quiet = 0;
+    int count = 0;
+    loopv(soundsources)
+    {
+        soundsource &s = soundsources[i];
+        if(!s.stream || !s.valid() || (hook && *hook == i)) continue;
+        float loud = s.loudness();
+        if(!quietest || loud < quiet) { quietest = &s; quiet = loud; }
+        count++;
+    }
+
+    float loud = (gain > 0 ? clamp(gain, 0.f, 100.f) : 1.f) * slot->gain;
+    if(!(flags&(SND_NOATTEN|SND_NODIST)))
+    {
+        float atten = soundatten(camera1->o.dist(pos), rolloff >= 0 ? rolloff : (slot->rolloff >= 0 ? slot->rolloff : 1.f),
+            refdist >= 0 ? refdist : (slot->refdist >= 0 ? slot->refdist : soundrefdist), maxdist >= 0 ? maxdist : slot->maxdist);
+        if(flags&SND_MAP && flags&SND_LOOP && atten <= soundmapfloor * SOUNDFLOORSTART) return false; // too far off to be heard
+        loud *= atten;
+    }
+    if(count < soundmaxstreams) return true;
+    if(loud <= quiet * soundstreamswap) return false;
+
+    quietest->clear();
+    return true;
 }
 
 bool soundready(int n, float gain, int flags)
@@ -1209,7 +1680,8 @@ int emitsound(int n, vec *pos, physent *d, int *hook, int flags, float gain, flo
 
         int variant = slot->variants > 1 ? rnd(slot->variants) : 0;
         soundsample *sample = slot->samples.inrange(variant) ? slot->samples[variant] : slot->samples[0];
-        if(!sample || !sample->valid()) return -1;
+        if(!sample || !sample->valid(slot->streamed)) return -1;
+        if(slot->streamed && !streamroom(slot, *pos, flags, gain, rolloff, refdist, maxdist, hook)) return -1;
 
         int index = soundindex(slot, n, *pos, flags, hook);
         if(index < 0) return -1;
@@ -1354,6 +1826,7 @@ void resetsound()
         sndctx = NULL;
         snddev = NULL;
         nosound = true;
+        soundcapturing = false;
     }
     initsound();
     if(nosound)
@@ -1379,7 +1852,7 @@ void resetsound()
 
 COMMAND(0, resetsound, "");
 
-bool soundfile::setup(const char *name, int t, int m)
+bool soundfile::setup(const char *name, int t, int m, bool streamed)
 {
     viofile = openfile(name, "rb");
     if(!viofile)
@@ -1449,7 +1922,7 @@ bool soundfile::setup(const char *name, int t, int m)
         return false;
     }
 
-    return mixtype == soundfile::MUSIC ? setupmus() : setupsnd();
+    return mixtype == soundfile::MUSIC || streamed ? setupmus() : setupsnd();
 }
 
 bool soundfile::setupmus()
@@ -1464,7 +1937,18 @@ bool soundfile::setupmus()
             break;
         default: return false;
     }
+    if(mixtype == soundfile::MONO && info.channels > 1)
+    { // sources need to be downmixed to mono if soft spatialize extension isn't found
+        downmix = true;
+        format = type == soundfile::FLOAT ? AL_FORMAT_MONO_FLOAT32 : AL_FORMAT_MONO16;
+    }
     return true;
+}
+
+void soundfile::seek(float secs)
+{
+    if(!sndfile || info.frames <= 0) return;
+    sf_seek(sndfile, sf_count_t(max(secs, 0.f) * info.samplerate) % info.frames, SF_SEEK_SET);
 }
 
 bool soundfile::fillmus(bool retry)
@@ -1490,20 +1974,49 @@ bool soundfile::fillmus(bool retry)
         }
         return false;
     }
-    len = (ALsizei)(frames * info.channels) * (ALsizei)size;
+    if(downmix) switch(type)
+    {
+        case soundfile::FLOAT:
+            loopi(frames)
+            {
+                float avg = 0;
+                loopj(info.channels) avg += data_f[i*info.channels + j];
+                data_f[i] = avg/info.channels;
+            }
+            break;
+        case soundfile::SHORT:
+            loopi(frames)
+            {
+                int avg = 0;
+                loopj(info.channels) avg += data_s[i*info.channels + j];
+                data_s[i] = short(avg/info.channels);
+            }
+            break;
+        default: break;
+    }
+    len = (ALsizei)(frames * (downmix ? 1 : info.channels)) * (ALsizei)size;
     return true;
 }
 
 bool soundfile::setupsnd()
 {
+    // a sound held whole is counted in samples, and one longer than this is for streaming, as its header's count could be anything
+    if(info.channels <= 0 || info.frames > SOUND_MAXSAMPLES / info.channels)
+    {
+        conoutf(colourred, "Sound is too long to hold whole (%li frames), stream it instead", long(info.frames));
+        return false;
+    }
+    size_t samples = size_t(info.frames) * size_t(info.channels);
     switch(type)
     {
         case soundfile::FLOAT:
-            data_f = new float[size_t((info.frames * info.channels) * size)];
+            data_f = new (false) float[samples];
+            if(!data_f) return false;
             frames = sf_readf_float(sndfile, data_f, info.frames);
             break;
         case soundfile::SHORT:
-            data_s = new short[size_t((info.frames * info.channels) * size)];
+            data_s = new (false) short[samples];
+            if(!data_s) return false;
             frames = sf_readf_short(sndfile, data_s, info.frames);
             break;
         default: return false;
@@ -1563,6 +2076,7 @@ void soundfile::reset()
     data_s = NULL;
     sndfile = NULL;
     viofile = NULL;
+    downmix = false;
     memset(&info, 0, sizeof (info));
 }
 
@@ -1616,14 +2130,151 @@ void soundsample::cleanup()
 void soundsample::clear()
 {
     DELETEA(name);
+    DELETEA(file);
     cleanup();
     reset();
 }
 
-bool soundsample::valid()
+bool soundsample::valid(bool streamed)
 {
-    if(nosound || !alIsBuffer(buffer)) return false;
-    return true;
+    if(nosound) return false;
+    return streamed ? file != NULL : alIsBuffer(buffer) != AL_FALSE;
+}
+
+ALenum soundstream::setup(ALuint src, soundfile *s, bool looped, float offset)
+{
+    source = src;
+    data = s;
+    looping = looped;
+    ended = false;
+
+    SOUNDERROR();
+    alGenBuffers(MUSICBUFS, buffer);
+    SOUNDERRORTRACK(loopi(MUSICBUFS) buffer[i] = 0; return err);
+
+    if(offset > 0) data->seek(offset);
+    return queue();
+}
+
+// frames queued on the source are counted, so how far playback is into the file can be told from where reading has got to
+void soundstream::track(ALuint bufid, sf_count_t frames)
+{
+    loopi(MUSICBUFS) if(buffer[i] == bufid)
+    {
+        queuedframes += frames - bufframes[i];
+        bufframes[i] = frames;
+        break;
+    }
+}
+
+ALenum soundstream::fill(ALuint bufid)
+{
+    SOUNDERROR();
+    switch(data->type)
+    {
+        case soundfile::SHORT: alBufferData(bufid, data->format, data->data_s, (ALsizei)data->len, data->info.samplerate); break;
+        case soundfile::FLOAT: alBufferData(bufid, data->format, data->data_f, (ALsizei)data->len, data->info.samplerate); break;
+        default: return AL_INVALID_OPERATION;
+    }
+    SOUNDERRORTRACK(return err);
+    return AL_NO_ERROR;
+}
+
+// fills every buffer from where the file is and queues them on a source with nothing queued
+ALenum soundstream::queue()
+{
+    int r = 0;
+    for(; r < MUSICBUFS; r++)
+    {
+        if(!data->fillmus(!looping)) break;
+        SOUNDCHECKTRACK(fill(buffer[r]), , return err);
+        track(buffer[r], data->frames);
+    }
+    if(!r)
+    {
+        ended = true;
+        return AL_NO_ERROR;
+    }
+
+    SOUNDERROR();
+    alSourceQueueBuffers(source, r, buffer);
+    SOUNDERRORTRACK(return err);
+    return AL_NO_ERROR;
+}
+
+// runs on the music thread: refills the buffers the source has played and restarts it if it ran dry waiting for them
+ALenum soundstream::update()
+{
+    if(ended || !data || !alIsSource(source)) return AL_NO_ERROR;
+
+    SOUNDERROR();
+    ALint state, processed, queued;
+    alGetSourcei(source, AL_SOURCE_STATE, &state);
+    if(state == AL_INITIAL) return AL_NO_ERROR; // not started yet
+    alGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
+    SOUNDERRORTRACK(ended = true; return err);
+
+    while(processed-- > 0)
+    {
+        ALuint bufid;
+        alSourceUnqueueBuffers(source, 1, &bufid);
+        SOUNDERRORTRACK(ended = true; return err);
+        track(bufid, 0);
+
+        if(!data->fillmus(!looping)) continue;
+        SOUNDCHECKTRACK(fill(bufid), , { ended = true; return err; });
+        track(bufid, data->frames);
+
+        alSourceQueueBuffers(source, 1, &bufid);
+        SOUNDERRORTRACK(ended = true; return err);
+    }
+
+    alGetSourcei(source, AL_SOURCE_STATE, &state);
+    if(state == AL_STOPPED)
+    {
+        alGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
+        if(queued > 0) alSourcePlay(source);
+        else ended = true;
+        SOUNDERRORTRACK(ended = true; return err);
+    }
+
+    return AL_NO_ERROR;
+}
+
+// restarts the source from another place in the file
+ALenum soundstream::seek(float offset)
+{
+    if(!data || !alIsSource(source)) return AL_INVALID_OPERATION;
+
+    SOUNDERROR();
+    alSourceStop(source);
+    alSourcei(source, AL_BUFFER, 0);
+    SOUNDERRORTRACK(ended = true; return err);
+
+    ended = false;
+    loopi(MUSICBUFS) bufframes[i] = 0;
+    queuedframes = 0;
+    data->seek(offset);
+    SOUNDCHECK(queue(), , { ended = true; return err; });
+    if(!ended) alSourcePlay(source);
+    SOUNDERRORTRACK(ended = true; return err);
+    return AL_NO_ERROR;
+}
+
+void soundstream::clear()
+{
+    loopi(MUSICBUFS) if(buffer[i] && alIsBuffer(buffer[i]))
+    {
+        alDeleteBuffers(1, &buffer[i]);
+        buffer[i] = 0;
+    }
+    alGetError();
+    DELETEP(data);
+    source = AL_INVALID;
+    loopi(MUSICBUFS) bufframes[i] = 0;
+    queuedframes = 0;
+    looping = true;
+    ended = false;
 }
 
 void soundslot::reset()
@@ -1634,7 +2285,7 @@ void soundslot::reset()
 
 ALenum soundsource::setup(soundsample *s)
 {
-    if(!s->valid()) return AL_NO_ERROR;
+    if(!s->valid(slot->streamed)) return AL_NO_ERROR;
 
     SOUNDERROR();
     if(alIsSource(source))
@@ -1648,8 +2299,36 @@ ALenum soundsource::setup(soundsample *s)
     finalrolloff = rolloff >= 0 ? rolloff : (slot->rolloff >= 0 ? slot->rolloff : 1.f);
     finalrefdist = refdist >= 0 ? refdist : (slot->refdist >= 0 ? slot->refdist : soundrefdist);
 
-    alSourcei(source, AL_BUFFER, s->buffer);
-    SOUNDERRORTRACK(clear(); return err);
+    length = s->time;
+    if(slot->streamed)
+    {
+        int prevpass = startredirectpass(s->filepass, redirectpasses());
+        soundfile *w = loadsoundfile(s->file, al_soft_spatialize ? soundfile::SPATIAL : soundfile::MONO, true);
+        endredirectpass(prevpass);
+        if(!w)
+        {
+            clear();
+            return AL_INVALID_NAME;
+        }
+
+        SDL_LockMutex(music_mutex);
+        stream = new soundstream;
+        ALenum streamerr = stream->setup(source, w, (flags&SND_LOOP) != 0, flags&SND_MAP && flags&SND_LOOP ? startoffset() : 0.f);
+        if(streamerr == AL_NO_ERROR) soundstreams.add(stream);
+        SDL_UnlockMutex(music_mutex);
+        if(streamerr != AL_NO_ERROR)
+        {
+            al_errfunc = __FUNCTION__; al_errfile = __FILE__; al_errline = __LINE__;
+            clear();
+            return streamerr;
+        }
+        musicloopinit();
+    }
+    else
+    {
+        alSourcei(source, AL_BUFFER, s->buffer);
+        SOUNDERRORTRACK(clear(); return err);
+    }
 
     if(flags&SND_NOPAN && flags&SND_NODIST) flags |= SND_NOATTEN; // superfluous
     if(flags&SND_NOATTEN) flags &= ~(SND_NOPAN|SND_NODIST); // unnecessary
@@ -1703,7 +2382,7 @@ ALenum soundsource::setup(soundsample *s)
         }
     }
 
-    alSourcei(source, AL_LOOPING, flags&SND_LOOP ? AL_TRUE : AL_FALSE);
+    alSourcei(source, AL_LOOPING, flags&SND_LOOP && !stream ? AL_TRUE : AL_FALSE); // a stream loops by reading its file again
     SOUNDERRORTRACK(clear(); return err);
 
     alSourcef(source, AL_ROLLOFF_FACTOR, finalrolloff);
@@ -1719,11 +2398,9 @@ ALenum soundsource::setup(soundsample *s)
         SOUNDERRORTRACK(clear(); return err);
     }
 
-    if(flags&SND_MAP && flags&SND_LOOP)
+    if(flags&SND_MAP && flags&SND_LOOP && !stream)
     {
-        int millis = lastmillis - mapsoundmillis;
-        float finaloffset = fmodf((millis / 1000.0f) + offset, s->time);
-        alSourcef(source, AL_SEC_OFFSET, finaloffset);
+        alSourcef(source, AL_SEC_OFFSET, startoffset());
         SOUNDERRORTRACK(clear(); return err);
     }
 
@@ -1734,6 +2411,26 @@ ALenum soundsource::setup(soundsample *s)
     }
 
     return AL_NO_ERROR;
+}
+
+float soundsource::startoffset()
+{
+    if(length <= 0) return 0;
+    return fmodf((mapsoundclock() / 1000.0f) + offset, length);
+}
+
+void soundsource::resync()
+{
+    if(!valid() || length <= 0) return;
+    if(stream)
+    {
+        SDL_LockMutex(music_mutex);
+        stream->seek(startoffset());
+        SDL_UnlockMutex(music_mutex);
+        return;
+    }
+    alSourcef(source, AL_SEC_OFFSET, startoffset());
+    alGetError();
 }
 
 void soundsource::cleanup()
@@ -1750,6 +2447,10 @@ void soundsource::cleanup()
         cshook = NULL;
     }
 
+    // the music thread feeds a streamed source, so it's kept out until both the source and its stream are gone
+    bool streamed = stream != NULL;
+    if(streamed) SDL_LockMutex(music_mutex);
+
     if(valid())
     {
         if(al_ext_efx)
@@ -1765,6 +2466,14 @@ void soundsource::cleanup()
     }
 
     source = AL_INVALID;
+
+    if(streamed)
+    {
+        soundstreams.removeobj(stream);
+        DELETEP(stream);
+        SDL_UnlockMutex(music_mutex);
+        musicloopstop();
+    }
 }
 
 void soundsource::reset(bool dohook)
@@ -1779,7 +2488,7 @@ void soundsource::reset(bool dohook)
     flags = millis = ends = 0;
     rolloff = refdist = maxdist = -1;
     slotnum = lastupdate = -1;
-    offset = 0;
+    offset = length = 0;
     if(dohook)
     {
         if(hook) *hook = -1;
@@ -1869,7 +2578,20 @@ ALenum soundsource::update()
         if(occluded && soundoccluded < 1.0f) curgain *= soundoccluded;
     }
     else occluded = false;
-    
+
+    if(flags&SND_MAP && soundmapfloor > 0 && !(flags&(SND_NOATTEN|SND_NODIST)))
+    {
+        float atten = soundatten(camera1->o.dist(pos), finalrolloff, finalrefdist, maxdist >= 0 ? maxdist : slot->maxdist), floored = soundfloored(atten);
+        if(floored <= 0 && stream && flags&SND_LOOP)
+        { // nothing to hear, so stop reading it and leave its place to another until it's back in earshot
+            clear();
+            return AL_NO_ERROR;
+        }
+        curgain *= atten > 0 ? floored / atten : 0.f;
+    }
+
+    if(flags&SND_YIELD && curgain > 0) musicyieldpeak = max(musicyieldpeak, yield());
+
     alSourcef(source, AL_GAIN, curgain);
     SOUNDERRORTRACK(clear(); return err);
 
@@ -1878,7 +2600,8 @@ ALenum soundsource::update()
     alSourcef(source, AL_PITCH, curpitch);
     SOUNDERRORTRACK(clear(); return err);
 
-    alSourcei(source, AL_LOOPING, flags&SND_LOOP ? AL_TRUE : AL_FALSE);
+    if(stream) stream->looping = (flags&SND_LOOP) != 0;
+    alSourcei(source, AL_LOOPING, flags&SND_LOOP && !stream ? AL_TRUE : AL_FALSE);
     SOUNDERRORTRACK(clear(); return err);
 
     vec rpos = pos;
@@ -1943,6 +2666,7 @@ bool soundsource::valid()
 bool soundsource::active()
 {
     if(!valid()) return false;
+    if(stream) return !stream->ended; // it may run dry for a moment, which the music thread recovers from
     ALint value;
     alGetSourcei(source, AL_SOURCE_STATE, &value);
     if(value != AL_PLAYING && value != AL_PAUSED) return false;
@@ -2015,44 +2739,26 @@ ALenum musicstream::setup(const char *n, soundfile *s, bool looped, int fadems, 
     MUSICTAG(album, SF_STR_ALBUM);
 
     SOUNDERROR();
-    loopi(MUSICBUFS) if(alIsBuffer(buffer[i]))
-    {
-        alDeleteBuffers(1, &buffer[i]);
-        SOUNDERRORTRACK(clear(); return err);
-    }
-    alGenBuffers(MUSICBUFS, buffer);
-    SOUNDERRORTRACK(clear(); return err);
-
     if(alIsSource(source))
     {
         alDeleteSources(1, &source);
-        SOUNDERRORTRACK(clear(); return err);
+        SOUNDERRORTRACK(delete s; clear(); return err);
     }
     alGenSources(1, &source);
-    SOUNDERRORTRACK(clear(); return err);
+    SOUNDERRORTRACK(delete s; clear(); return err);
 
     alSourcei(source, AL_SOURCE_RELATIVE, AL_TRUE);
-    SOUNDERRORTRACK(clear(); return err);
+    SOUNDERRORTRACK(delete s; clear(); return err);
 
     alSourcef(source, AL_ROLLOFF_FACTOR, 0.f);
-    SOUNDERRORTRACK(clear(); return err);
+    SOUNDERRORTRACK(delete s; clear(); return err);
 
     alSource3f(source, AL_POSITION, 0.f, 0.f, 0.f);
-    SOUNDERRORTRACK(clear(); return err);
+    SOUNDERRORTRACK(delete s; clear(); return err);
 
-    data = s;
+    // music is fed the way a streamed sound is, and the stream owns the file from here
+    SOUNDCHECKTRACK(stream.setup(source, s, looped, 0.f), , { clear(); return err; });
 
-    int r = 0;
-    for(; r < MUSICBUFS; r++)
-    {
-        if(!data->fillmus()) break;
-        SOUNDCHECKTRACK(fill(buffer[r]), , return err);
-    }
-
-    alSourceQueueBuffers(source, r, buffer);
-    SOUNDERRORTRACK(clear(); return err);
-
-    looping = looped;
     fadeout = false;
     fademillis = fadems;
     fadetime = fadet;
@@ -2062,33 +2768,19 @@ ALenum musicstream::setup(const char *n, soundfile *s, bool looped, int fadems, 
     return AL_NO_ERROR;
 }
 
-ALenum musicstream::fill(ALint bufid)
-{
-    SOUNDERROR();
-    switch(data->type)
-    {
-        case soundfile::SHORT: alBufferData(bufid, data->format, data->data_s, (ALsizei)data->len, data->info.samplerate); break;
-        case soundfile::FLOAT: alBufferData(bufid, data->format, data->data_f, (ALsizei)data->len, data->info.samplerate); break;
-        default: return AL_INVALID_OPERATION;
-    }
-    SOUNDERRORTRACK(clear(); return err);
-    return AL_NO_ERROR;
-}
-
 void musicstream::cleanup()
 {
-    if(valid())
+    if(alIsSource(source))
     {
         alSourceStop(source);
         alDeleteSources(1, &source);
-        alDeleteBuffers(MUSICBUFS, buffer);
     }
+    stream.clear();
 
     if(name) delete[] name;
     if(artist) delete[] artist;
     if(title) delete[] title;
     if(album) delete[] album;
-    if(data) delete data;
 
     source = AL_INVALID;
 }
@@ -2097,10 +2789,7 @@ void musicstream::reset()
 {
     name = artist = title = album = NULL;
     source = AL_INVALID;
-    loopi(MUSICBUFS) buffer[i] = 0;
-    data = NULL;
     gain = 1;
-    looping = true;
     fadeout = false;
     fademillis = fadetime = 0;
 }
@@ -2119,7 +2808,8 @@ bool musicstream::updategain()
         return false;
     }
 
-    gain = soundmusicvol * lerp(1.0f, musicduckfactor, soundduckstate);
+    gain = soundmusicvolume() * lerp(1.0f, musicduckfactor, soundduckstate);
+    if(musiccontext == MUSIC_GAME || musiccontext == MUSIC_EDIT) gain *= 1.0f - musicyield * musicyieldstate;
 
     if(fademillis)
     {
@@ -2152,39 +2842,17 @@ ALenum musicstream::update()
 
     if(!updategain()) return -1; // not an error code, but an error
 
+    SOUNDCHECKTRACK(stream.update(), , { clear(); return err; });
+
     SOUNDERROR();
-    ALint processed;
-    alGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
-    SOUNDERRORTRACK(clear(); return err);
-
-    while(processed > 0)
-    {
-        ALuint bufid;
-        alSourceUnqueueBuffers(source, 1, &bufid);
-        SOUNDERRORTRACK(clear(); return err);
-        processed--;
-
-        if(!data->fillmus(!looping)) continue;
-        SOUNDCHECKTRACK(fill(bufid), , return err);
-
-        alSourceQueueBuffers(source, 1, &bufid);
-        SOUNDERRORTRACK(clear(); return err);
-    }
     alSourcef(source, AL_GAIN, gain);
     SOUNDERRORTRACK(clear(); return err);
 
-    if(!playing())
-    {
-        ALint queued;
-
-        alGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
+    if(stream.ended) clear(); // the track is over
+    else if(!playing())
+    { // the stream leaves starting a source to whoever owns it
+        alSourcePlay(source);
         SOUNDERRORTRACK(clear(); return err);
-        if(queued)
-        {
-            alSourcePlay(source);
-            SOUNDERRORTRACK(clear(); return err);
-        }
-        else clear();
     }
 
     return AL_NO_ERROR;
@@ -2192,8 +2860,7 @@ ALenum musicstream::update()
 
 bool musicstream::valid()
 {
-    if(nosound || !alIsSource(source)) return false;
-    loopi(MUSICBUFS) if(!alIsBuffer(buffer[i])) return false;
+    if(nosound || !alIsSource(source) || !stream.data) return false;
     return true;
 }
 
@@ -2250,6 +2917,43 @@ ALenum musicstream::push(const char *n, soundfile *s)
     return AL_NO_ERROR;
 }
 
+// how far into the track playback is, in millis: what has been read from the file, less what is queued but not played yet
+int musicstream::millis()
+{
+    soundfile *data = stream.data;
+    if(!playing() || !data || !data->sndfile || data->info.samplerate <= 0) return -1;
+    ALint offset = 0;
+    alGetSourcei(source, AL_SAMPLE_OFFSET, &offset);
+    if(alGetError() != AL_NO_ERROR) return -1;
+    sf_count_t pos = sf_seek(data->sndfile, 0, SF_SEEK_CUR);
+    if(pos < 0) return -1;
+    pos += offset - stream.queuedframes;
+    if(data->info.frames > 0)
+    {
+        pos %= data->info.frames;
+        if(pos < 0) pos += data->info.frames;
+    }
+    return int(pos*1000/data->info.samplerate);
+}
+
+// how long the track is, in millis, or -1 if that isn't known
+int musicstream::length()
+{
+    soundfile *data = stream.data;
+    if(!data || !data->sndfile || data->info.samplerate <= 0 || data->info.frames <= 0) return -1;
+    return int(data->info.frames*1000/data->info.samplerate);
+}
+
+int musicmillis(const char *name)
+{
+    int result = -1;
+    SDL_LockMutex(music_mutex);
+    if(music && music->name && (!name || !*name || !strcmp(music->name, name))) result = music->millis();
+    SDL_UnlockMutex(music_mutex);
+    return result;
+}
+ICOMMAND(0, musicmillis, "s", (char *s), intret(musicmillis(s)));
+
 ICOMMAND(0, mapsoundinfo, "i", (int *index), {
     if(*index < 0) intret(mapsounds.length());
     else if(*index < mapsounds.length()) result(mapsounds[*index].name);
@@ -2261,7 +2965,7 @@ void getsounds(bool mapsnd, int idx, int prop)
     if(idx < 0) intret(soundset.length());
     else if(soundset.inrange(idx))
     {
-        if(prop < 0) intret(7);
+        if(prop < 0) intret(8);
         else switch(prop)
         {
             case 0: result(soundset[idx].name); break;
@@ -2271,6 +2975,7 @@ void getsounds(bool mapsnd, int idx, int prop)
             case 4: floatret(soundset[idx].refdist); break;
             case 5: floatret(soundset[idx].maxdist); break;
             case 6: intret(soundset[idx].variants); break;
+            case 7: intret(soundset[idx].streamed ? 1 : 0); break;
             default: break;
         }
     }
@@ -2283,7 +2988,7 @@ void getcursounds(int idx, int prop, int buf)
     else if(soundsources.inrange(idx))
     {
         soundsource &s = soundsources[idx];
-        if(prop < 0) intret(21);
+        if(prop < 0) intret(22);
         else switch(prop)
         {
             case 0: intret(s.index); break;
@@ -2316,6 +3021,7 @@ void getcursounds(int idx, int prop, int buf)
             case 18: intret(s.active() ? 1 : 0); break;
             case 19: intret(client::getcn(s.owner)); break;
             case 20: intret(s.owner == camera1 ? 1 : 0); break;
+            case 21: intret(s.stream ? 1 : 0); break;
             default: break;
         }
     }
@@ -2326,7 +3032,7 @@ void getmusics(int prop)
 {
     if(prop < 0)
     {
-        intret(9);
+        intret(10);
         return;
     }
     SDL_LockMutex(music_mutex);
@@ -2336,11 +3042,12 @@ void getmusics(int prop)
         case 1: result(music->artist); break;
         case 2: result(music->title); break;
         case 3: result(music->album); break;
-        case 4: intret(music->looping ? 1 : 0); break;
+        case 4: intret(music->stream.looping ? 1 : 0); break;
         case 5: floatret(music->gain); break;
         case 6: intret(music->valid() ? 1 : 0); break;
         case 7: intret(music->active() ? 1 : 0); break;
         case 8: intret(music->playing() ? 1 : 0); break;
+        case 9: intret(music->length()); break;
         default: break;
     }
     SDL_UnlockMutex(music_mutex);
@@ -2384,7 +3091,7 @@ static void defsoundenv(const char *name, uint *code, bool noinit)
 
     newsoundenv->updatezoneparams(index);
 }
-ICOMMAND(0, defsoundenv, "seiN", (char *name, uint *code, int *noinit, int *numargs),
+ICOMMAND(IDF_SAFE, defsoundenv, "seiN", (char *name, uint *code, int *noinit, int *numargs),
     defsoundenv(name, code, *numargs > 2 && *noinit));
 
 static void dupsoundenv(const char *name, const char *srcname)
@@ -2400,13 +3107,52 @@ static void dupsoundenv(const char *name, const char *srcname)
     packprops(props, srcenv.get()->props, SOUNDENV_PROPS);
     unpackprops(props, newenv.get()->props, SOUNDENV_PROPS);
 }
-ICOMMAND(0, dupsoundenv, "ss", (char *name, char *srcname), dupsoundenv(name, srcname));
+ICOMMAND(IDF_SAFE, dupsoundenv, "ss", (char *name, char *srcname), dupsoundenv(name, srcname));
 
-ICOMMAND(0, remsoundenv, "s", (char *name),
+// zones hold the environment their entity named, so they look again once entities follow their environment to a new place
+static void remapsoundenvs(const vector<int> &remap)
 {
+    remapentslots(ET_SOUNDENV, remap);
+    loopv(envzones) if(envzones[i].ent) envzones[i].refreshfroment();
+}
+
+static void remsoundenv(char *name)
+{
+    intret(0);
     int index = findsoundenv(name);
-    if(index >= 0) soundenvs.remove(index);
-});
+    if(index < 0 || noslotedit() || !entslotfree(ET_SOUNDENV, "sound environment", index)) return;
+    static vector<int> remap;
+    remap.setsize(0);
+    loopv(soundenvs) remap.add(i == index ? -1 : (i > index ? i-1 : i));
+    soundenvs.remove(index);
+    remapsoundenvs(remap);
+    intret(1);
+}
+COMMAND(0, remsoundenv, "s");
+
+static void clearsoundenvs()
+{
+    intret(0);
+    if(noslotedit() || !entslotfree(ET_SOUNDENV, "sound environment")) return;
+    soundenvs.shrink(0);
+    intret(1);
+}
+COMMAND(0, clearsoundenvs, "");
+
+// removes the sound environments from to to that nothing uses, all of them without a range
+static void soundenvcull(int *from, int *to, int *numargs)
+{
+    if(noslotedit()) return;
+    static vector<int> remap;
+    int held = 0, removed = cullentslots(ET_SOUNDENV, *numargs > 0 ? *from : 0, *numargs > 1 ? *to : -1, remap, held);
+    if(removed)
+    {
+        loopvrev(soundenvs) if(remap[i] < 0) soundenvs.remove(i);
+        remapsoundenvs(remap);
+    }
+    cullentslotsmsg("sound environment", removed, held);
+}
+COMMAND(0, soundenvcull, "iiN");
 
 ICOMMAND(0, renamesoundenv, "ss", (char *oldname, char *newname),
 {
@@ -2444,9 +3190,9 @@ static void setsoundenvprop(const char *name, const T &val)
     p->set(val);
 }
 
-ICOMMAND(0, soundenvpropi, "si", (char *name, int *ival),
+ICOMMAND(IDF_SAFE, soundenvpropi, "si", (char *name, int *ival),
     setsoundenvprop(name, *ival));
-ICOMMAND(0, soundenvpropf, "sf", (char *name, float *fval),
+ICOMMAND(IDF_SAFE, soundenvpropf, "sf", (char *name, float *fval),
     setsoundenvprop(name, *fval));
 
 ICOMMAND(0, getsoundenvprop, "ss", (char *envname, char *propname),

@@ -380,9 +380,10 @@ struct skelmodel : animmodel
         void render(const animstate *as, skin &s, vbocacheentry &vc)
         {
             if(!Shader::lastshader) return;
-            glDrawRangeElements_(GL_TRIANGLES, minvert, maxvert, elen, GL_UNSIGNED_SHORT, &((skelmeshgroup *)group)->edata[eoffset]);
+            if(instancecount > 1) glDrawElementsInstanced_(GL_TRIANGLES, elen, GL_UNSIGNED_SHORT, &((skelmeshgroup *)group)->edata[eoffset], instancecount);
+            else glDrawRangeElements_(GL_TRIANGLES, minvert, maxvert, elen, GL_UNSIGNED_SHORT, &((skelmeshgroup *)group)->edata[eoffset]);
             glde++;
-            xtravertsva += numverts;
+            xtravertsva += numverts*instancecount;
         }
     };
 
@@ -1197,6 +1198,8 @@ struct skelmodel : animmodel
             return skel->findtag(name);
         }
 
+        const char *tagname(int i) { return skel->tags.inrange(i) ? skel->tags[i].name : NULL; }
+
         void *animkey() { return skel; }
         int totalframes() const { return max(skel->numframes, 1); }
 
@@ -1478,6 +1481,8 @@ struct skelmodel : animmodel
 
             skel->calctags(p, &sc);
         }
+
+        bool instanceable() const { return !skel->numframes; }
 
         void preload(part *p)
         {

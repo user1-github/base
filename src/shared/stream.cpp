@@ -422,6 +422,27 @@ char *path(char *s, bool simple)
     return s;
 }
 
+// a path as saved to share between platforms: every separator path() would make PATHDIV is written as /
+char *savepath(const char *s)
+{
+    static string tmp;
+    copystring(tmp, s);
+    for(char *curpart = tmp; curpart;)
+    {
+        char *endpart = strchr(curpart, '&');
+        if(curpart[0] == '<')
+        {
+            char *file = NULL; // the last > in this part, where path() starts
+            for(char *t = curpart; *t && t != endpart; t++) if(*t == '>') file = t;
+            if(!file) break; // as path() leaves the rest alone
+            curpart = file + 1;
+        }
+        for(char *t = curpart; *t && t != endpart; t++) if(*t == '\\') *t = '/';
+        curpart = endpart ? endpart + 1 : NULL;
+    }
+    return tmp;
+}
+
 char *copypath(const char *s, bool simple)
 {
     static string tmp;
@@ -527,12 +548,315 @@ void addpackagedir(const char *dir, int flags)
     conoutf(colourwhite, "Added package: %s", pdir.name);
 }
 
-const char *findfile(const char *filename, const char *mode)
+// a redirect stands in for a removed file once it can't be found anywhere, see src/doc/engine-systems.md
+VAR(0, fileredirectverbose, 0, 1, 1);
+VAR(0, fileredirectmissing, 0, 0, 1); // logs content that's missing with no redirect, to find what needs one
+
+struct redirectdef
 {
-    static string s;
+    char *removed, *replacement;
+    int colour; // a slot whose diffuse texture is redirected is tinted by this, 0xFFFFFF is none
+};
+
+struct redirectentry // the result of matching one path against the redirects
+{
+    char *name, *replacement; // replacement is NULL when no redirect matches
+    int colour;
+    bool logged, warned, missing;
+};
+
+struct redirectcaptures
+{
+    const char *start[REDIRECT_CAPTURES];
+    int len[REDIRECT_CAPTURES];
+};
+
+static struct redirectstate
+{
+    vector<redirectdef> defs;
+    hashtable<const char *, int> exact; // the index in defs of each redirect without wildcards, by its removed path
+    vector<int> patterns; // and of each with them, matched in the order they were added
+    hashnameset<redirectentry> cache;
+    int pass = REDIRECT_PASS_ALL; // which a loader probing several names is making, see startredirectpass
+
+    void clearcache()
+    {
+        enumerate(cache, redirectentry, e, { DELETEA(e.name); DELETEA(e.replacement); });
+        cache.clear();
+    }
+
+    void clear()
+    {
+        loopv(defs)
+        {
+            DELETEA(defs[i].removed);
+            DELETEA(defs[i].replacement);
+        }
+        defs.setsize(0);
+        exact.clear();
+        patterns.setsize(0);
+        clearcache();
+    }
+} redirects;
+
+static void redirectkey(const char *name, string &key)
+{
+    copystring(key, name);
+    if(key[0] == '<') return; // composites aren't paths
+    path(key); // as the file is searched for, so a/b/../c.png matches a redirect for a/c.png
+    for(char *s = key; (s = strchr(s, '\\')); *s++ = '/');
+}
+
+// cubepattern's matching, recording what each wildcard took; each * takes as little as it can
+static bool redirectmatch(const char *str, const char *match, const char *end, redirectcaptures &c, int n)
+{
+    for(; match < end; str++, match++)
+    {
+        if(*match == '?')
+        {
+            if(!*str) return false;
+            if(n < REDIRECT_CAPTURES) { c.start[n] = str; c.len[n] = 1; }
+            n++;
+        }
+        else if(*match == '*')
+        {
+            for(const char *s = str;; s++)
+            {
+                if(n < REDIRECT_CAPTURES) { c.start[n] = str; c.len[n] = int(s-str); }
+                if(redirectmatch(s, match+1, end, c, n+1)) return true;
+                if(!*s) return false;
+            }
+        }
+        else if(*str != *match) return false;
+    }
+    return !*str;
+}
+
+static bool redirectpattern(const char *str, const char *pattern, redirectcaptures &c)
+{
+    for(const char *alt = pattern;;)
+    {
+        const char *end = strchr(alt, '|');
+        if(!end) end = alt + strlen(alt);
+        if(redirectmatch(str, alt, end, c, 0)) return true;
+        if(!*end) return false;
+        alt = end + 1;
+    }
+}
+
+static void redirectreplace(const char *replacement, const redirectcaptures &c, string &out)
+{
+    int len = 0;
+    for(const char *r = replacement; *r && len < MAXSTRLEN-1; r++)
+    {
+        if(*r != '$') { out[len++] = *r; continue; }
+        r++; // fileredirect only lets $$ and $1 to $9 through
+        if(*r == '$') { out[len++] = '$'; continue; }
+        int n = *r - '1';
+        for(int i = 0; i < c.len[n] && len < MAXSTRLEN-1; i++) out[len++] = c.start[n][i];
+    }
+    out[len] = '\0';
+}
+
+static redirectentry &redirectlookup(const char *name)
+{
+    string key;
+    redirectkey(name, key);
+    redirectentry *e = redirects.cache.access(key);
+    if(e) return *e;
+
+    redirectentry n;
+    n.name = newstring(key);
+    n.replacement = NULL;
+    n.colour = 0xFFFFFF;
+    n.logged = n.warned = n.missing = false;
+    redirectcaptures c;
+    redirectdef *d = NULL;
+    int *index = redirects.exact.access(key);
+    if(index) d = &redirects.defs[*index];
+    else loopv(redirects.patterns) if(redirectpattern(key, redirects.defs[redirects.patterns[i]].removed, c))
+    {
+        d = &redirects.defs[redirects.patterns[i]];
+        break;
+    }
+    if(d)
+    {
+        string out;
+        redirectreplace(d->replacement, c, out); // an exact path has no captures, but $$ still needs filling
+        n.replacement = newstring(out);
+        n.colour = d->colour;
+    }
+    return redirects.cache.add(n);
+}
+
+static int redirecttint(int colour, int tint) // each redirect followed tints what the one before it gave
+{
+    int out = 0;
+    loopi(3) out |= (((colour>>(i*8))&0xFF) * ((tint>>(i*8))&0xFF) / 0xFF) << (i*8);
+    return out;
+}
+
+bool findredirect(const char *name, string &out, bool (*accept)(const char *replacement, void *data), void *data, int *colour)
+{
+    if(redirects.defs.empty() || redirects.pass == REDIRECT_PASS_NONE) return false;
+    redirectentry &e = redirectlookup(name);
+    const char *cur = e.replacement;
+    if(!cur || !*cur) return false; // an empty replacement drops the file, so there's nothing to read
+    int tint = e.colour;
+    loopi(REDIRECT_DEPTH)
+    {
+        if(!accept || accept(cur, data))
+        {
+            copystring(out, cur);
+            if(colour) *colour = tint;
+            if(!e.logged)
+            {
+                if(fileredirectverbose) conoutf(colourgrey, "Redirected %s to %s", e.name, cur);
+                e.logged = true;
+            }
+            return true;
+        }
+        redirectentry &next = redirectlookup(cur);
+        cur = next.replacement;
+        if(!cur || !*cur) return false;
+        tint = redirecttint(tint, next.colour);
+    }
+    if(!e.warned)
+    {
+        scriptconoutf(colouryellow, "Redirects from %s go round in a loop or more than %d deep", e.name, REDIRECT_DEPTH);
+        e.warned = true;
+    }
+    return false;
+}
+
+int optionalprobe::depth = 0;
+
+// content that couldn't be found anywhere, logged once when fileredirectmissing is on and no redirect matches it
+void filemissing(const char *name)
+{
+    if(!fileredirectmissing || optionalprobe::depth || !name || !*name) return;
+    redirectentry &e = redirectlookup(name);
+    if(e.replacement || e.missing) return;
+    scriptconoutf(colouryellow, "Missing with no redirect: %s", e.name);
+    e.missing = true;
+}
+
+static bool redirectvalid(const char *removed, const char *replacement)
+{
+    int captures = REDIRECT_CAPTURES;
+    for(const char *alt = removed;;) // a placeholder has to be filled whichever alternative matched
+    {
+        int count = 0;
+        const char *s = alt;
+        for(; *s && *s != '|'; s++) if(*s == '*' || *s == '?') count++;
+        captures = min(captures, count);
+        if(!*s) break;
+        alt = s + 1;
+    }
+    for(const char *r = replacement; *r; r++) if(*r == '$')
+    {
+        r++;
+        if(*r == '$') continue;
+        if(*r < '1' || *r > '9')
+        {
+            conoutf(colourred, "Redirect from %s has a $ that isn't $1 to $9 or $$: %s", removed, replacement);
+            return false;
+        }
+        if(*r - '0' > captures)
+        {
+            conoutf(colourred, "Redirect from %s uses $%c, but has only %d wildcards to fill it: %s", removed, *r, captures, replacement);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void fileredirect(const char *removed, const char *replacement, int *colour)
+{
+    int tint = *colour == INT_MIN ? 0xFFFFFF : clamp(*colour, 0, 0xFFFFFF);
+    if(!*removed)
+    {
+        conoutf(colourred, "A redirect needs a removed path");
+        return;
+    }
+    string key;
+    redirectkey(removed, key);
+    if(!redirectvalid(key, replacement)) return;
+    redirects.clearcache();
+    bool pattern = strpbrk(key, "*?|") != NULL;
+    int *index = pattern ? NULL : redirects.exact.access(key);
+    if(pattern) loopv(redirects.patterns) if(!strcmp(redirects.defs[redirects.patterns[i]].removed, key))
+    {
+        index = &redirects.patterns[i];
+        break;
+    }
+    if(index)
+    {
+        redirectdef &d = redirects.defs[*index];
+        DELETEA(d.replacement);
+        d.replacement = newstring(replacement);
+        d.colour = tint;
+        return;
+    }
+    int n = redirects.defs.length();
+    redirectdef &d = redirects.defs.add();
+    d.removed = newstring(key);
+    d.replacement = newstring(replacement);
+    d.colour = tint;
+    if(pattern) redirects.patterns.add(n);
+    else redirects.exact[d.removed] = n;
+}
+COMMAND(0, fileredirect, "ssb");
+
+ICOMMAND(0, fileredirectclear, "", (), redirects.clear());
+
+bool hasredirects() { return !redirects.defs.empty(); }
+
+// a loader that probes several names finds the file itself under any of them before taking a redirect for one, so
+// it makes two passes over them when there are redirects: the first without them, and the second with only them, as
+// the files themselves have already been looked for
+int redirectpasses() { return redirects.defs.empty() ? 1 : 2; }
+// returns the pass it replaces for endredirectpass to restore, so a load inside another's pass leaves it as it was
+int startredirectpass(int pass, int passes)
+{
+    int prev = redirects.pass;
+    redirects.pass = passes < 2 ? REDIRECT_PASS_ALL : (pass ? REDIRECT_PASS_ONLY : REDIRECT_PASS_NONE);
+    return prev;
+}
+void endredirectpass(int prev) { redirects.pass = prev; }
+
+ICOMMAND(0, fileredirectlist, "", (),
+{
+    vector<char> buf;
+    loopv(redirects.defs)
+    {
+        if(i) buf.add(' ');
+        const char *s = escapestring(redirects.defs[i].removed);
+        buf.put(s, strlen(s));
+        buf.add(' ');
+        s = escapestring(redirects.defs[i].replacement);
+        buf.put(s, strlen(s));
+        defformatstring(c, " 0x%.6X", redirects.defs[i].colour);
+        buf.put(c, strlen(c));
+    }
+    buf.add('\0');
+    result(buf.getbuf());
+});
+
+ICOMMAND(0, fileredirectmatch, "s", (char *name), // the replacement one step from name, whether or not it exists
+{
+    const char *r = redirects.defs.empty() ? NULL : redirectlookup(name).replacement;
+    result(r ? r : "");
+});
+
+static bool readmode(const char *mode) { return mode[0]=='r' || mode[0]=='e'; }
+
+// home, then our own packages, then the package dirs, without following redirects; NULL when a read finds nothing
+static const char *searchfile(const char *filename, const char *mode, char *s)
+{
     if(homedir[0])
     {
-        formatstring(s, "%s%s", homedir, filename);
+        nformatstring(s, MAXSTRLEN, "%s%s", homedir, filename);
         path(s);
         if(fileexists(s, mode)) return s;
         if(mode[0]=='w' || mode[0]=='a')
@@ -551,16 +875,106 @@ const char *findfile(const char *filename, const char *mode)
             return s;
         }
     }
-    copystring(s, filename);
+    copystring(s, filename, MAXSTRLEN);
     path(s); // our own packages take priority
     if(mode[0]=='w' || mode[0]=='a' || fileexists(s, mode)) return s;
     loopvrev(packagedirs) if((packagedirs[i].flags & packagedirmask) == packagedirs[i].flags)
     {
-        formatstring(s, "%s%s", packagedirs[i].name, filename);
+        nformatstring(s, MAXSTRLEN, "%s%s", packagedirs[i].name, filename);
         path(s);
         if(fileexists(s, mode)) return s;
     }
-    if(mode[0]=='e') return NULL;
+    return NULL;
+}
+
+struct redirectsearch
+{
+    const char *mode;
+    char *buf;
+};
+
+static bool redirectfound(const char *name, void *data)
+{
+    redirectsearch &r = *(redirectsearch *)data;
+    return searchfile(name, r.mode, r.buf) != NULL;
+}
+
+static bool redirectresolved(const char *name, void *data)
+{
+    return !strncmp(name, "<comp", 5) || redirectfound(name, data);
+}
+
+// whether the redirects from name, followed while each step is gone, end in a drop (an empty replacement)
+static bool redirectdropped(const char *name)
+{
+    if(redirects.pass == REDIRECT_PASS_NONE) return false;
+    const char *cur = redirectlookup(name).replacement;
+    loopi(REDIRECT_DEPTH)
+    {
+        if(!cur) return false;
+        if(!*cur) return true;
+        string buf;
+        if(!strncmp(cur, "<comp", 5) || findzipfile(cur) || searchfile(cur, "r", buf)) return false;
+        cur = redirectlookup(cur).replacement;
+    }
+    return false;
+}
+
+// whether name is there itself, gone with a replacement that is (out and its colour), dropped by a redirect, or gone
+// with nothing for it
+int redirectresolve(const char *name, string &out, int &colour)
+{
+    string buf;
+    colour = 0xFFFFFF;
+    if(findzipfile(name) || searchfile(name, "r", buf)) return REDIRECT_PRESENT;
+    if(redirects.defs.empty()) return REDIRECT_MISSING;
+    redirectsearch r = { "r", buf };
+    if(findredirect(name, out, redirectresolved, &r, &colour)) return REDIRECT_REPLACED;
+    colour = 0xFFFFFF;
+    return redirectdropped(name) ? REDIRECT_DROPPED : REDIRECT_MISSING;
+}
+
+// how a name a loader probes for with each prefix and suffix resolves: present when any probe finds the file itself,
+// replaced with the first probe a redirect fills in (its prefix and suffix, replacement and colour), dropped when a
+// redirect leaves one out and none is filled in, or missing
+int redirectprobe(const char *name, const char *const *prefixes, int numprefixes, const char *const *suffixes, int numsuffixes, redirectprobed &found)
+{
+    string buf, replacement;
+    int colour, result = REDIRECT_MISSING;
+    loopi(numprefixes) loopj(numsuffixes)
+    {
+        formatstring(buf, "%s%s%s", prefixes[i], name, suffixes[j]);
+        switch(redirectresolve(buf, replacement, colour))
+        {
+            case REDIRECT_PRESENT: return REDIRECT_PRESENT;
+            case REDIRECT_REPLACED:
+                if(result == REDIRECT_REPLACED) break;
+                result = REDIRECT_REPLACED;
+                found.prefix = i;
+                found.suffix = j;
+                found.colour = colour;
+                copystring(found.replacement, replacement);
+                break;
+            case REDIRECT_DROPPED:
+                if(result == REDIRECT_MISSING) result = REDIRECT_DROPPED;
+                break;
+        }
+    }
+    return result;
+}
+
+const char *findfile(const char *filename, const char *mode)
+{
+    static string s;
+    bool only = redirects.pass == REDIRECT_PASS_ONLY && readmode(mode);
+    if(!only && searchfile(filename, mode, s)) return s;
+    if(readmode(mode))
+    {
+        string replacement;
+        redirectsearch r = { mode, s };
+        if(findredirect(filename, replacement, redirectfound, &r)) return s;
+    }
+    if(only || mode[0]=='e') return NULL;
     copystring(s, filename);
     path(s);
     return s;
@@ -1312,11 +1726,39 @@ stream *openrawfile(const char *filename, const char *mode)
     return file;
 }
 
-stream *openfile(const char *filename, const char *mode)
+static stream *openunredirected(const char *filename, const char *mode)
 {
     stream *s = openzipfile(filename, mode);
     if(s) return s;
-    return openrawfile(filename, mode);
+    string buf;
+    const char *found = searchfile(filename, mode, buf);
+    if(!found) return NULL;
+    filestream *file = new filestream;
+    if(!file->open(found, mode)) { delete file; return NULL; }
+    return file;
+}
+
+struct redirectopen
+{
+    const char *mode;
+    stream *s;
+};
+
+static bool redirectopened(const char *name, void *data)
+{
+    redirectopen &o = *(redirectopen *)data;
+    o.s = openunredirected(name, o.mode);
+    return o.s != NULL;
+}
+
+stream *openfile(const char *filename, const char *mode)
+{
+    stream *s = redirects.pass == REDIRECT_PASS_ONLY && readmode(mode) ? NULL : openunredirected(filename, mode);
+    if(s || !readmode(mode)) return s;
+    string replacement;
+    redirectopen o = { mode, NULL };
+    findredirect(filename, replacement, redirectopened, &o);
+    return o.s;
 }
 
 stream *opentempfile(const char *name, const char *mode)

@@ -66,8 +66,15 @@ enum
     IDF_INIT = 1<<0, IDF_PERSIST = 1<<1, IDF_READONLY = 1<<2, IDF_REWRITE = 1<<3, IDF_MAP = 1<<4, IDF_COMPLETE = 1<<5,
     IDF_TEXTURE = 1<<6, IDF_CLIENT = 1<<7, IDF_SERVER = 1<<8, IDF_HEX = 1<<9, IDF_UNKNOWN = 1<<10, IDF_ARG = 1<<11,
     IDF_PRELOAD = 1<<12, IDF_GAMEPRELOAD = 1<<13, IDF_GAMEMOD = 1<<14, IDF_NAMECOMPLETE = 1<<15, IDF_EMUVAR = 1<<16,
-    IDF_META = 1<<17, IDF_LOCAL = 1<<18, IDF_NOECHO = 1<<19
+    IDF_META = 1<<17, IDF_LOCAL = 1<<18, IDF_NOECHO = 1<<19, IDF_SAFE = 1<<20, IDF_LIFTED = 1<<21, IDF_VARIANT = 1<<22,
+    IDF_VARIANTALT = 1<<23
 };
+// IDF_SAFE: a command Map script may call, or a variable it may set besides World variables; everything else is denied it
+// Safe commands that are dangerous only with some arguments check those themselves when Map script calls them:
+// showui, pokeui, hideui, toggleui, holdui and pressui only act on the map's own windows
+// IDF_LIFTED: only in identflags, while shipped config the engine runs for a map runs with the Sandbox lifted (LIFTMAP)
+// IDF_VARIANT, IDF_VARIANTALT: the Default and Alternate idents of a Variant variable, declared together by MPVDECL as name and name##alt
+
 
 #define IDF_TX_MASK IDF_META
 
@@ -167,6 +174,7 @@ struct ident
     identfun fun; // ID_VAR, ID_FVAR, ID_SVAR, ID_COMMAND
     char *desc;
     vector<char *> fields;
+    int defsrc = -1, defline = 0; // ID_ALIAS: the file and line its value was set at, while loading a file
 
     ident() {}
     // ID_VAR
@@ -260,6 +268,21 @@ extern void result(const char *s);
 extern void result(const vec &v);
 extern char *conc(tagval *v, int n, bool space, const char *prefix, int prefixlen);
 
+#ifdef CSPERF
+struct csperfstate
+{
+    uint64_t runticks, compileticks;
+    int64_t ops, compiles, cachehit, cachemiss, aliascall, aliascompile, aliasdiscard, forcecode, comcall, callcmd, strlookup, parselist, listelem, listlen, at, conc,
+        lockwalk, floatstr, newstrs, newstrsall, compqueued, compdone, ophist[256];
+    int startframe;
+};
+extern csperfstate csperf;
+#define CSPERFADD(name, n) (csperf.name += (n))
+#else
+#define CSPERFADD(name, n) ((void)0)
+#endif
+#define CSPERFINC(name) CSPERFADD(name, 1)
+
 static inline char *conc(tagval *v, int n, bool space)
 {
     return conc(v, n, space, NULL, 0);
@@ -275,19 +298,105 @@ static inline int parseint(const char *s)
     return int(strtoul(s, NULL, 0));
 }
 
+// a plain decimal of up to 15 digits is an exact integer over an exact power of ten, and dividing those gives the nearest
+// double just as strtod does; anything else (signs other than '-', spaces, exponents, hex, inf and nan) goes to strtod
+static inline bool parsedecimal(const char *s, double &val)
+{
+    static const double powers[16] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15 };
+    const char *p = s;
+    if(*p == '-') p++;
+    ullong mant = 0;
+    int digits = 0, decimals = 0;
+    for(; *p >= '0' && *p <= '9'; p++, digits++) mant = mant*10 + (*p - '0');
+    if(*p == '.') for(p++; *p >= '0' && *p <= '9'; p++, digits++, decimals++) mant = mant*10 + (*p - '0');
+    if(!digits || digits > 15 || *p == 'e' || *p == 'E' || *p == 'x' || *p == 'X') return false;
+    if(*s == '-' && !mant) return false; // fast math leaves the sign of zero to the compiler, so keep strtod's path for it
+#if defined(__i386__) && !defined(__SSE2_MATH__)
+    return false; // x87 divides at extended precision and rounds twice, so the last bit can differ from strtod's
+#endif
+    val = double(mant) / powers[decimals];
+    if(*s == '-') val = -val;
+    return true;
+}
+
 #define PARSEFLOAT(name, type) \
     static inline type parse##name(const char *s) \
     { \
+        double val; \
+        if(parsedecimal(s, val)) return type(val); \
         /* not all platforms (windows) can parse hexadecimal integers via strtod */ \
         char *end; \
-        double val = strtod(s, &end); \
+        val = strtod(s, &end); \
         return val || end==s || (*end!='x' && *end!='X') ? type(val) : type(parseint(s)); \
     }
 PARSEFLOAT(float, float)
 PARSEFLOAT(number, double)
 
-static inline void intformat(char *buf, int v, int len = 20) { nformatstring(buf, len, "%d", v); }
-static inline void floatformat(char *buf, float v, int len = 20) { nformatstring(buf, len, v==int(v) ? "%.1f" : "%.6g", v); }
+static inline void intformat(char *buf, int v, int len = 20)
+{
+    if(len < 12) { nformatstring(buf, len, "%d", v); return; }
+    char digits[10];
+    uint u = v < 0 ? 0U - uint(v) : uint(v);
+    int n = 0;
+    do digits[n++] = '0' + u%10; while(u /= 10);
+    if(v < 0) *buf++ = '-';
+    while(n > 0) *buf++ = digits[--n];
+    *buf = '\0';
+}
+
+// writes what %.6g writes for a float from 0.0001 up to 1000000 that isn't a whole number, computing the six digits exactly
+// from the float's bits; exact ties, which printf implementations may round either way, and anything else are left to printf
+static inline bool formatfloat6g(char *buf, float v, int len)
+{
+    static const ullong powers[10] = { 1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL, 1000000000ULL };
+    if(len < 16) return false;
+    uint bits;
+    memcpy(&bits, &v, sizeof(bits));
+    int exp = (bits>>23)&0xFF, shift = 150 - exp; // the value is mant / 2^shift
+    if(exp == 0 || exp == 0xFF || shift <= 0 || shift > 62) return false;
+    ullong mant = (bits&0x7FFFFF) | 0x800000, scaled = 0;
+    // pick the decimals so the whole part of the value times 10^decimals has six digits
+    int decimals = 5 - ((((exp - 127)*1233 + (1<<20))>>12) - 256); // floor of log10 of the power of two, kept positive to shift
+    loopi(3)
+    {
+        if(decimals < 0 || decimals > 9) return false;
+        scaled = (mant*powers[decimals])>>shift;
+        if(scaled < 100000) decimals++;
+        else if(scaled >= 1000000) decimals--;
+        else break;
+    }
+    if(scaled < 100000 || scaled >= 1000000) return false;
+    ullong rem = (mant*powers[decimals]) & ((1ULL<<shift) - 1), half = 1ULL<<(shift - 1);
+    if(rem == half) return false;
+    if(rem > half && ++scaled == 1000000)
+    { // rounding up carried into a seventh digit, so one less decimal holds the six
+        if(!decimals) return false;
+        scaled = 100000;
+        decimals--;
+    }
+    char digits[6];
+    for(int i = 5; i >= 0; i--, scaled /= 10) digits[i] = '0' + scaled%10;
+    int whole = 6 - decimals, last = 5; // whole digits before the point, and the last digit kept after trailing zeros
+    while(last >= max(whole, 0) && digits[last] == '0') last--;
+    if(bits>>31) *buf++ = '-';
+    if(whole <= 0) *buf++ = '0';
+    else loopi(whole) *buf++ = digits[i];
+    if(last >= max(whole, 0))
+    {
+        *buf++ = '.';
+        for(int i = whole; i < 0; i++) *buf++ = '0';
+        for(int i = max(whole, 0); i <= last; i++) *buf++ = digits[i];
+    }
+    *buf = '\0';
+    return true;
+}
+
+static inline void floatformat(char *buf, float v, int len = 20)
+{
+    if(v != int(v) && formatfloat6g(buf, v, len)) return;
+    nformatstring(buf, len, v==int(v) ? "%.1f" : "%.6g", v);
+}
+
 static inline void numberformat(char *buf, double v, int len = 20)
 {
     int i = int(v);
@@ -369,6 +478,7 @@ extern char *svariable(const char *name, const char *cur, char **storage, identf
 extern void setvar(const char *name, int i, bool dofunc = false, bool def = false, bool force = false);
 extern void setfvar(const char *name, float f, bool dofunc = false, bool def = false, bool force = false);
 extern void setsvar(const char *name, const char *str, bool dofunc = false, bool def = false);
+extern ident *variantsibling(ident *id);
 extern void setvarchecked(ident *id, int val);
 extern void setfvarchecked(ident *id, float val);
 extern void setsvarchecked(ident *id, const char *val);
@@ -418,6 +528,7 @@ extern void mapalias(const char *name, const char *action);
 extern void mapmeta(const char *name, const char *action);
 extern const char *getalias(const char *name);
 extern const char *escapestring(const char *s);
+extern const char *parsestring(const char *p);
 extern const char *escapeid(const char *s);
 static inline const char *escapeid(ident &id) { return escapeid(id.name); }
 extern bool validateblock(const char *s);
@@ -449,25 +560,66 @@ static inline void loopiter(ident *id, identstack &stack, const char *s) { tagva
 
 extern int identflags;
 
-enum
+extern void triggereventcallbacks(int event);
+extern void clearmapcallbacks();
+extern bool intempdir(const char *name);
+extern bool sandboxpath(const char *name);
+extern void clearsandboxdenials();
+extern void sandboxdeny(const char *name, const char *what);
+// how many instructions Map script may run each time script starts running, so a script that never ends can't hang the game
+#define SANDBOX_STEPS 4000000
+struct sandboxbudget { int limit, used, scoped; bool spent; };
+extern sandboxbudget sandboxsteps;
+extern bool sandboxspent(); // the Map script running used up its steps, so loops it runs stop too
+extern void sandboxstop(ident *id); // empties a Map script alias the engine runs by itself that used up its steps, so it doesn't each time
+// a budget of steps for the Map script run inside it, in place of the one each run from the top gets
+struct sandboxscope
 {
-    // Engine events
-    CMD_EVENT_MAPLOAD = 0,
-    CMD_EVENT_FIRSTRUN,
-    CMD_EVENT_SETUPDISPLAY,
+    sandboxbudget prev;
 
-    // Game events
-    CMD_EVENT_GAME_VOTE,
-    CMD_EVENT_GAME_LOADOUT,
-    CMD_EVENT_GAME_GUIDELINES,
-    CMD_EVENT_GAME_DISCONNECT,
-    CMD_EVENT_GAME_LEAVE
+    sandboxscope(int limit) : prev(sandboxsteps)
+    {
+        sandboxsteps.limit = limit;
+        sandboxsteps.used = 0;
+        sandboxsteps.scoped++;
+        sandboxsteps.spent = false;
+    }
+    ~sandboxscope() { sandboxsteps = prev; }
+    bool spent() const { return sandboxsteps.spent; }
 };
 
-extern void triggereventcallbacks(int event);
-
-extern void checksleep(int millis);
+extern void checksleep();
 extern void clearsleep(bool clearmapdefs = true);
+
+// the script origin: what started the CubeScript that is running, which the script trace of an error names
+enum { SCRIPT_NONE = 0, SCRIPT_FILE, SCRIPT_UI, SCRIPT_BIND, SCRIPT_TIMER, SCRIPT_CONSOLE, SCRIPT_EVENT, SCRIPT_MAP, SCRIPT_WEB, SCRIPT_REMOTE, SCRIPT_STARTUP };
+struct scriptorigin
+{
+    int type;
+    const char *name, *action;
+    const scriptorigin *from; // SCRIPT_TIMER: what scheduled it
+};
+extern const scriptorigin *curscriptorigin;
+extern bool scriptconsoleerror(const char *msg);
+extern void scriptconoutf(int color, const char *s, ...) PRINTFARGS(2, 3);
+extern bool scriptdefinedat(const char *str, int &src, int &line, int *fromsrc = NULL, int *fromline = NULL);
+extern const char *scriptsourcename(int src);
+extern void flushscripterrors();
+struct scriptscope
+{
+    scriptorigin origin;
+    const scriptorigin *prev;
+
+    scriptscope(int type, const char *name = NULL, const char *action = NULL, const scriptorigin *from = NULL) : prev(curscriptorigin)
+    {
+        origin.type = type;
+        origin.name = name;
+        origin.action = action;
+        origin.from = from;
+        curscriptorigin = &origin;
+    }
+    ~scriptscope() { curscriptorigin = prev; }
+};
 
 extern int naturalsort(const char *a, const char *b);
 
@@ -548,10 +700,18 @@ extern int colourblack, colourwhite,
 #define CVARF(flags, name, cur, body) _CVAR(name, cur, , body, flags, 0)
 #define CVAR(flags, name, cur) _CVAR(name, cur, , , flags, 0)
 
+// a Variant variable, a setting with a value for each Map variant: declares name for Default and name##alt for Alternate with the same limits,
+// through any variable macro taking (flags, name, ...), e.g. MPVDECL(FVAR, IDF_MAP, fog, 16, 4000, 1000024); MPV(name) is the active value
+#define MPVDECL(decl, flags, name, ...) decl(flags|IDF_VARIANT, name, __VA_ARGS__); decl(flags|IDF_VARIANTALT, name##alt, __VA_ARGS__)
+#define MPV(name) (checkmapvariant(MPV_ALTERNATE) ? name##alt : name)
+#define GETMPV(name, type) type get##name() { return MPV(name); }
+
 // game world controlling stuff
-#define DOMAP(cond, body) { int _oldflags = identflags; if(cond) { identflags |= IDF_MAP; } else { identflags &= ~IDF_MAP; }; body; identflags = _oldflags; }
-#define WITHMAP(body) { int _oldflags = identflags; identflags |= IDF_MAP; body; identflags = _oldflags; }
-#define RUNMAP(n) { ident *wid = idents.access(n); if(wid && wid->type==ID_ALIAS && wid->flags&IDF_MAP) { WITHMAP(execute(wid->getstr())); } }
+#define DOMAP(cond, body) { int _oldflags = identflags; if(cond) { identflags = (identflags|IDF_MAP)&~IDF_LIFTED; } else { identflags &= ~IDF_MAP; }; body; identflags = _oldflags; }
+#define WITHMAP(body) { int _oldflags = identflags; identflags = (identflags|IDF_MAP)&~IDF_LIFTED; body; identflags = _oldflags; }
+// shipped config the engine runs for a map: what it makes still belongs to the map, but the Sandbox is lifted
+#define LIFTMAP(body) { int _oldflags = identflags; if(identflags&IDF_MAP) { identflags |= IDF_LIFTED; } body; identflags = _oldflags; }
+#define RUNMAP(n) { ident *wid = idents.access(n); if(wid && wid->type==ID_ALIAS && wid->flags&IDF_MAP) { scriptscope _scope(SCRIPT_MAP, wid->name); sandboxscope _budget(SANDBOX_STEPS); WITHMAP(execute(wid->getstr())); if(_budget.spent()) sandboxstop(wid); } }
 
 #if defined(CPP_GAME_MAIN)
 #define IDF_GAME (IDF_CLIENT|IDF_REWRITE)
@@ -597,6 +757,8 @@ extern int colourblack, colourwhite,
 #define GSVAR(flags, level, name, cur) extern char *name
 #define GSVARF(flags, level, name, cur, svbody, ccbody) extern char *name
 #endif
+// MPVDECL for game variables, through any G*VAR macro taking (flags, level, name, ...)
+#define MPVGDECL(decl, flags, level, name, ...) decl(flags|IDF_VARIANT, level, name, __VA_ARGS__); decl(flags|IDF_VARIANTALT, level, name##alt, __VA_ARGS__)
 
 #ifdef CPP_ENGINE_COMMAND
 SVARR(validxname, "null int float str any code macro ident cstr cany word pop cond");
@@ -658,7 +820,7 @@ VARR(ididxor, ID_OR);
 SVARR(idnameor, "Or-condition");
 VARR(ididxmax, ID_MAX);
 VARR(idbitmax, (1<<ID_VAR)|(1<<ID_FVAR)|(1<<ID_SVAR)|(1<<ID_COMMAND)|(1<<ID_ALIAS)|(1<<ID_LOCAL)|(1<<ID_DO)|(1<<ID_DOARGS)|(1<<ID_IF)|(1<<ID_RESULT)|(1<<ID_NOT)|(1<<ID_AND)|(1<<ID_OR));
-SVARR(idfidxname, "init persist readonly rewrite map complete texture client server hex unknown arg preload gamepreload gamemod namecomplete");
+SVARR(idfidxname, "init persist readonly rewrite map complete texture client server hex unknown arg preload gamepreload gamemod namecomplete emuvar meta local noecho safe lifted variant variantalt");
 VARR(idfbitinit, IDF_INIT);
 SVARR(idfnameinit, "Initialiser");
 VARR(idfbitpersist, IDF_PERSIST);
@@ -691,6 +853,20 @@ VARR(idfbitgamemod, IDF_GAMEMOD);
 SVARR(idfnamegamemod, "Game-modifier");
 VARR(idfbitnamecomplete, IDF_NAMECOMPLETE);
 SVARR(idfnamenamecomplete, "Name-complete");
+VARR(idfbitemuvar, IDF_EMUVAR);
+SVARR(idfnameemuvar, "Emulated-variable");
+VARR(idfbitmeta, IDF_META);
+SVARR(idfnamemeta, "Meta");
+VARR(idfbitlocal, IDF_LOCAL);
+SVARR(idfnamelocal, "Local");
+VARR(idfbitnoecho, IDF_NOECHO);
+SVARR(idfnamenoecho, "No-echo");
+VARR(idfbitsafe, IDF_SAFE);
+SVARR(idfnamesafe, "Safe");
+VARR(idfbitvariant, IDF_VARIANT);
+SVARR(idfnamevariant, "Variant");
+VARR(idfbitvariantalt, IDF_VARIANTALT);
+SVARR(idfnamevariantalt, "Variant-alternate");
 VARR(varidxmax, VAR_MAX);
 VARR(varidxmin, VAR_MIN);
 FVARR(fvaridxmax, FVAR_MAX);

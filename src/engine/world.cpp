@@ -203,6 +203,7 @@ int spotlights = 0, volumetriclights = 0, nospeclights = 0, smalphalights = 0, v
 static bool modifyoctaent(int flags, int id, extentity &e)
 {
     if(flags&MODOE_ADD ? e.flags&EF_OCTA : !(e.flags&EF_OCTA)) return false;
+    if(e.type == ET_MAPMODEL) changedmapmodels(id);
 
     ivec o, r;
     if(!getentboundingbox(e, o, r)) return false;
@@ -230,6 +231,7 @@ static bool modifyoctaent(int flags, int id, extentity &e)
     switch(e.type)
     {
         case ET_LIGHT:
+            if(e.attrs[6]&L_COLOURONLY) break; // lights nothing, so needs no pass or shader for it
             if(e.attrs[6]&L_VOLUMETRIC) { if(flags&MODOE_ADD) volumetriclights++; else --volumetriclights; }
             if(e.attrs[6]&L_NOSPEC) { if(!(flags&MODOE_ADD ? nospeclights++ : --nospeclights)) cleardeferredlightshaders(); }
             if(e.attrs[6]&L_SMALPHA)
@@ -386,15 +388,23 @@ bool haveselent()
     return entgroup.length() > 0;
 }
 
+// the entity the editor works on: the hovered one, else the last selected
+void entindexsync()
+{
+    entindex = !enthover.empty() ? enthover[0] : (entgroup.empty() ? -1 : entgroup.last());
+}
+
 void entcancel()
 {
     entgroup.shrink(0);
+    entindexsync();
 }
 
 void entadd(int id)
 {
     undonext = true;
     entgroup.add(id);
+    entindexsync();
 }
 
 undoblock *newundoent()
@@ -406,6 +416,8 @@ undoblock *newundoent()
     loopv(entgroup) numattrs += ents[entgroup[i]]->attrs.length();
     undoblock *u = (undoblock *)new uchar[sizeof(undoblock) + numents*sizeof(undoent) + numattrs*sizeof(int)];
     u->numents = numents;
+    u->blend = NULL;
+    u->blendlen = 0;
     undoent *e = (undoent *)(u + 1);
     int *attr = (int *)(e + numents);
     loopv(entgroup)
@@ -462,7 +474,7 @@ void makeundoent()
     }, v); \
 }
 #define entedit(i, f)   enteditv(i, f, entities::getents())
-#define addgroup(exp)   { vector<extentity *> &ents = entities::getents(); loopv(ents) entfocusv(i, if(exp) entadd(n), ents); }
+#define addgroup(exp)   { vector<extentity *> &ents = entities::getents(); loopv(ents) entfocusv(i, if(exp) entadd(n), ents); entindexsync(); }
 #define setgroup(exp)   { entcancel(); addgroup(exp); }
 #define groupeditloop(f){ vector<extentity *> &ents = entities::getents(); entlooplevel++; int _ = entindex; loopv(entgroup) enteditv(entgroup[i], f, ents); entindex = _; entlooplevel--; }
 #define groupeditpure(f){ if(entlooplevel>0) { entedit(entindex, f); } else { groupeditloop(f); commitchanges(); } }
@@ -487,15 +499,15 @@ undoblock *copyundoents(undoblock *u)
     undoblock *c = newundoent();
     loopi(u->numents) if(e[i].e.type==ET_EMPTY)
         entgroup.removeobj(e[i].i);
+    entindexsync();
     return c;
 }
 
 void pasteundoent(int idx, const entbase &ue, int *attrs, int numattrs)
 {
-    if(idx < 0 || idx >= MAXENTS) return;
+    if(!checkundoent(idx, ue, numattrs)) return; // an unknown type would index past the game's table of them
     vector<extentity *> &ents = entities::getents();
     while(ents.length() < idx) ents.add(entities::newent())->type = ET_EMPTY;
-    numattrs = min(numattrs, MAXENTATTRS);
     int entindex = -1, minattrs = entities::numattrs(ue.type);
     entedit(idx,
     {
@@ -787,7 +799,10 @@ bool enttoggle(int id)
     if(i < 0)
         entadd(id);
     else
+    {
         entgroup.remove(i);
+        entindexsync();
+    }
     return i < 0;
 }
 
@@ -796,13 +811,8 @@ bool hoveringonent(vector<int> ents, int orient)
     if(noentedit()) return false;
     entorient = orient;
     enthover = ents;
-    if(ents.length())
-    {
-        entindex = ents[0];
-        return true;
-    }
-    entindex = entgroup.empty() ? -1 : entgroup.last();
-    return false;
+    entindexsync();
+    return !ents.empty();
 }
 
 VAR(0, entitysurf, 0, 0, 1);
@@ -1103,6 +1113,13 @@ void entcopy()
 }
 COMMAND(0, entcopy, "");
 
+// set by editcopy when only entities were selected, editpaste then replaces with it what is selected
+bool pastereplaces()
+{
+    const char *buf = getalias("entcopybuf");
+    return buf && *buf;
+}
+
 void entpaste()
 {
     if(noentedit() || entcopybuf.empty()) return;
@@ -1139,6 +1156,278 @@ void entreplace()
     else newentity(c.type, c.attrs, true, false);
 }
 COMMAND(0, entreplace, "");
+
+// entity types whose first attribute refers to a slot list by number, stored as the slot plus offset
+bool entslotlist(int type, int &offset, int &numslots)
+{
+    switch(type)
+    {
+        case ET_SOUND: offset = 0; numslots = mapsounds.length(); return true;
+        case ET_SOUNDENV: offset = 1; numslots = soundenvs.length(); return true;
+        case ET_DECAL: offset = 0; numslots = decalslots.length(); return true;
+        case ET_MAPMODEL: offset = 0; numslots = mapmodels.length(); return true;
+        default: return false;
+    }
+}
+
+// the editor's copy of one entity, as entget gave it, and the slot it refers to
+static bool copiedentslot(int type, int offset, vector<char *> &fields, int &slot)
+{
+    const char *copied = getalias("entcopybuf");
+    if(!copied || !*copied) return false;
+    explodelist(copied, fields, MAXENTATTRS+1);
+    if(!fields.inrange(1) || entities::findtype(fields[0]) != type) return false;
+    slot = parseint(fields[1]) - offset;
+    return true;
+}
+
+// fills use with what refers to each of type's slots, which removing one must leave nothing referring to
+void findentslotuse(int type, vector<entslotuse> &use)
+{
+    int offset = 0, numslots = 0;
+    use.setsize(0);
+    if(!entslotlist(type, offset, numslots)) return;
+    loopi(numslots) use.add();
+
+    vector<extentity *> &ents = entities::getents();
+    loopv(ents)
+    {
+        extentity &e = *ents[i];
+        if(e.flags&EF_VIRTUAL || e.type != type || e.attrs.empty()) continue;
+        int slot = e.attrs[0] - offset;
+        if(use.inrange(slot)) use[slot].ents++;
+    }
+    loopv(entcopybuf)
+    {
+        entity &e = entcopybuf[i];
+        int slot = e.type == type && e.attrs.length() ? e.attrs[0] - offset : -1;
+        if(use.inrange(slot)) use[slot].copied = true;
+    }
+    vector<char *> fields;
+    int slot = -1;
+    if(copiedentslot(type, offset, fields, slot) && use.inrange(slot)) use[slot].copied = true;
+    fields.deletearrays();
+    undoentslots(type, offset, NULL, &use);
+}
+
+static void describeentslotuse(const entslotuse &u, char *buf, size_t len)
+{
+    const char *parts[3];
+    string ents;
+    int n = 0;
+    if(u.ents)
+    {
+        formatstring(ents, "%d %s", u.ents, u.ents == 1 ? "entity" : "entities");
+        parts[n++] = ents;
+    }
+    if(u.history) parts[n++] = "undo history";
+    if(u.copied) parts[n++] = "a copied entity";
+    buf[0] = '\0';
+    loopi(n)
+    {
+        if(i) concatstring(buf, i == n-1 ? " and " : ", ", len);
+        concatstring(buf, parts[i], len);
+    }
+}
+
+// slot lists change only in edit mode, and online only when nompedit allows it
+bool noslotedit() { return noedit(true) || (nompedit && multiplayer()); }
+
+// what refers to slot, or to any of type's slots when slot is -1
+static entslotuse slotuse(const vector<entslotuse> &use, int slot)
+{
+    entslotuse u;
+    if(slot < 0) loopv(use) u.add(use[i]);
+    else if(use.inrange(slot)) u = use[slot];
+    return u;
+}
+
+// whether nothing refers to the slots from slot to last, or to any of type's slots when slot is -1, saying what holds the first one something does
+bool entslotfree(int type, const char *what, int slot, int last)
+{
+    vector<entslotuse> use;
+    findentslotuse(type, use);
+    entslotuse u;
+    if(slot < 0) u = slotuse(use, -1);
+    else for(int i = slot; i <= max(slot, last) && i < use.length(); i++)
+    {
+        u = use[i];
+        if(u.used())
+        {
+            slot = i;
+            break;
+        }
+    }
+    if(!u.used()) return true;
+
+    string desc, help = "";
+    describeentslotuse(u, desc, sizeof(desc));
+    const char *name = entities::findname(type);
+    int offset = 0, numslots = 0;
+    entslotlist(type, offset, numslots);
+    if(u.ents)
+    {
+        if(slot >= 0) formatstring(help, "; select them with: entfind %s %d", name, slot + offset);
+        else formatstring(help, "; select them with: entfind %s", name);
+    }
+    if(u.history) concatstring(help, "; clearundos frees undo history");
+    if(u.copied) concatstring(help, "; copying something else frees the copy");
+    if(slot >= 0) conoutf(colourred, "Can't remove %s %d: used by %s%s", what, slot, desc, help);
+    else conoutf(colourred, "Can't remove the %ss: used by %s%s", what, desc, help);
+    return false;
+}
+
+// after slots are removed or moved, everything that refers to one follows it from remap's old index to its new one
+// slots removed are -1, and nothing refers to them, as entslotfree and the culls leave those in use alone
+void remapentslots(int type, const vector<int> &remap)
+{
+    int offset = 0, numslots = 0;
+    if(!entslotlist(type, offset, numslots)) return;
+    bool changed = false;
+    vector<extentity *> &ents = entities::getents();
+    loopv(ents)
+    {
+        extentity &e = *ents[i];
+        if(e.flags&EF_VIRTUAL || e.type != type || e.attrs.empty()) continue;
+        int slot = e.attrs[0] - offset;
+        if(!remap.inrange(slot) || remap[slot] < 0 || remap[slot] == slot) continue;
+        removeentityedit(i);
+        e.attrs[0] = remap[slot] + offset;
+        addentityedit(i);
+        changed = true;
+    }
+    if(changed) clearshadowcache();
+    loopv(entcopybuf)
+    {
+        entity &e = entcopybuf[i];
+        int slot = e.type == type && e.attrs.length() ? e.attrs[0] - offset : -1;
+        if(remap.inrange(slot) && remap[slot] >= 0) e.attrs[0] = remap[slot] + offset;
+    }
+    undoentslots(type, offset, &remap, NULL);
+
+    vector<char *> fields;
+    int slot = -1;
+    if(copiedentslot(type, offset, fields, slot) && remap.inrange(slot) && remap[slot] >= 0)
+    {
+        vector<char> buf;
+        loopv(fields)
+        {
+            if(i) buf.add(' ');
+            if(i == 1)
+            {
+                defformatstring(num, "%d", remap[slot] + offset);
+                buf.put(num, strlen(num));
+            }
+            else buf.put(fields[i], strlen(fields[i]));
+        }
+        buf.add('\0');
+        alias("entcopybuf", buf.getbuf());
+    }
+    fields.deletearrays();
+}
+
+// works out which of type's slots from to to nothing refers to, filling remap with each slot's index once those are gone or -1 for those going
+// held counts the slots kept only for undo history or a copied entity, which a cull says so the editor knows how to free them
+int cullentslots(int type, int from, int to, vector<int> &remap, int &held)
+{
+    vector<entslotuse> use;
+    findentslotuse(type, use);
+    from = clamp(from, 0, use.length());
+    to = to < 0 ? use.length()-1 : min(to, use.length()-1);
+    int removed = 0;
+    held = 0;
+    remap.setsize(0);
+    loopv(use)
+    {
+        bool cull = i >= from && i <= to && !use[i].used();
+        if(i >= from && i <= to && use[i].used() && !use[i].ents) held++;
+        remap.add(cull ? -1 : i - removed);
+        if(cull) removed++;
+    }
+    return removed;
+}
+
+void cullentslotsmsg(const char *what, int removed, int held)
+{
+    string kept = "";
+    if(held) formatstring(kept, ", keeping %d that only undo history or a copied entity uses", held);
+    if(removed) conoutf(colourwhite, "Removed %d unused %s%s%s", removed, what, removed == 1 ? "" : "s", kept);
+    else conoutf(colourwhite, "No unused %ss to remove%s", what, kept);
+}
+
+// what refers to a slot of an entity type, or to any of its slots when index is -1, as "entities history copied" for the editor
+ICOMMAND(0, entslotuse, "si", (char *name, int *index),
+{
+    vector<entslotuse> use;
+    findentslotuse(entities::findtype(name), use);
+    entslotuse u = slotuse(use, *index);
+    defformatstring(s, "%d %d %d", u.ents, u.history ? 1 : 0, u.copied ? 1 : 0);
+    result(s);
+});
+
+static void addpastebox(vector<vec> &boxes, extentity &e)
+{
+    vec eo, es;
+    entselectionbox(e, eo, es);
+    boxes.add(eo);
+    boxes.add(es);
+}
+
+// a box wherever the next paste would put or change an entity, this follows what editpaste runs
+void renderpasteents(const vec &o, int grid, const vec &colour, float blend, float behind)
+{
+    if(!entediting) return;
+    static vector<vec> boxes;
+    boxes.setsize(0);
+    vector<extentity *> &ents = entities::getents();
+    if(pastereplaces())
+    {
+        vector<int> &selected = entgroup.empty() ? enthover : entgroup;
+        if(selected.length()) { loopv(selected) if(ents.inrange(selected[i])) addpastebox(boxes, *ents[selected[i]]); }
+        else
+        {
+            static vector<char *> buf;
+            explodelist(getalias("entcopybuf"), buf, MAXENTATTRS+1);
+            int type = buf.length() ? entities::findtype(buf[0]) : ET_EMPTY;
+            if(type != ET_EMPTY)
+            {
+                extentity e;
+                e.type = type;
+                e.o = camera1->o;
+                e.attrs.add(0, clamp(buf.length()-1, entities::numattrs(type), MAXENTATTRS));
+                for(int i = 1; i < buf.length(); i++) e.attrs[i-1] = parseint(buf[i]);
+                dropentity(e);
+                addpastebox(boxes, e);
+            }
+            buf.deletearrays();
+        }
+    }
+    else
+    {
+        float m = float(grid)/float(entcopygrid);
+        loopv(entcopybuf)
+        {
+            const entity &c = entcopybuf[i];
+            extentity e;
+            e.type = c.type;
+            e.o = vec(c.o).mul(m).add(o);
+            e.attrs.write(0, c.attrs, MAXENTATTRS);
+            addpastebox(boxes, e);
+        }
+    }
+    if(boxes.empty()) return;
+
+    gle::defvertex();
+    loopi(2)
+    {
+        gle::colorf(colour.x, colour.y, colour.z, i ? blend*behind : blend);
+        glDepthFunc(i ? GL_GREATER : GL_LEQUAL);
+        gle::begin(GL_LINES, boxes.length()*12);
+        for(int j = 0; j < boxes.length(); j += 2) renderentbox(boxes[j], boxes[j+1]);
+        xtraverts += gle::end();
+    }
+    glDepthFunc(GL_LESS);
+}
 
 void entset(char *what, char *attr)
 {
@@ -1283,6 +1572,7 @@ ICOMMAND(0, entget, "", (), entfocus(entindex,
     result(s);
 }));
 ICOMMANDV(0, numenthover, enthover.length());
+ICOMMANDV(0, numentgroup, entgroup.length());
 
 int entlistpos(const vector<int> &list, int n)
 {
@@ -1409,6 +1699,7 @@ void splitocta(cube *c, int size)
 
 void clearmapvars(bool msg)
 {
+    int oldflags = identflags;
     identflags |= IDF_MAP;
     enumerate(idents, ident, id,
     {
@@ -1428,10 +1719,10 @@ void clearmapvars(bool msg)
         }
     });
     if(msg) conoutf(colourwhite, "Map variables reset");
-    identflags &= ~IDF_MAP;
+    identflags = oldflags;
 }
 
-ICOMMAND(0, resetmapvars, "", (), if(editmode || identflags&IDF_MAP) clearmapvars(true));
+ICOMMAND(IDF_SAFE, resetmapvars, "", (), if(editmode || identflags&IDF_MAP) clearmapvars(true));
 
 void resetmap(bool empty, int variant)
 {
@@ -1447,9 +1738,9 @@ void resetmap(bool empty, int variant)
     PROGRESS(8); clearslots();
     PROGRESS(9); clearparticles();
     PROGRESS(10); clearwindemitters();
-    PROGRESS(11); clearstains();
-    PROGRESS(12); clearsleep();
-    PROGRESS(13); cancelsel();
+    PROGRESS(11); clearstains(); cleartouchtex();
+    PROGRESS(12); clearsleep(); clearmapcallbacks(); clearsandboxdenials();
+    PROGRESS(13); cancelsel(); enthover.setsize(0); oldhover.setsize(0); entindex = -1; // hovered entities index the old map
     PROGRESS(14); pruneundos();
     PROGRESS(15); resetmapshaders();
     PROGRESS(16); UI::resetmap();
@@ -1484,9 +1775,9 @@ bool emptymap(int scale, bool force, const char *mname, bool usecfg)    // main 
     clearmapvars();
     resetmap(!usecfg);
     setnames(mname);
-    setvar("mapscale", scale<10 ? 10 : (scale>16 ? 16 : scale), true, false, true);
-    setvar("mapsize", 1<<worldscale, true, false, true);
-    setvar("emptymap", 1, true, false, true);
+    worldscale = clamp(scale, 10, 16);
+    worldsize = 1<<worldscale;
+    _emptymap = 1;
 
     memcpy(hdr.head, "MAPZ", 4);
     hdr.version = MAPVERSION;
@@ -1507,9 +1798,7 @@ bool emptymap(int scale, bool force, const char *mname, bool usecfg)    // main 
 
     if(usecfg)
     {
-        identflags |= IDF_MAP;
-        execfile("config/map/default.cfg");
-        identflags &= ~IDF_MAP;
+        WITHMAP(LIFTMAP(execfile("config/map/default.cfg")));
     }
 
     allchanged(initing != INIT_QUIT);
@@ -1561,9 +1850,9 @@ static bool isallempty(cube &c)
     return true;
 }
 
-void shrinkmap()
+// halves the world when everything in it is in one octant; the same map gives the same result, so other players run it too
+void mpshrinkmap(bool local)
 {
-    if(noedit(true) || (nompedit && multiplayer())) return;
     if(worldsize <= 1<<10) return;
 
     int octant = -1;
@@ -1573,6 +1862,7 @@ void shrinkmap()
         octant = i;
     }
     if(octant < 0) return;
+    if(local) client::edittrigger(sel, EDIT_SHRINKMAP);
 
     while(outsideents.length()) removeentity(outsideents.pop());
 
@@ -1590,6 +1880,10 @@ void shrinkmap()
 
     shrinkblendmap(octant);
 
+    // what the undo history holds is where the map was before
+    extern void clearundos();
+    clearundos();
+
     allchanged();
 
     conoutf(colourwhite, "Shrunk map to size %d", worldscale);
@@ -1597,13 +1891,7 @@ void shrinkmap()
 
 ICOMMAND(0, newmap, "is", (int *i, char *n), if(emptymap(*i, false, n)) game::newmap(::max(*i, 0), n));
 ICOMMAND(0, mapenlarge, "i", (int *n), if(enlargemap(*n!=0, false)) game::newmap(*n!=0 ? -2 : -1));
-COMMAND(0, shrinkmap, "");
-ICOMMAND(0, mapsize, "", (void),
-{
-    int size = 0;
-    while(1<<size < worldsize) size++;
-    intret(size);
-});
+ICOMMAND(0, shrinkmap, "", (), if(!noedit(true)) mpshrinkmap(true));
 
 void mpeditent(int i, const vec &o, int type, attrvector &attr, bool local)
 {

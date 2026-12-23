@@ -50,7 +50,7 @@ namespace projs
         {
             "FX_P_BULLET_", "FX_P_PELLET_", "FX_P_ACID_", "FX_P_FLAK_", "FX_P_SHRAPNEL_", "FX_P_BLOB_", "FX_P_FLAME_",
             "FX_P_AIRBLAST_", "FX_P_PLASMA_", "FX_P_VORTEX_", "FX_P_ENERGY_", "FX_P_BEAM_",
-            "FX_P_GRENADE_", "FX_P_MINE_", "FX_P_ROCKET_", "FX_P_CASING_", "FX_P_GIB_",
+            "FX_P_GRENADE_", "FX_P_MINE_", "FX_P_ROCKET_", "FX_P_TRIDENT_", "FX_P_BLADE_", "FX_P_CASING_", "FX_P_GIB_",
             "FX_P_DEBRIS_"
         };
 
@@ -134,6 +134,8 @@ namespace projs
             .setscale(scale)
             .setcolor(color)
             .setentity(pe);
+
+        if(proj.projtype == PROJ_SHOT && proj.weap >= 0) e.setparam(P_FX_SECONDARY_PARAM, WS(proj.flags) ? 1.0f : 0.0f);
 
         float param;
 
@@ -275,6 +277,22 @@ namespace projs
         h.dist = int(dist*DNF);
         h.dir = ivec(int(dir.x*DNF), int(dir.y*DNF), int(dir.z*DNF));
         h.vel = ivec(int(vel.x*DNF), int(vel.y*DNF), int(vel.z*DNF));
+    }
+
+    static void dousepass(dynent *d, projent &proj, float radius)
+    { // a team mate the blast passes through by the team rules is put out by the server and nothing else, so it is told of them with no effect here
+        if(!gameent::is(d) || !proj.owner || !proj.local) return;
+        gameent *e = (gameent *)d;
+        if(!physics::douses(e, proj.owner, proj.weap, proj.flags)) return;
+        vec bottom = e->feetpos(), top = vec(e->o).addz(e->aboveeye);
+        float dist = closestpointcylinder(proj.o, bottom, top, e->radius).dist(proj.o);
+        if(dist > radius) return;
+        hitmsg &h = hits.add();
+        h.flags = HIT_FULL;
+        h.proj = 0;
+        h.target = e->clientnum;
+        h.dist = int(dist*DNF);
+        h.dir = h.vel = ivec(0, 0, 0);
     }
 
     void projpush(projent *p, float dist = 0)
@@ -457,15 +475,23 @@ namespace projs
         }
     }
 
-    void destruct(gameent *d, int targ, int id, bool all)
+    void destruct(gameent *d, int targ, int id, bool all, const vec *nearest)
     {
+        projent *best = NULL;
+        float bestdist = 1e16f;
         loopv(projs)
         {
             projent &proj = *projs[i];
             if(proj.owner != d || proj.projtype != targ || proj.id != id) continue;
-            proj.state = CS_DEAD;
-            if(!all) break;
+            if(all) proj.state = CS_DEAD;
+            else if(!nearest) { best = &proj; break; }
+            else if(proj.state != CS_DEAD)
+            { // several can share an id, so take the one nearest to where it was used
+                float dist = proj.o.squaredist(*nearest);
+                if(dist < bestdist) { best = &proj; bestdist = dist; }
+            }
         }
+        if(best) best->state = CS_DEAD;
     }
 
     void updatenormal(projent &proj)
@@ -961,7 +987,7 @@ namespace projs
         else
         {
             if(!proj.child && (waited || (WF(WK(proj.flags), proj.weap, collide, WS(proj.flags))&COLLIDE_SCAN && !proj.bounced)))
-                proj.from = proj.owner->muzzletag();
+                proj.from = !WK(proj.flags) && weaptype[proj.weap].thrown[WS(proj.flags) ? 1 : 0] ? proj.owner->origintag(proj.weap) : proj.owner->muzzletag();
             if(!proj.child && waited) proj.o = proj.from;
             updatetrail(proj);
         }
@@ -1354,7 +1380,7 @@ namespace projs
                 {
                     if(issound(d->wschan[WS_POWER_CHAN]))
                     {
-                        if(weaptype[proj.weap].thrown)
+                        if(weaptype[proj.weap].thrown[WS(proj.flags) ? 1 : 0])
                         {
                             int index = d->wschan[WS_POWER_CHAN];
                             soundsources[index].owner = &proj;
@@ -1415,6 +1441,20 @@ namespace projs
         }
     }
 
+    projent *dropat(gameent *d, int weap, int ent, int ammo, bool local, const vec &pos, const vec &vel)
+    { // unlike drop, the item starts at pos rather than coming out of its owner
+        if(!isweap(weap) || ammo <= 0 || !entities::ents.inrange(ent)) return NULL;
+
+        vec dir = vec(vel).safenormalize(), from = vec(pos).sub(vec(dir).mul(4)); // back off whatever was hit by the item radius
+        projent *proj = create(from, from, local, d, PROJ_ENTITY, -1, 0, W(weap, spawnstay), W(weap, spawnstay), 0, 1, ent, ammo, 0, 1, 1.0f, false, NULL);
+        if(!proj) return NULL;
+
+        // create took its motion from the owner, so bounce it off from the way it was going instead
+        proj->inertia = vec(vel).mul(-0.1f);
+        if(!dir.iszero()) vectoyawpitch(dir, proj->yaw, proj->pitch);
+        return proj;
+    }
+
     void shootv(int weap, int flags, int sub, int offset, float scale, vec &from, vec &dest, vector<shotmsg> &shots, gameent *d, bool local, gameent *v)
     {
         int delay = W2(weap, timedelay, WS(flags)), iter = W2(weap, timeiter, WS(flags)),
@@ -1444,7 +1484,7 @@ namespace projs
                 if(weap == W_ZAPPER && !(WS(flags)))
                     emitsound(WSND2(weap, WS(flags), S_W_TRANSIT), sndpos, d, &d->wschan[WS_OTHER_CHAN], 0, skew);
 
-                if((weap == W_FLAMER || weap == W_ZAPPER || weap == W_CORRODER) && !(WS(flags)))
+                if(weaptype[weap].stream[WS(flags) ? 1 : 0])
                 {
                     int ends = lastmillis + delayattack + PHYSMILLIS;
                     if(issound(d->wschan[WS_MAIN_CHAN]) && soundsources[d->wschan[WS_MAIN_CHAN]].slotnum == getsoundslot(slot))
@@ -1461,7 +1501,7 @@ namespace projs
                 }
             }
         }
-        vec orig = d == game::player1 || d->ai ? from : d->muzzletag();
+        vec orig = d == game::player1 || d->ai ? from : (weaptype[weap].thrown[WS(flags) ? 1 : 0] ? d->origintag(weap) : d->muzzletag());
         if(delayattack >= 5 && weap < W_ALL && game::showweapfx && muzzleflash&(d == game::focus ? 2 : 1))
         {
             int color = WHCOL(d, weap, fxcol, WS(flags));
@@ -1652,6 +1692,30 @@ namespace projs
             doprojfx(proj, PROJ_FX_TRIPWIRE);
     }
 
+    // a shot's effect on the grass around it as it ends: an explosion flattens it, or draws it in if it pulls players in
+    void grassimpact(projent &proj)
+    {
+        if(proj.projtype != PROJ_SHOT || proj.limited) return;
+        grassscorch(proj.o, WF(WK(proj.flags), proj.weap, elementradius, WS(proj.flags))*proj.curscale*proj.lifesize, WF(WK(proj.flags), proj.weap, element, WS(proj.flags)));
+        float expl = WX(WK(proj.flags), proj.weap, radial, WS(proj.flags), game::gamemode, game::mutators, proj.curscale*proj.lifesize);
+        if(expl > 0) grassblast(proj.o, expl, WF(WK(proj.flags), proj.weap, hitpush, WS(proj.flags)) < 0);
+    }
+
+    // a shot that pulls players in draws in the grass while it lasts, and lasting fire or acid marks it as it goes
+    void grasslinger(projent &proj)
+    {
+        if(proj.projtype != PROJ_SHOT || proj.state == CS_DEAD) return;
+        int delay = WF(WK(proj.flags), proj.weap, radialdelay, WS(proj.flags));
+        if(!delay || (proj.lastgrass && lastmillis - proj.lastgrass < delay)) return;
+        proj.lastgrass = lastmillis;
+        int element = WF(WK(proj.flags), proj.weap, element, WS(proj.flags));
+        if(element == ELEMENT_FIRE || element == ELEMENT_ACID)
+            grassscorch(proj.o, WF(WK(proj.flags), proj.weap, elementradius, WS(proj.flags))*proj.curscale, element); // at its full size, as its damage tapers
+        if(WF(WK(proj.flags), proj.weap, hitpush, WS(proj.flags)) < 0)
+            grassblast(proj.o, WX(WK(proj.flags), proj.weap, radial, WS(proj.flags),
+                game::gamemode, game::mutators, proj.curscale), true); // at its full size, as its damage tapers
+    }
+
     void destroy(projent &proj)
     {
         proj.lifespan = clamp((proj.lifemillis-proj.lifetime)/float(max(proj.lifemillis, 1)), 0.f, 1.f);
@@ -1669,6 +1733,7 @@ namespace projs
             case PROJ_SHOT:
             {
                 updatetargets(proj);
+                grassimpact(proj);
 
                 if(proj.owner)
                 {
@@ -1705,6 +1770,12 @@ namespace projs
 
                             delay += W2(proj.weap, fragtimeiter, WS(proj.flags));
                         }
+                    }
+
+                    if(proj.weap == W_TRIDENT && WS(proj.flags) && !WK(proj.flags) && !proj.child && A(proj.owner->actortype, abilities)&(1<<A_A_AMMO))
+                    { // the server holds the thrown trident as dropped by its owner, so it lands as a pickup where the shot ends
+                        int ent = entities::getweapent(proj.owner, proj.weap);
+                        dropat(proj.owner, proj.weap, ent, W2(proj.weap, ammosub, true), proj.local, proj.o, vec(proj.vel).add(proj.falling));
                     }
 
                     if(proj.local)
@@ -1840,6 +1911,8 @@ namespace projs
             else
             {
                 if(proj.norm.iszero()) proj.norm = vec(proj.vel).add(proj.falling).safenormalize().neg();
+                vec rest;
+                touchtex(proj.o, vec(proj.norm).neg(), proj.radius + 2, game::touchtexkind(&proj, rest));
 
                 if(collidemod&IMPACT_GEOM && collidemod&STICK_GEOM)
                 {
@@ -2270,7 +2343,9 @@ namespace projs
         }
 
         bool inliquid = physics::liquidcheck(&proj);
-        float coast = inliquid ? physics::liquidmerge(&proj, PHYS(aircoast), LIQUIDPHYS(coast, proj.inmaterial)) : PHYS(aircoast), speed = pow(max(1.0f - 1.0f/coast, 0.0f), millis/100.f);
+        float coast = inliquid ? physics::liquidmerge(&proj, PHYS(aircoast), LIQUIDPHYS(coast, proj.inmaterial)) : PHYS(aircoast);
+        if(proj.projtype == PROJ_SHOT) coast *= WF(WK(proj.flags), proj.weap, coastscale, WS(proj.flags));
+        float speed = physics::coastfactor(coast, millis/100.f);
         proj.vel.mul(speed);
         proj.falling.add(physics::gravityvel(&proj, proj.o, secs, proj.radius, proj.height, proj.inmaterial, proj.submerged));
 
@@ -2450,6 +2525,8 @@ namespace projs
                 proj.escaped = true;
             }
 
+            grasslinger(proj);
+
             if(proj.local && proj.owner && proj.projtype == PROJ_SHOT)
             {
                 float expl = WX(WK(proj.flags), proj.weap, radial, WS(proj.flags), game::gamemode, game::mutators, proj.curscale*proj.lifesize);
@@ -2476,7 +2553,12 @@ namespace projs
                         loopj(numdyns)
                         {
                             dynent *f = game::iterdynents(j);
-                            if(!f || f->state != CS_ALIVE || !physics::issolid(f, &proj, true, false)) continue;
+                            if(!f || f->state != CS_ALIVE) continue;
+                            if(!physics::issolid(f, &proj, true, false))
+                            {
+                                if(radial) dousepass(f, proj, expl);
+                                continue;
+                            }
                             if(radial && radialeffect(f, proj, HIT_BURN, expl)) proj.lastradial = lastmillis;
                             if(proxim == 1 && !proj.beenused && f != oldstick && f->center().dist(proj.o) <= dist)
                             {
@@ -2512,7 +2594,12 @@ namespace projs
                         loopj(numdyns)
                         {
                             dynent *f = game::iterdynents(j, 1);
-                            if(!f || f->state != CS_ALIVE || !physics::issolid(f, &proj, false, false)) continue;
+                            if(!f || f->state != CS_ALIVE) continue;
+                            if(!physics::issolid(f, &proj, false, false))
+                            {
+                                dousepass(f, proj, expl);
+                                continue;
+                            }
                             radialeffect(f, proj, HIT_EXPLODE, expl);
                         }
 
@@ -2567,11 +2654,13 @@ namespace projs
         loopv(projs) if(projs[i]->ready(false))
         {
             projent &proj = *projs[i];
-            if(proj.projtype == PROJ_AFFINITY || (drawtex == DRAWTEX_HALO && proj.projtype != PROJ_ENTITY)) continue;
+            if(proj.projtype == PROJ_AFFINITY) continue;
             if((proj.projtype == PROJ_ENTITY && !entities::ents.inrange(proj.id)) || !projs[i]->mdlname || !*projs[i]->mdlname) continue;
 
             const char *mdlname = proj.mdlname;
             modelstate mdl;
+            vec auracolour(0, 0, 0);
+            bool aura = false, auratop = false, rimlight = false;
 
             mdl.anim = ANIM_MAPMODEL|ANIM_LOOP;
             mdl.flags = MDL_CULL_VFC|MDL_CULL_OCCLUDED|MDL_CULL_DIST;
@@ -2620,8 +2709,8 @@ namespace projs
                     mdl.color.a *= fadeweap(proj);
                     if(mdl.color.a <= 0) continue;
 
-                    mdl.material[0] = proj.owner ? bvec::fromcolor(game::getcolour(proj.owner, game::playertoneprimary, game::playertoneprimarylevel, game::playertoneprimarymix)) : bvec(128, 128, 128);
-                    mdl.material[1] = proj.owner ? bvec::fromcolor(game::getcolour(proj.owner, game::playertonesecondary, game::playertonesecondarylevel, game::playertonesecondarymix)) : bvec(128, 128, 128);
+                    mdl.material[0] = proj.owner ? bvec::fromcolor(game::getcolour(proj.owner, game::playertonebody, game::playertonebodylevel, game::playertonebodymix)) : bvec(128, 128, 128);
+                    mdl.material[1] = proj.owner ? bvec::fromcolor(game::getcolour(proj.owner, game::playertoneaccent, game::playertoneaccentlevel, game::playertoneaccentmix)) : bvec(128, 128, 128);
                     mdl.material[2] = proj.owner ? bvec::fromcolor(game::getcolour(proj.owner, game::playertoneteam, game::playertoneteamlevel, game::playertoneteammix)) : bvec(128, 128, 128);
 
                     if(!isweap(proj.weap) || (WF(WK(proj.flags), proj.weap, proxtype, WS(proj.flags)) && (!proj.stuck || proj.lifetime%500 >= 300))) mdl.material[3] = bvec(0, 0, 0);
@@ -2637,28 +2726,11 @@ namespace projs
 
                 case PROJ_ENTITY:
                 {
-                    if(!entities::haloallow(camera1->o, proj.id)) continue;
                     if(!entities::ents.inrange(proj.id)) continue;
 
                     gameentity &e = *(gameentity *)entities::ents[proj.id];
                     mdlname = entities::entmdlname(e.type, e.attrs);
                     fadeproj(proj, mdl.color.a, mdl.size);
-
-                    if(drawtex != DRAWTEX_HALO && entities::entityeffect && enttype[e.type].usetype == EU_ITEM)
-                    {
-                        int millis = proj.lifemillis - proj.lifetime, timeoffset = int(ceilf(entities::entityeffecttime * itemfadetime));
-                        
-                        if(millis < timeoffset)
-                        {
-                            int partoffset = timeoffset / 2;
-                            float partamt = millis / float(partoffset);
-                            if(partamt >= 1.0f) partamt = 2.0f - partamt;
-                            
-                            mdl.effecttype = MDLFX_SHIMMER;
-                            mdl.effectcolor = vec4(pulsehexcol(PULSE_HEALTH), entities::entityeffectblend);
-                            mdl.effectparams = vec4(partamt, entities::entityeffectslice, entities::entityeffectfade / entities::entityeffectslice, entities::entityeffectbright);
-                        }
-                    }
 
                     int colour = 0;
                     if(e.type == WEAPON)
@@ -2667,12 +2739,11 @@ namespace projs
                         if(isweap(attr))
                         {
                             colour = W(attr, colour);
-                            mdl.effectcolor.mul(vec::fromcolor(colour));
+                            if(enttype[e.type].usetype == EU_ITEM) entities::setitemstreak(mdl, proj.lifemillis - proj.lifetime, colour);
 
-                            if(game::focus->isobserver() || game::focus->canuse(game::gamemode, game::mutators, e.type, attr, e.attrs, sweap, lastmillis, W_S_ALL, !entities::showentfull))
+                            if(game::viewall() || game::focus->canuse(game::gamemode, game::mutators, e.type, attr, e.attrs, sweap, lastmillis, W_S_ALL, !entities::showentfull))
                             {
-                                if(drawtex == DRAWTEX_HALO && attr >= W_SUPER && attr < W_ALL)
-                                    mdl.flags |= MDL_HALO_TOP;
+                                if(attr >= W_SUPER && attr < W_ALL) auratop = true;
                                 mdl.color.a *= entities::showentavailable;
                             }
                             else mdl.color.a *= entities::showentunavailable;
@@ -2682,13 +2753,17 @@ namespace projs
                     else continue;
 
                     loopk(MAXMDLMATERIALS) mdl.material[k] = bvec::fromcolor(colour);
+                    auracolour = vec::fromcolor(colour);
+                    aura = entities::auraallow(camera1->o, proj.id, false, &proj.o);
+                    rimlight = entities::rimlightallow(camera1->o, proj.id);
 
                     break;
                 }
                 default: break;
             }
 
-            game::haloadjust(mdl.o, mdl);
+            if(aura) game::setaura(mdl, mdl.o, auracolour, auratop);
+            if(rimlight) game::setrimlight(mdl, auracolour, entities::entityrimbright, entities::entityrimsharp, entities::entityrimglow);
             rendermodel(mdlname, mdl, &proj);
         }
     }

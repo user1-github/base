@@ -109,6 +109,15 @@ static inline T clamp(T a, U b, U c)
     return max(T(b), min(a, T(c)));
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define PREFETCH(addr) __builtin_prefetch(addr) // asks for the cache line at addr ahead of reading it
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#include <xmmintrin.h>
+#define PREFETCH(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
+#else
+#define PREFETCH(addr) ((void)(addr))
+#endif
+
 #ifdef __GNUC__
 #define bitscan(mask) (__builtin_ffs(mask)-1)
 #else
@@ -424,8 +433,21 @@ inline bool matchstring(const char *s, size_t len, const char *d, size_t len2)
     return len == len2 && !memcmp(s, d, len);
 }
 
+#ifdef CSPERF
+extern void csperfnewstring();
+inline char *newstring(size_t l)                { csperfnewstring(); return new char[l+1]; }
+#else
 inline char *newstring(size_t l)                { return new char[l+1]; }
-inline char *newstring(const char *s, size_t l) { return copystring(newstring(l), s, l+1); }
+#endif
+inline char *newstring(const char *s, size_t l) // room for l, though s needn't be terminated within it
+{
+    char *d = newstring(l);
+    const char *z = (const char *)memchr(s, 0, l);
+    size_t n = z ? z - s : l;
+    memcpy(d, s, n);
+    d[n] = 0;
+    return d;
+}
 inline char *newstring(const char *s)           { if(!s) s = ""; size_t l = strlen(s); char *d = newstring(l); memcpy(d, s, l+1); return d; }
 
 inline char *newconcatstring(const char *s, const char *t)
@@ -792,7 +814,8 @@ static inline uint hthash(const stringslice &s) { return memhash(s.str, s.len); 
 
 static inline bool htcmp(const stringslice &x, const char *y)
 {
-    return x.len == (int)strlen(y) && !memcmp(x.str, y, x.len);
+    loopi(x.len) if(y[i] != x.str[i] || !y[i]) return false; // stops at the end of y without measuring it
+    return !y[x.len];
 }
 
 static inline uint hthash(int key)
@@ -2128,6 +2151,45 @@ struct streambuf
     size_t length() { return s->size(); }
 };
 
+struct memstream : stream
+{
+    vector<uchar> buf;
+    int pos;
+
+    memstream() : pos(0) {}
+
+    void close() {}
+    bool end() { return pos >= buf.length(); }
+    offset tell() { return pos; }
+    offset size() { return buf.length(); }
+
+    bool seek(offset off, int whence = SEEK_SET)
+    {
+        offset to = whence == SEEK_END ? buf.length() + off : (whence == SEEK_CUR ? pos + off : off);
+        if(to < 0 || to > buf.length()) return false;
+        pos = int(to);
+        return true;
+    }
+
+    size_t read(void *dst, size_t len)
+    {
+        len = min(len, size_t(buf.length() - pos));
+        if(!len) return 0;
+        memcpy(dst, buf.getbuf() + pos, len);
+        pos += int(len);
+        return len;
+    }
+
+    size_t write(const void *src, size_t len)
+    {
+        if(!len) return 0;
+        if(pos + int(len) > buf.length()) buf.pad(pos + int(len) - buf.length());
+        memcpy(buf.getbuf() + pos, src, len);
+        pos += int(len);
+        return len;
+    }
+};
+
 enum
 {
     CT_PRINT   = 1<<0,
@@ -2154,8 +2216,11 @@ static inline int cube2uni(uchar c)
 static inline uchar uni2cube(int c)
 {
     extern const int uni2cubeoffsets[8];
-    extern const uchar uni2cubechars[];
-    return uint(c) <= 0x7FF ? uni2cubechars[uni2cubeoffsets[c>>8] + (c&0xFF)] : 0;
+    extern const uchar uni2cubechars[878];
+    if(uint(c) > 0x7FF) return 0;
+    // the blocks with nothing in them share the table's last part, which is shorter than a block
+    int i = uni2cubeoffsets[c>>8] + (c&0xFF);
+    return i < int(sizeof(uni2cubechars)) ? uni2cubechars[i] : 0;
 }
 static inline uchar cubelower(uchar c)
 {
@@ -2178,6 +2243,7 @@ extern int crcfile(const char *s);
 extern char *makerelpath(const char *dir, const char *file, const char *prefix = NULL, const char *cmd = NULL);
 extern char *makefile(const char *s, const char *e = "", int revision = 0, int start = 1, bool store = false, bool skip = false);
 extern char *path(char *s, bool simple = false);
+extern char *savepath(const char *s);
 extern char *copypath(const char *s, bool simple = false);
 extern const char *parentdir(const char *directory);
 extern bool fileexists(const char *path, const char *mode);
@@ -2189,6 +2255,38 @@ extern void appendhomedir(const char *dir);
 extern void addpackagedir(const char *dir, int flags = 0);
 extern int maskpackagedirs(int flags);
 extern const char *findfile(const char *filename, const char *mode);
+#define REDIRECT_DEPTH 8 // hops a chain of redirects can take before it counts as a loop
+#define REDIRECT_CAPTURES 9 // $1 to $9 in a replacement
+extern bool findredirect(const char *name, string &out, bool (*accept)(const char *replacement, void *data) = NULL, void *data = NULL, int *colour = NULL);
+enum
+{
+    REDIRECT_MISSING = 0,
+    REDIRECT_PRESENT,
+    REDIRECT_REPLACED,
+    REDIRECT_DROPPED // a redirect with an empty replacement: gone, and meant to be left out
+};
+extern int redirectresolve(const char *name, string &out, int &colour);
+struct redirectprobed { int prefix, suffix, colour; string replacement; };
+extern int redirectprobe(const char *name, const char *const *prefixes, int numprefixes, const char *const *suffixes, int numsuffixes, redirectprobed &found);
+extern bool hasredirects();
+extern int redirectpasses();
+enum
+{
+    REDIRECT_PASS_ALL = 0, // the file itself, then a redirect for it
+    REDIRECT_PASS_NONE, // only the file itself
+    REDIRECT_PASS_ONLY // only a redirect for it
+};
+extern int startredirectpass(int pass, int passes);
+extern void endredirectpass(int prev);
+extern int fileredirectmissing;
+extern void filemissing(const char *name);
+// while one is in scope, content that can't be found is an optional probe, which fileredirectmissing doesn't list
+struct optionalprobe
+{
+    static int depth;
+    optionalprobe() { depth++; }
+    ~optionalprobe() { depth--; }
+};
 extern bool findzipfile(const char *filename);
 extern stream *openrawfile(const char *filename, const char *mode);
 extern stream *openzipfile(const char *filename, const char *mode);
@@ -2242,4 +2340,5 @@ struct ipmask
 };
 extern bool cubematchstr(const char *str, const char *match, bool nocase = false);
 extern int cubepattern(const char *str, const char *pattern, bool nocase = false);
+extern bool cuberegex(const char *str, const char *pattern, bool nocase = false);
 #endif

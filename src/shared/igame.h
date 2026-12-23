@@ -4,6 +4,7 @@ namespace entities
 {
     extern int numattrs(int type, bool unused = true);
     extern bool isallowed(const extentity &e);
+    extern bool isallowedmap(const extentity &e);
     extern bool isallowed(int n);
     extern bool getdynamic(const extentity &e, vec &pos, float *yaw = NULL, float *pitch = NULL);
     extern bool getdynamic(int n, vec &pos, float *yaw = NULL, float *pitch = NULL);
@@ -40,6 +41,8 @@ namespace entities
     extern bool getcamera(vec &pos, float &yaw, float &pitch, float &fov);
 }
 
+struct jsonvalue;
+
 namespace client
 {
     extern int getcn(physent *d);
@@ -54,7 +57,11 @@ namespace client
     extern void edittoggled(bool edit);
     extern void toserver(int flags, const char *text, const char *target = NULL);
     extern void editvar(ident *id, bool local);
-    extern void edittrigger(const selinfo &sel, int op, int arg1 = 0, int arg2 = 0, int arg3 = 0, const VSlot *vs = NULL);
+    extern const char *editselproblem(const selinfo &sel);
+    extern bool edittrigger(const selinfo &sel, int op, int arg1 = 0, int arg2 = 0, int arg3 = 0, const VSlot *vs = NULL);
+    extern bool editblend(const int *args);
+    extern void editpaint(const uchar *buf, int inlen, int outlen);
+    extern void editcubes(int op, const uchar *buf, int inlen, int outlen);
     extern void changemap(const char *name);
     extern int waiting(bool state = true);
     extern void connectattempt(const char *name, int port, const char *password, const ENetAddress &address);
@@ -62,7 +69,17 @@ namespace client
     extern int state();
     extern int otherclients(bool self = false, bool nospec = false);
     extern int numplayers();
+    extern bool serveropen(int listedmastermode);
+    extern bool matchplaying();
+    extern bool playingdemo();
     extern int servercompare(serverinfo *a, serverinfo *b);
+    extern const char *serverprivname(const char *privilege); // a Privilege named as the Web API does, NULL when the game knows no such Privilege
+    extern const char *serverplayername(const char *name, int cn, const char *team, const char *privilege, bool local, int colour, bool dup, bool bot = false);
+    extern const char *serverplayerjson(jsonvalue *p);
+    extern void serverlastmatch(char *dst, jsonvalue *m);
+    extern bool servereventline(char *dst, jsonvalue *e);
+    extern const char *feedaccount(); // the account the server browser signs in on a server's Event feed with, NULL for none
+    extern bool signinanswer(const char *challenge, char *answer); // the Schnorr signature for the master's own sign-in, AUTH_SIGNINANSWER long
     extern const char *getname();
     extern bool sendcmd(int nargs, const char *cmd, const char *arg);
     extern void completeplayers(const char **nextcomplete, const char *start, int commandsize, const char *lastcomplete, bool reverse);
@@ -77,15 +94,12 @@ namespace hud
     extern const char *modeimage();
 
     extern float radarlimit(float dist = -1);
-    extern float radardepth(const vec &o, float dist = -1, float tolerance = 0, float addz = 0);
+    extern float radardepth(const vec &o, float dist = -1);
     extern bool radarlimited(float dist);
 
     extern int hasinput(bool pass = false, bool cursor = false);
     extern bool textinput(const char *str, int len);
     extern bool keypress(int code, bool isdown);
-
-    extern void drawpointers(int w, int h, float x, float y, float blend = 1);
-    extern void drawclip(int weap, int x, int y, float s, bool preview = false, float blend = 1);
 
     extern void startrender(int w, int h, bool wantvisor, bool noview = false);
     extern void visorrender(int w, int h, bool wantvisor, bool noview = false);
@@ -99,7 +113,6 @@ namespace hud
     extern void drawtexture(float x, float y, float w, float h, bool flipx = false, bool flipy = false);
     extern void drawsized(float x, float y, float s, bool flipx = false, bool flipy = false);
     extern void drawblend(int x, int y, int w, int h, float v);
-    extern void colourskew(float &r, float &g, float &b, float skew = 1);
 }
 
 namespace physics
@@ -151,10 +164,10 @@ namespace game
 
     extern dynent *iterdynents(int i, int level = 0);
     extern dynent *focusedent(bool force = false);
+    extern vec listenervel();
+    extern bool broadcastview();
     extern int numdynents(int level = 0 );
-
-    extern float damagescale(dynent *d, int delay);
-    extern float criticalscale(dynent *d);
+    extern int touchtexkind(dynent *d, vec &rest);
 
     extern int hexpalette(int palette, int index);
     extern vec getpalette(int palette, int index);
@@ -194,17 +207,21 @@ namespace game
     extern const char *gametitle();
     extern const char *gametext();
     extern int numanims();
+    extern const char *animname(int i);
     extern void findanims(const char *pattern, vector<int> &anims);
-    extern void render(int n = 0);
+    extern void render();
+    extern void rendertags();
     extern void renderpost();
     extern void renderavatar();
-    extern void renderplayerpreview(float scale = 1, const vec4 &mcolor = vec4(1, 1, 1, 1), const char *actions = NULL, float yaw = -1, float offsetyaw = 0);
-    extern vec playerpreviewvanitypos(int vanity, bool relative = false);
+    extern void renderplayerpreview(float scale = 1, const vec4 &mcolor = vec4(1, 1, 1, 1), const char *actions = NULL, float yaw = -1, float offsetyaw = 0, animinterpinfo *interp = NULL);
+    extern void prepareplayerpreview(const char *actions);
+    extern void endplayerpreview(animinterpinfo *interp, vector<vec> &tags, vec &origin);
     extern bool thirdpersonview(bool viewonly = false, physent *d = NULL);
     extern vec thirdpos(const vec &pos, float yaw, float pitch, float dist = 1, float side = 0);
     extern vec camerapos(physent *d, bool hasfoc = false, bool hasyp = false, float yaw = 0, float pitch = 0);
 }
 #endif
+struct httprequest;
 namespace server
 {
     extern bool updatecontrols;
@@ -220,6 +237,7 @@ namespace server
     extern void *newinfo();
     extern void deleteinfo(void *ci);
     extern int numchannels();
+    extern bool validenttype(int type);
     extern int spectatorslots();
     extern int maxslots();
     extern int reserveclients();
@@ -230,6 +248,7 @@ namespace server
     extern int clientconnect(int n, uint ip, bool local = false);
     extern void clientsteamticket(const char *id, bool result);
     extern bool allowbroadcast(int n);
+    extern bool holdpacket(int n, ENetPacket *packet);
     extern int peerowner(int n);
     extern void recordpacket(int chan, void *data, int len);
     extern void parsepacket(int sender, int chan, packetbuf &p);
@@ -250,4 +269,9 @@ namespace server
     extern void processmasterinput(const char *cmd, int cmdlen, const char *args);
     extern void masterconnected();
     extern void masterdisconnected();
+    extern void httpaccess(httprequest &req);
+    enum { LOCALSESSION_MADE = 0, LOCALSESSION_REFUSED, LOCALSESSION_FULL, LOCALSESSION_FULLREPORT };
+    extern int localsession(const char *signin, const char *name, const char *flags, char *token, char *priv, int &expires);
+    extern void localunvouch(const char *signin);
+    extern bool localtoken(const char *token, int &privilege, char *handle);
 }

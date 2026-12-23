@@ -49,6 +49,13 @@ void mdlwind(float *wind)
 }
 COMMAND(0, mdlwind, "f");
 
+void mdlwindback(float *x, float *y, float *z)
+{
+    checkmdl;
+    loadingmodel->windback = vec(*x, *y, *z).safenormalize();
+}
+COMMAND(0, mdlwindback, "fff");
+
 void mdlmaterial(int *material1, int *material2, int *material3, float *split)
 {
     checkmdl;
@@ -70,12 +77,12 @@ void mdlcullface(int *cullface)
 }
 COMMAND(0, mdlcullface, "i");
 
-void mdlcullhalo(int *cullhalo)
+void mdlcullaura(int *cullaura)
 {
     checkmdl;
-    loadingmodel->setcullhalo(*cullhalo != 0);
+    loadingmodel->setcullaura(*cullaura != 0);
 }
-COMMAND(0, mdlcullhalo, "i");
+COMMAND(0, mdlcullaura, "i");
 
 void mdlcolor(float *r, float *g, float *b)
 {
@@ -151,13 +158,6 @@ void mdlblendmode(int *blendmode)
     loadingmodel->setblendmode(max((int)MDL_BLEND_TEST, min((int)MDL_BLEND_ALPHA, *blendmode)));
 }
 COMMAND(0, mdlblendmode, "f");
-
-void mdldepthoffset(int *offset)
-{
-    checkmdl;
-    loadingmodel->depthoffset = *offset!=0;
-}
-COMMAND(0, mdldepthoffset, "i");
 
 void mdlglow(float *percent, float *delta, float *pulse)
 {
@@ -274,9 +274,16 @@ COMMAND(0, mdlextendbb, "fff");
 void mdllod(char *name, float *dist)
 {
     checkmdl;
-    loadingmodel->addlod(name, *dist);
+    loadingmodel->addlod(name, 0, *dist);
 }
 COMMAND(0, mdllod, "sf");
+
+void mdllodpixels(char *name, float *pixels)
+{
+    checkmdl;
+    loadingmodel->addlod(name, *pixels, 0);
+}
+COMMAND(0, mdllodpixels, "sf");
 
 void mdlparenttag(char *name, float *tx, float *ty, float *tz, float *rx, float *ry, float *rz)
 {
@@ -396,10 +403,86 @@ void resetmapmodels(int n)
 
 const char *mapmodelname(int i) { return mapmodels.inrange(i) ? mapmodels[i].name : NULL; }
 
-COMMAND(0, mapmodel, "s");
-ICOMMAND(0, mmodel, "s", (char *name), mapmodel(name));
-ICOMMAND(0, mapmodelreset, "i", (int *n), if((identflags&IDF_MAP) || editmode) resetmapmodels(*n));
-ICOMMAND(0, mapmodelindex, "s", (char *a),
+// a map model whose folder is gone is saved as the folder its redirect leads to, found from the files each model type
+// loads first; a folder needs a name/* redirect, so the replacement ends with the same file
+void portmapmodels()
+{
+    static const char *const prefixes[] = { "" };
+    static const char *const files[] = { "/md2.cfg", "/md3.cfg", "/md5.cfg", "/obj.cfg", "/smd.cfg", "/iqm.cfg", "/tris.md2", "/tris.md3", "/tris.obj" };
+    loopv(mapmodels)
+    {
+        mapmodelinfo &mmi = mapmodels[i];
+        redirectprobed found;
+        if(redirectprobe(mmi.name, prefixes, 1, files, sizeof(files)/sizeof(files[0]), found) != REDIRECT_REPLACED) continue;
+        const char *file = files[found.suffix];
+        int len = strlen(found.replacement) - strlen(file);
+        if(len <= 0 || strcmp(&found.replacement[len], file))
+        {
+            scriptconoutf(colouryellow, "Map model %s is redirected to %s, which isn't a model folder", mmi.name, found.replacement);
+            continue;
+        }
+        string name;
+        copystring(name, found.replacement, len + 1);
+        conoutf(colourwhite, "Ported map model %s to %s", mmi.name, name);
+        copystring(mmi.name, name);
+    }
+}
+
+COMMAND(IDF_SAFE, mapmodel, "s");
+ICOMMAND(IDF_SAFE, mmodel, "s", (char *name), mapmodel(name));
+// a map's config cuts the list back as it loads, while in the editor nothing may still use a slot it cuts
+ICOMMAND(IDF_SAFE, mapmodelreset, "i", (int *n),
+{
+    if(identflags&IDF_MAP) resetmapmodels(*n);
+    else if(!noslotedit())
+    {
+        if(*n < mapmodels.length() && !entslotfree(ET_MAPMODEL, "map model slot", max(*n, 0), mapmodels.length()-1)) return;
+        resetmapmodels(*n);
+        allchanged();
+    }
+});
+
+// drops the map model slots remap marks -1, the rest keeping their order, and moves map model entities to where their slot went
+static void dropmapmodels(const vector<int> &remap)
+{
+    loopvrev(mapmodels) if(remap.inrange(i) && remap[i] < 0) mapmodels.remove(i);
+    remapentslots(ET_MAPMODEL, remap);
+    allchanged();
+}
+
+ICOMMAND(0, remmapmodel, "i", (int *index),
+{
+    intret(0);
+    if(!mapmodels.inrange(*index) || noslotedit() || !entslotfree(ET_MAPMODEL, "map model slot", *index)) return;
+    static vector<int> remap;
+    remap.setsize(0);
+    loopv(mapmodels) remap.add(i == *index ? -1 : (i > *index ? i-1 : i));
+    dropmapmodels(remap);
+    intret(1);
+});
+
+ICOMMAND(0, clearmapmodels, "", (),
+{
+    intret(0);
+    if(noslotedit() || !entslotfree(ET_MAPMODEL, "map model slot")) return;
+    static vector<int> remap;
+    remap.setsize(0);
+    loopv(mapmodels) remap.add(-1);
+    dropmapmodels(remap);
+    intret(1);
+});
+
+// removes the map model slots from to to that nothing uses, all of them without a range
+static void mapmodelcull(int *from, int *to, int *numargs)
+{
+    if(noslotedit()) return;
+    static vector<int> remap;
+    int held = 0, removed = cullentslots(ET_MAPMODEL, *numargs > 0 ? *from : 0, *numargs > 1 ? *to : -1, remap, held);
+    if(removed) dropmapmodels(remap);
+    cullentslotsmsg("map model slot", removed, held);
+}
+COMMAND(0, mapmodelcull, "iiN");
+ICOMMAND(IDF_SAFE, mapmodelindex, "s", (char *a),
 {
     if(!*a) intret(mapmodels.length());
     else
@@ -413,12 +496,28 @@ ICOMMAND(0, mapmodelindex, "s", (char *a),
 
 hashnameset<model *> models;
 vector<const char *> preloadmodels;
+vector<uchar> preloadquiet;
 hashset<char *> failedmodels;
 
-void preloadmodel(const char *name)
+// a required model that couldn't load, noted for fileredirectmissing when its folder is gone rather than broken
+static void modelmissing(const char *name)
 {
-    if(!name || !name[0] || models.access(name) || preloadmodels.htfind(name) >= 0) return;
+    if(fileredirectmissing && !fileexists(findfile(name, "d"), "d")) filemissing(name);
+}
+
+// quiet models are optional, so not finding one isn't an error
+void preloadmodel(const char *name, bool quiet)
+{
+    if(!name || !name[0] || models.access(name) || failedmodels.find(name, NULL) || preloadmodels.htfind(name) >= 0) return;
     preloadmodels.add(newstring(name));
+    preloadquiet.add(quiet ? 1 : 0);
+}
+
+int modelanimlength(const char *name, int anim, dynent *d, int basetime)
+{
+    if(!name || !name[0]) return 0;
+    model **m = models.access(name); // only models already loaded, never load mid-frame
+    return m && *m ? (*m)->animlength(anim, d, basetime) : 0;
 }
 
 void flushpreloadedmodels(bool msg)
@@ -427,7 +526,12 @@ void flushpreloadedmodels(bool msg)
     {
         loadprogress = float(i+1)/preloadmodels.length();
         model *m = loadmodel(preloadmodels[i], -1, msg);
-        if(!m) { if(msg) conoutf(colourred, "Could not load model: %s", preloadmodels[i]); }
+        if(!m)
+        {
+            if(preloadquiet[i]) continue;
+            modelmissing(preloadmodels[i]);
+            if(msg) conoutf(colourred, "Could not load model: %s", preloadmodels[i]);
+        }
         else
         {
             m->preloadmeshes();
@@ -435,6 +539,7 @@ void flushpreloadedmodels(bool msg)
         }
     }
     preloadmodels.deletearrays();
+    preloadquiet.setsize(0);
     loadprogress = 0;
 }
 
@@ -458,7 +563,11 @@ void preloadusedmapmodels(bool msg, bool bih)
         mapmodelinfo &mmi = mapmodels[mmindex];
         if(!mmi.name[0]) continue;
         model *m = loadmodel(NULL, mmindex, msg);
-        if(!m) { if(msg) conoutf(colourred, "Could not load map model: %s", mmi.name); }
+        if(!m)
+        {
+            modelmissing(mmi.name);
+            if(msg) conoutf(colourred, "Could not load map model: %s", mmi.name);
+        }
         else
         {
             if(bih) m->preloadBIH();
@@ -473,7 +582,11 @@ void preloadusedmapmodels(bool msg, bool bih)
     {
         loadprogress = float(i+1)/col.length();
         model *m = loadmodel(col[i], -1, msg);
-        if(!m) { if(msg) conoutf(colourred, "Could not load collide model: %s", col[i]); }
+        if(!m)
+        {
+            modelmissing(col[i]);
+            if(msg) conoutf(colourred, "Could not load collide model: %s", col[i]);
+        }
         else if(!m->bih) m->setBIH();
     }
     loadprogress = 0;
@@ -494,13 +607,21 @@ model *loadmodel(const char *name, int i, bool msg, model *parent)
     else
     {
         if(!name[0] || loadingmodel || failedmodels.find(name, NULL)) return NULL;
+        if(!sandboxpath(name))
+        {
+            conoutf(colourred, "Not loading model %s from outside the game's folders", name);
+            failedmodels.add(newstring(name));
+            return NULL;
+        }
         loopi(NUMMODELTYPES)
         {
             if(msg) progress(loadprogress, "Loading model: %s", name);
             m = modeltypes[i](name);
             if(!m) continue;
             loadingmodel = m;
-            if(m->load(parent)) break;
+            bool loaded = false;
+            LIFTMAP(loaded = m->load(parent));
+            if(loaded) break;
             DELETEP(m);
         }
         loadingmodel = NULL;
@@ -510,6 +631,7 @@ model *loadmodel(const char *name, int i, bool msg, model *parent)
             return NULL;
         }
         models.access(m->name, m);
+        m->loadlods(msg);
     }
     if(mapmodels.inrange(i) && !mapmodels[i].m) mapmodels[i].m = m;
     return m;
@@ -518,30 +640,194 @@ model *loadmodel(const char *name, int i, bool msg, model *parent)
 void clear_models()
 {
     enumerate(models, model *, m, delete m);
+    changedmapmodels();
+}
+
+#define MDLRECORDSTART 4096 // records the stream starts with room for
+#define MDLRECORDLIMIT (1<<29) // the most texels the stream holds, as list entries keep their top 3 bits for a shadow side
+
+VARR(mdlrecordtexels, int(sizeof(mdlrecord)/16));
+VARR(mdlrimbrightmax, 4); // the brightest a rim light can be, which its strength in a model's record is a fraction of
+
+int mdlrecordgen = 1; // changes whenever the records already uploaded can't be used again, which a frame starts afresh and orphaning the buffer does
+
+// the stream of instance records and lists of them model shaders read, appended to and orphaned when full
+static struct mdlrecordstream
+{
+    GLuint buf = 0, tex = 0;
+    int size = 0, offset = 0; // in texels
+    int texsize = 0; // the size of the storage the texture was last attached to
+    int viewused = 0; // texels the view being drawn has uploaded
+    vector<uint> staged; // records and lists to upload together, as the words of texels
+
+    void cleanup()
+    {
+        if(tex) { glDeleteTextures(1, &tex); tex = 0; }
+        if(buf) { glDeleteBuffers_(1, &buf); buf = 0; }
+        size = offset = texsize = 0;
+        mdlrecordgen++;
+    }
+
+    // gives the buffer new storage
+    void orphan()
+    {
+        if(!buf) glGenBuffers_(1, &buf);
+        glBindBuffer_(GL_TEXTURE_BUFFER, buf);
+        glBufferData_(GL_TEXTURE_BUFFER, size*16, NULL, GL_STREAM_DRAW);
+        glBindBuffer_(GL_TEXTURE_BUFFER, 0);
+        if(!tex) glGenTextures(1, &tex);
+        if(texsize != size)
+        {   // attached again when the storage changes size, rather than trusting every driver to see the new size of storage it already had
+            GLint active = GL_TEXTURE0;
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+            glActiveTexture_(GL_TEXTURE0 + TEX_MDLRECORDS);
+            glBindTexture(GL_TEXTURE_BUFFER, tex);
+            glTexBuffer_(GL_TEXTURE_BUFFER, GL_RGBA32UI, buf);
+            glActiveTexture_(active);
+            texsize = size;
+        }
+        offset = 0;
+        mdlrecordgen++;
+    }
+
+    // makes room for n texels at once, so the records already in the buffer stay usable while they're added
+    void reserve(int n)
+    {
+        if(n <= size - offset) return;
+        // filling it partway through a view loses the records the view already has, so it grows until a view fits
+        if(n > size || viewused > 0) size = min(max(size*2, n, int(MDLRECORDSTART)*mdlrecordtexels), max(min(hwtexbuffersize, int(MDLRECORDLIMIT)), mdlrecordtexels));
+        orphan();
+    }
+
+    // a view starts, which gives the buffer new storage now if what the last one used wouldn't fit in what's left
+    void startview()
+    {
+        int lastused = viewused;
+        viewused = 0;
+        if(buf && size - offset < lastused + lastused/4) orphan();
+    }
+
+    mdlrecord &addrecord()
+    {
+        int at = staged.length();
+        staged.pad(sizeof(mdlrecord)/sizeof(uint));
+        return *(mdlrecord *)&staged[at];
+    }
+
+    const mdlrecord &last() const { return *(const mdlrecord *)&staged[staged.length() - sizeof(mdlrecord)/sizeof(uint)]; }
+
+    // the texel the next staged texel goes to, once room has been reserved for everything staged
+    int next() const { return offset + staged.length()/4; }
+
+    // adds a list of the texels records start at, four to a texel
+    void addlist(const uint *list, int n)
+    {
+        staged.put(list, n);
+        while(staged.length()%4) staged.add(0);
+    }
+
+    // uploads everything staged, returning false where it didn't all fit in what the hardware can hold, which drops the rest and
+    // forgets where every record already uploaded is, as some of those places were never written
+    bool flush()
+    {
+        if(staged.empty()) return true;
+        int n = staged.length()/4;
+        reserve(n);
+        bool fits = n <= size - offset;
+        n = min(n, size - offset);
+        glBindBuffer_(GL_TEXTURE_BUFFER, buf);
+        glBufferSubData_(GL_TEXTURE_BUFFER, offset*16, n*16, staged.getbuf()); // cheaper than mapping for the few records a pass has, and never mixed with it, which makes drivers wait
+        glBindBuffer_(GL_TEXTURE_BUFFER, 0);
+        staged.setsize(0);
+        offset += n;
+        viewused += n;
+        if(!fits) mdlrecordgen++;
+        return fits;
+    }
+} mdlrecords;
+
+mdlrecord &addmdlrecord() { return mdlrecords.addrecord(); }
+
+// where an instance's record is, for each of the last two models it was drawn with, while they can still be used
+struct mdlrecordcache
+{
+    model *m[2];
+    int record[2], gen[2];
+
+    mdlrecordcache() { gen[0] = gen[1] = 0; m[0] = m[1] = NULL; record[0] = record[1] = 0; }
+
+    int find(model *mdl) const
+    {
+        loopi(2) if(m[i] == mdl && gen[i] == mdlrecordgen) return record[i];
+        return -1;
+    }
+
+    void store(model *mdl, int rec)
+    {
+        int i = m[0] == mdl || gen[0] != mdlrecordgen ? 0 : 1;
+        m[i] = mdl;
+        record[i] = rec;
+        gen[i] = mdlrecordgen;
+    }
+};
+static vector<mdlrecordcache> mapmodelrecords; // by entity, as each light gathers map models again
+
+// copies of the records of map models that can't change during play, for each of the last two models they were drawn with,
+// so they're copied into the stream each frame rather than worked out again
+struct mdlheldrecord
+{
+    model *m[2];
+    int epoch[2];
+    mdlrecord r[2];
+
+    mdlheldrecord() { m[0] = m[1] = NULL; epoch[0] = epoch[1] = -1; }
+
+    const mdlrecord *find(model *mdl, int ep) const
+    {
+        loopi(2) if(m[i] == mdl && epoch[i] == ep) return &r[i];
+        return NULL;
+    }
+
+    void store(model *mdl, int ep, const mdlrecord &rec)
+    {
+        int i = m[0] == mdl || epoch[0] != ep ? 0 : 1;
+        m[i] = mdl;
+        epoch[i] = ep;
+        r[i] = rec;
+    }
+};
+static vector<mdlheldrecord> mapmodelheld;
+
+void forgetmapmodelrecords(int ent)
+{
+    if(mapmodelheld.inrange(ent)) mapmodelheld[ent] = mdlheldrecord();
 }
 
 void cleanupmodels()
 {
     enumerate(models, model *, m, m->cleanup());
+    mdlrecords.cleanup();
 }
 
-void clearmodel(char *name)
+void clearmodel(const char *name, bool msg)
 {
     model *m = models.find(name, NULL);
-    if(!m) { conoutf(colourred, "Model %s is not loaded", name); return; }
+    if(!m) { if(msg) conoutf(colourred, "Model %s is not loaded", name); return; }
     loopv(mapmodels)
     {
         mapmodelinfo &mmi = mapmodels[i];
         if(mmi.m == m) mmi.m = NULL;
         if(mmi.collide == m) mmi.collide = NULL;
     }
+    enumerate(models, model *, om, om->forgetlod(m));
     models.remove(name);
     m->cleanup();
     delete m;
-    conoutf(colouryellow, "Cleared model %s", name);
+    changedmapmodels();
+    if(msg) conoutf(colouryellow, "Cleared model %s", name);
 }
 
-COMMAND(0, clearmodel, "s");
+ICOMMAND(0, clearmodel, "s", (char *name), clearmodel(name, true));
 
 void enummodels()
 {
@@ -567,14 +853,13 @@ bool modeloccluded(const vec &center, float radius)
 struct batchedmodel
 {
     modelstate state;
-    int attached;
-    union
-    {
-        int visible;
-        int culled;
-    };
+    int attached, ent; // the map model entity, or -1 where the record cache is its own
+    mdlrecordcache records;
+    int visible; // the sides or splits of the shadow being drawn it's in
+    int culled; // the test the main pass culled it by, if any, which the later passes of the view take theirs from
     dynent *d;
     int next;
+    model *shadowm; // the LOD drawn in the shadow pass under way, when it isn't the batch's
 };
 struct modelbatch
 {
@@ -585,8 +870,31 @@ static vector<batchedmodel> batchedmodels;
 static vector<modelbatch> batches;
 static vector<modelattach> modelattached;
 
+// a map model a light's shadow draws, listed straight from the light's gathering rather than batched, as with thousands of them
+// copying each one's state into a batched model and reading it back cost more than drawing them; what drawing the shadow
+// needs to know of it is worked out as it's listed, so its state is only looked at to work out its record
+#define SHADOWMME_DYNAMIC (1<<0) // animated or spinning, so drawn with the models that move
+#define SHADOWMME_MOVING (1<<1) // moving now, so lights can't keep the sides they've cached of it
+#define SHADOWMME_NOSHADOW (1<<2) // its LOD is alpha blended, which no shadow draws
+#define SHADOWMME_NOINSTANCE (1<<3) // drawn on its own
+struct shadowmapmodelentry
+{
+    model *m; // with its LOD for this light
+    int ent;
+    ushort visible, flags; // the sides or splits of the light's shadow it's in, and its SHADOWMME_ flags
+};
+static vector<shadowmapmodelentry> shadowmapmodelentries;
+
+int modelbatchgen = 0; // changes each time the batches are reset, which every view does before its shadows
+static int shadowlistgen = 0; // changes whenever the batches or which shadows their models are in do
+
 void resetmodelbatches()
 {
+    shadowlistgen++;
+    shadowmapmodelentries.setsize(0);
+    mdlrecords.startview();
+    mdlrecordgen++;
+    modelbatchgen++;
     batchedmodels.setsize(0);
     batches.setsize(0);
     modelattached.setsize(0);
@@ -594,6 +902,7 @@ void resetmodelbatches()
 
 void addbatchedmodel(model *m, batchedmodel &bm, int idx)
 {
+    shadowlistgen++;
     modelbatch *b = NULL;
     if(batches.inrange(m->batch))
     {
@@ -619,16 +928,294 @@ static inline bool isbatchdynamic(modelbatch &b)
     return b.m->animated() || b.flags&MDL_FORCEDYNAMIC;
 }
 
+static inline int batchedanim(const entmodelstate &state)
+{
+    int anim = state.anim;
+    if(shadowmapping > SM_REFLECT || drawtex == DRAWTEX_AURA || transdepthmodels) anim |= ANIM_NOSKIN;
+    else if(state.flags&MDL_FULLBRIGHT) anim |= ANIM_FULLBRIGHT;
+    return anim;
+}
+
+static inline int batchedanim(const batchedmodel &b) { return batchedanim(b.state); }
+
+// the state a map model a light's shadow lists is drawn with, as a batched one would have, for the few times drawing it needs all of it
+static modelstate &shadowmapmodelstate(int ent)
+{
+    static modelstate state;
+    state.reset();
+    (entmodelstate &)state = getshadowmapmodelstate(ent);
+    state.flags |= MDL_MAPMODEL;
+    return state;
+}
+
 static inline void renderbatchedmodel(model *m, batchedmodel &b)
 {
     if(b.attached>=0) b.state.attached = &modelattached[b.attached];
-
-    int anim = b.state.anim;
-    if(shadowmapping > SM_REFLECT || drawtex == DRAWTEX_HALO) anim |= ANIM_NOSKIN;
-    else if(b.state.flags&MDL_FULLBRIGHT) anim |= ANIM_FULLBRIGHT;
-
-    m->render(anim, &b.state, b.d);
+    m->render(batchedanim(b), &b.state, b.d);
 }
+
+VAR(IDF_PERSIST, instancemodels, 0, 1, 1); // draw the models that differ only in their records together, 0 draws each on its own from the same records
+#define MDLINSTANCEMAX 1024 // the most instances one draw takes
+
+int mdlinstdraws = 0, mdlinstances = 0;
+
+// a batched model waiting to share a draw, with what it must share with the others in it
+struct batchedinstance
+{
+    batchedmodel *bm; // NULL for a map model a light's shadow lists
+    int ent; // the map model entity, or -1
+    model *m;
+    Texture *mixer;
+    int aamask; // aamask is -1 where the pass leaves it alone
+    GLuint envmap;
+    uint record;
+    int sides; // the sides of a point light's shadow it's drawn into at once, or 0 for a pass that has one view
+    GLenum cull; // the faces culled for those sides, or 0 where the pass leaves it alone
+};
+
+// a run of batched instances drawn at once
+struct instancerun
+{
+    int first, count, draws; // draws counts each instance once for each of its sides
+    uint list; // the texel its list of records starts at, or its record where it has one instance
+};
+
+// packs the sides into shadowsides, three bits each, for instances to pick from by gl_InstanceID, returning how many there are
+static inline int setshadowsides(int sides)
+{
+    int packed = 0, n = 0;
+    loopk(8) if(sides&(1<<k)) packed |= k<<(3*n++);
+    GLOBALPARAMI(shadowsides, packed);
+    return n;
+}
+
+// holds the models of a pass that can share draws, then uploads the records they lack and the lists of where each run's are at once, and draws them in runs that share a model, mixer and envmap
+static struct mdlinstancer
+{
+    vector<batchedinstance> pending;
+    vector<instancerun> runs;
+    vector<uint> lists;
+    bool shadow = false; // shadow passes bind no mixer or envmap, and get their models grouped already
+    model *started = NULL; // the model whose render state is set up for draws on their own, which flush and the draws it makes set up again
+
+    // sets up the render state for drawing m on its own, only when a pass draws one, as the instanced runs set up their own
+    void begin(model *m)
+    {
+        if(started == m) return;
+        end();
+        m->startrender();
+        started = m;
+    }
+
+    void end()
+    {
+        if(!started) return;
+        started->endrender();
+        started = NULL;
+    }
+
+    static bool samerun(const batchedinstance &a, const batchedinstance &b) { return a.m == b.m && a.mixer == b.mixer && a.envmap == b.envmap && a.aamask == b.aamask && a.cull == b.cull; }
+
+    static bool runless(const batchedinstance &a, const batchedinstance &b)
+    {
+        if(a.m != b.m) return a.m < b.m;
+        if(a.aamask != b.aamask) return a.aamask < b.aamask;
+        if(a.mixer != b.mixer) return a.mixer < b.mixer;
+        return a.envmap < b.envmap;
+    }
+
+    #define MDLPREFETCHAHEAD 8 // instances ahead whose records are asked for, as they're found by entity rather than in the order they're drawn
+
+    static void prefetchrecords(const batchedinstance &inst)
+    {
+        if(inst.ent < 0) return;
+        if(mapmodelrecords.inrange(inst.ent)) PREFETCH(&mapmodelrecords[inst.ent]);
+        if(mapmodelheld.inrange(inst.ent))
+        {
+            const char *held = (const char *)&mapmodelheld[inst.ent];
+            for(size_t k = 0; k < sizeof(mdlheldrecord); k += 64) PREFETCH(held + k);
+        }
+        if(!inst.bm && inst.m->wind) PREFETCH(&getshadowmapmodelstate(inst.ent)); // the wind patching a held record reads its state
+    }
+
+    static mdlrecordcache &records(batchedinstance &inst)
+    {
+        if(inst.ent < 0) return inst.bm->records;
+        while(mapmodelrecords.length() <= inst.ent) mapmodelrecords.add();
+        return mapmodelrecords[inst.ent];
+    }
+
+    // draws it now if it can't share a draw, otherwise holds it until flush
+    // with sides, it's drawn into each of those sides of a point light's shadow or splits of the sun's, culling the faces cull gives
+    void add(model *m, batchedmodel &bm, int aamask = -1, int sides = 0, GLenum cull = 0)
+    {
+        if(bm.attached >= 0 || bm.state.flags&MDL_CULL_QUERY || (bm.d && bm.d->ragdoll) || bm.state.anim&(ANIM_RAGDOLL|ANIM_NORENDER) || !m->instanceable())
+        {
+            begin(m);
+            if(aamask >= 0) setaamask(aamask != 0);
+            if(cull) glCullFace(cull);
+            if(sides) animmodel::instancecount = setshadowsides(sides); // its record is a uniform, so its instances are its sides
+            renderbatchedmodel(m, bm);
+            animmodel::instancecount = 1;
+            return;
+        }
+        batchedinstance &i = pending.add();
+        i.bm = &bm;
+        i.ent = bm.ent;
+        i.m = m;
+        i.aamask = aamask;
+        i.sides = sides;
+        i.cull = cull;
+        if(shadow)
+        {
+            i.mixer = NULL;
+            i.envmap = 0;
+            return;
+        }
+        i.mixer = bm.state.mixer;
+        i.envmap = m->envmapped() ? lookupenvmap(closestenvmap(bm.state.o)) : 0;
+    }
+
+    // adds a map model a light's shadow lists, which has no batched model
+    void addmapmodel(model *m, int ent, bool noinstance, int sides, GLenum cull)
+    {
+        if(noinstance)
+        {
+            begin(m);
+            if(cull) glCullFace(cull);
+            if(sides) animmodel::instancecount = setshadowsides(sides);
+            modelstate &state = shadowmapmodelstate(ent);
+            m->render(batchedanim(state), &state, NULL);
+            animmodel::instancecount = 1;
+            return;
+        }
+        batchedinstance &i = pending.add();
+        i.bm = NULL;
+        i.ent = ent;
+        i.m = m;
+        i.aamask = -1;
+        i.sides = sides;
+        i.cull = cull;
+        i.mixer = NULL;
+        i.envmap = 0;
+    }
+
+    void flush()
+    {
+        end();
+        if(pending.empty()) return;
+        // the passes add each model's instances together, so only the spans of one model whose mixer or envmap differ need sorting,
+        // and shadow passes bind none of them; a model a pass has in more than one place just gets more than one run
+        if(!shadow) for(int i = 0; i < pending.length();)
+        {
+            int n = 1;
+            bool same = true;
+            while(i+n < pending.length() && pending[i+n].m == pending[i].m && pending[i+n].aamask == pending[i].aamask)
+            {
+                if(same && !samerun(pending[i+n], pending[i+n-1])) same = false;
+                n++;
+            }
+            if(!same) pending.sort(runless, i, n);
+            i += n;
+        }
+
+        // the runs, and room for every record and list at once, so the records already in the buffer stay usable
+        runs.setsize(0);
+        int most = instancemodels ? MDLINSTANCEMAX : 1, listtexels = 0;
+        for(int i = 0; i < pending.length();)
+        {
+            int n = 1;
+            while(i+n < pending.length() && n < most && samerun(pending[i], pending[i+n])) n++;
+            instancerun &r = runs.add();
+            r.first = i;
+            r.count = n;
+            r.draws = 0;
+            loopj(n) r.draws += pending[i+j].sides ? POPCOUNT(pending[i+j].sides) : 1;
+            if(n > 1) listtexels += (r.draws+3)/4;
+            i += n;
+        }
+        mdlrecords.reserve(pending.length()*mdlrecordtexels + listtexels);
+
+        // the records earlier passes this frame wrote, and the rest worked out, then the lists, all uploaded at once
+        int staged = 0, first = mdlrecords.next();
+        loopi(min(pending.length(), int(MDLPREFETCHAHEAD))) prefetchrecords(pending[i]);
+        loopv(pending)
+        {
+            if(i + MDLPREFETCHAHEAD < pending.length()) prefetchrecords(pending[i + MDLPREFETCHAHEAD]);
+            batchedinstance &inst = pending[i];
+            dynent *d = inst.bm ? inst.bm->d : NULL;
+            int rec = records(inst).find(inst.m);
+            if(rec >= 0) inst.record = rec;
+            else
+            {
+                int hold = inst.ent >= 0 && !d && !inst.m->spins() ? mapmodelhold(inst.ent) : -1; // a model that spins by itself turns every frame
+                if(hold >= 0) while(mapmodelheld.length() <= inst.ent) mapmodelheld.add();
+                const mdlrecord *held = hold >= 0 ? mapmodelheld[inst.ent].find(inst.m, hold) : NULL;
+                if(held)
+                {
+                    mdlrecord &r = addmdlrecord();
+                    r = *held;
+                    if(inst.m->wind) inst.m->patchwind(r, inst.bm ? &inst.bm->state : &getshadowmapmodelstate(inst.ent), d); // the wind follows the camera and the time
+                }
+                else
+                {
+                    int before = mdlrecords.staged.length();
+                    modelstate &state = inst.bm ? inst.bm->state : shadowmapmodelstate(inst.ent);
+                    inst.m->collectinstance(batchedanim(state), &state, d);
+                    if(mdlrecords.staged.length() == before)
+                    {   // one that can't be drawn still takes its slot, so the rest stay where they're expected, and its size of 0 draws nothing
+                        mdlrecord &empty = addmdlrecord();
+                        memset((void *)&empty, 0, sizeof(mdlrecord));
+                        empty.rotation[3] = SHRT_MAX; // the identity, as shaders normalize the rotation and a zero one gives NaN positions
+                    }
+                    else if(hold >= 0) mapmodelheld[inst.ent].store(inst.m, hold, mdlrecords.last());
+                }
+                // where it'll be once uploaded, kept now so an instance a pass has more than once, like one in both a point light's cull groups, finds it
+                inst.record = first + staged++*mdlrecordtexels;
+                records(inst).store(inst.m, inst.record);
+            }
+            if(d) d->lastrendered = lastmillis;
+        }
+
+        loopv(runs)
+        {
+            instancerun &r = runs[i];
+            if(r.count <= 1) { r.list = pending[r.first].record; continue; } // its sides, if any, come from shadowsides, so it needs no list uploaded
+            lists.setsize(0);
+            loopj(r.count)
+            {
+                batchedinstance &inst = pending[r.first+j];
+                if(!inst.sides) { lists.add(inst.record); continue; }
+                loopk(8) if(inst.sides&(1<<k)) lists.add(inst.record | (uint(k)<<29));
+            }
+            r.list = mdlrecords.next();
+            mdlrecords.addlist(lists.getbuf(), lists.length());
+        }
+        if(!mdlrecords.flush()) { pending.setsize(0); return; } // drawing them would read records past the end of the buffer
+
+        model *m = NULL;
+        GLenum cull = 0;
+        loopv(runs)
+        {
+            instancerun &r = runs[i];
+            batchedinstance &last = pending[r.first + r.count - 1];
+            if(last.cull && last.cull != cull) glCullFace(cull = last.cull);
+            if(last.m != m)
+            {
+                if(m) m->endrender();
+                m = last.m;
+                m->startrender();
+            }
+            if(last.aamask >= 0) setaamask(last.aamask != 0);
+            if(r.count <= 1 && last.sides) setshadowsides(last.sides);
+            GLOBALPARAMI(mdlrecord, r.list, r.count > 1 ? 1 : 0);
+            modelstate &state = last.bm ? last.bm->state : shadowmapmodelstate(last.ent);
+            m->drawinstances(batchedanim(state), &state, last.bm ? last.bm->d : NULL, r.draws, last.envmap);
+        }
+        if(m) m->endrender();
+        pending.setsize(0);
+    }
+} mdlinstancer;
 
 VAR(0, maxmodelradiusdistance, 10, 256, 1000);
 
@@ -658,6 +1245,10 @@ static inline void disablecullmodelquery()
 {
     endbb();
 }
+
+// whether the main pass culled a model for a later pass that leaves out the tests in skip, as cullmodel returns the first test that culls it,
+// so it passed every test before that one
+static inline bool culledwithout(int culled, int skip) { return (culled&~skip) != 0; }
 
 static inline int cullmodel(model *m, const vec &center, float radius, int flags, dynent *d = NULL)
 {
@@ -694,38 +1285,113 @@ static inline int shadowmaskmodel(const vec &center, float radius)
     return 0;
 }
 
+model *loadbestlod(model *m, const vec &center, float sqradius, float scale, int shadowmask = 0);
+
+FVAR(IDF_PERSIST, smcullsize, 0, 1, 16); // how many texels wide a model has to be in a shadow to cast one, 0 for any size
+
+// whether a model is too small in the finest side of the shadow being drawn to show in it
+bool shadowculled(const vec &center, float radius, int shadowmask)
+{
+    if(smcullsize <= 0) return false;
+    float texels = shadowtexelscale(center, shadowmask);
+    return texels > 0 && 2*radius*texels < smcullsize;
+}
+
+// models are batched once with their LOD on screen, so each shadow pass picks theirs from their width in its texels
+static model *shadowbatchedlod(model *m, const batchedmodel &b)
+{
+    if(b.state.flags&MDL_NOLOD) return NULL;
+    model *lm = loadbestlod(m->parentlod ? m->parentlod : m, b.state.center, b.state.radius*b.state.radius, b.state.lodscale, b.visible);
+    if(lm == m || (b.d && lm->animkey() != m->animkey())) return NULL; // one with its own skeleton would restart the dynent's animation blending every frame
+    return lm;
+}
+
 void shadowmaskbatchedmodels(bool dynshadow, bool noavatar)
 {
-    loopv(batchedmodels)
+    shadowlistgen++;
+    loopv(batches)
     {
-        batchedmodel &b = batchedmodels[i];
-        if(b.state.flags&(MDL_MAPMODEL|MDL_NOSHADOW)) continue;
-        bool isavatar = (b.state.flags&MDL_AVATAR) != 0;
-        b.visible = dynshadow && (!noavatar || !isavatar) && (b.state.color.a >= 1 || isavatar) ? shadowmaskmodel(b.state.center, b.state.radius) : 0;
+        modelbatch &mb = batches[i];
+        if(mb.flags&MDL_MAPMODEL) continue;
+        for(int j = mb.batched; j >= 0;)
+        {
+            batchedmodel &b = batchedmodels[j];
+            j = b.next;
+            if(b.state.flags&(MDL_MAPMODEL|MDL_NOSHADOW)) continue;
+            bool isavatar = (b.state.flags&MDL_AVATAR) != 0;
+            b.visible = dynshadow && (!noavatar || !isavatar) && (b.state.color.a >= 1 || isavatar) ? shadowmaskmodel(b.state.center, b.state.radius) : 0;
+            if(b.visible && shadowculled(b.state.center, b.state.radius, b.visible)) b.visible = 0;
+            b.shadowm = b.visible ? shadowbatchedlod(mb.m, b) : NULL;
+        }
     }
 }
 
-int batcheddynamicmodels()
+VAR(IDF_PERSIST, smstaticdist, 0, 256, VAR_MAX); // how far from the camera models that stay in place can have their spinning left still in lights' cached shadows
+
+static inline bool isbatchedstaticshadow(const batchedmodel &b)
 {
-    int visible = 0;
+    return b.state.flags&MDL_STATICSHADOW && camera1->o.dist(b.state.o) >= smstaticdist;
+}
+
+#define SHADOWMODEL_ANIMATED (1<<4) // what a model's shadowinfo holds beside its SHADOWMME_NOSHADOW and SHADOWMME_NOINSTANCE
+#define SHADOWMODEL_NOTWINDONLY (1<<5)
+
+// what of a model the gathering asks for every map model it's on, which walks its parts, meshes and skins, so it's worked out once
+static inline int shadowmodelinfo(model *m)
+{
+    if(m->shadowinfo >= 0) return m->shadowinfo;
+    m->shadowinfo = 0;
+    if(!m->shadow || m->alphablended()) m->shadowinfo |= SHADOWMME_NOSHADOW;
+    if(!m->instanceable()) m->shadowinfo |= SHADOWMME_NOINSTANCE;
+    if(m->animated()) m->shadowinfo |= SHADOWMODEL_ANIMATED;
+    if(!m->windonly()) m->shadowinfo |= SHADOWMODEL_NOTWINDONLY;
+    return m->shadowinfo;
+}
+
+void addshadowmapmodel(model *m, int ent, int visible, const vec &o, float radius, int bits)
+{
+    shadowlistgen++;
+    int info = shadowmodelinfo(m);
+    shadowmapmodelentry &e = shadowmapmodelentries.add();
+    e.m = m;
+    e.ent = ent;
+    e.visible = visible;
+    e.flags = info&(SHADOWMME_NOSHADOW|SHADOWMME_NOINSTANCE);
+    if(bits&SHADOWMM_NOINSTANCE) e.flags |= SHADOWMME_NOINSTANCE;
+    if(!(info&SHADOWMODEL_ANIMATED) && !(bits&SHADOWMM_FORCEDYNAMIC)) return;
+    e.flags |= SHADOWMME_DYNAMIC;
+    // whether it's moving now, where the wind leaves one out of its range exactly at rest, so lights can keep the shadows they've cached of it
+    float dist = camera1->o.dist(o);
+    if(bits&SHADOWMM_STATICSHADOW && dist >= smstaticdist) return;
+    if(bits&SHADOWMM_FORCEDYNAMIC || info&SHADOWMODEL_NOTWINDONLY || (windmodels && bits&SHADOWMM_WINDY && dist < getwindanimdist() + windanimfalloff + radius))
+        e.flags |= SHADOWMME_MOVING;
+}
+
+// what decides which sides of a light's shadow it can keep cached, in one walk of the models batched for it: the sides moving models are in, returned,
+// and a hash of the still models in each side in sides, for it to redo a cached side when they change, like a pickup being taken,
+// or a map model coming within the distance from the camera it casts a shadow to, or changing the LOD it casts it with
+int batchedshadowmodels(uint *sides)
+{
+    int moving = 0;
+    loopi(6) sides[i] = 0;
     loopv(batchedmodels)
     {
         batchedmodel &b = batchedmodels[i];
         if(b.state.flags&MDL_MAPMODEL) continue;
-        visible |= b.visible;
+        if(!isbatchedstaticshadow(b)) { moving |= b.visible; continue; }
+        if(!b.visible) continue;
+        uint hash = hthash(b.state.o);
+        loopj(6) if(b.visible&(1<<j)) sides[j] += hash;
     }
-    loopv(batches)
+    loopv(shadowmapmodelentries)
     {
-        modelbatch &b = batches[i];
-        if(!(b.flags&MDL_MAPMODEL) || !isbatchdynamic(b)) continue;
-        for(int j = b.batched; j >= 0;)
-        {
-            batchedmodel &bm = batchedmodels[j];
-            j = bm.next;
-            visible |= bm.visible;
-        }
+        shadowmapmodelentry &e = shadowmapmodelentries[i];
+        if(e.flags&SHADOWMME_MOVING) moving |= e.visible;
+        if(!e.visible || e.flags&SHADOWMME_NOSHADOW) continue; // no shadow draws it, so it mustn't redo the sides lights have cached either
+        uint hash = hthash(e.ent)^hthash(int(size_t(e.m)>>4));
+        loopk(6) if(e.visible&(1<<k)) sides[k] += hash;
     }
-    return visible;
+    return moving;
 }
 
 int batcheddynamicmodelbounds(int mask, vec &bbmin, vec &bbmax)
@@ -742,63 +1408,215 @@ int batcheddynamicmodelbounds(int mask, vec &bbmin, vec &bbmax)
             ++vis;
         }
     }
-    loopv(batches)
+    loopv(shadowmapmodelentries)
     {
-        modelbatch &b = batches[i];
-        if(!(b.flags&MDL_MAPMODEL) || !isbatchdynamic(b)) continue;
-        for(int j = b.batched; j >= 0;)
-        {
-            batchedmodel &bm = batchedmodels[j];
-            j = bm.next;
-            if(bm.visible&mask)
-            {
-                bbmin.min(vec(bm.state.center).sub(bm.state.radius));
-                bbmax.max(vec(bm.state.center).add(bm.state.radius));
-                ++vis;
-            }
-        }
+        shadowmapmodelentry &e = shadowmapmodelentries[i];
+        if(!(e.flags&SHADOWMME_DYNAMIC) || !(e.visible&mask)) continue;
+        const entmodelstate &state = getshadowmapmodelstate(e.ent);
+        bbmin.min(vec(state.center).sub(state.radius));
+        bbmax.max(vec(state.center).add(state.radius));
+        ++vis;
     }
     return vis;
 }
 
-void rendershadowmodelbatches(bool dynmodel)
+// what each side of a light's shadow draws: the model, with its LOD for the shadow, and the sides it's in, with the instances of each model together,
+// made once for all the light's sides
+struct shadowentry
 {
+    model *m;
+    int bm; // the batched model, or -1 for a map model the light lists
+    int ent, sides;
+    bool noinstance;
+};
+static vector<shadowentry> shadowentries;
+
+static void makeshadowentries(bool dynmodel)
+{
+    static vector<model *> lods;
+    static vector<shadowentry> batchentries;
+    static vector<int> batchlods;
+    static vector<int> groupcounts;
+    static int groupgen = 0;
+    shadowentries.setsize(0);
     loopv(batches)
     {
         modelbatch &b = batches[i];
-        if(!b.m->shadow || b.m->alphablended() || (!dynmodel && (!(b.flags&MDL_MAPMODEL) || isbatchdynamic(b)))) continue;
-        bool rendered = false;
+        if(!dynmodel && (!(b.flags&MDL_MAPMODEL) || isbatchdynamic(b))) continue;
+        lods.setsize(0);
+        batchentries.setsize(0);
+        batchlods.setsize(0);
         for(int j = b.batched; j >= 0;)
         {
             batchedmodel &bm = batchedmodels[j];
+            int idx = j;
             j = bm.next;
-            if(!(bm.visible&(1<<shadowside))) continue;
-            if(!rendered) { b.m->startrender(); rendered = true; }
-            renderbatchedmodel(b.m, bm);
+            if(!bm.visible || bm.state.flags&MDL_NOSHADOW) continue;
+            model *m = bm.shadowm ? bm.shadowm : b.m;
+            int lod = lods.find(m);
+            if(lod < 0) { lod = lods.length(); lods.add(m); }
+            shadowentry &e = batchentries.add();
+            e.m = m;
+            e.bm = idx;
+            e.ent = bm.ent;
+            e.sides = bm.visible;
+            e.noinstance = false;
+            batchlods.add(lod);
         }
-        if(rendered) b.m->endrender();
+        loopvk(lods) // one run per LOD the batch's models have in the shadow
+        {
+            if(!lods[k]->shadow || lods[k]->alphablended()) continue;
+            loopvj(batchentries) if(batchlods[j] == k) shadowentries.add(batchentries[j]);
+        }
+    }
+
+    // the map models the light lists, put together by model: count each model's, then place them after the counts before them
+    groupgen++;
+    groupcounts.setsize(0);
+    int skip = SHADOWMME_NOSHADOW|(dynmodel ? 0 : SHADOWMME_DYNAMIC);
+    loopv(shadowmapmodelentries)
+    {
+        shadowmapmodelentry &e = shadowmapmodelentries[i];
+        if(e.flags&skip) continue;
+        if(e.m->shadowgroupgen != groupgen)
+        {
+            e.m->shadowgroupgen = groupgen;
+            e.m->shadowgroup = groupcounts.length();
+            groupcounts.add(0);
+        }
+        groupcounts[e.m->shadowgroup]++;
+    }
+    int next = shadowentries.length();
+    loopv(groupcounts)
+    {
+        int count = groupcounts[i];
+        groupcounts[i] = next;
+        next += count;
+    }
+    shadowentries.pad(next - shadowentries.length());
+    shadowentry *placed = shadowentries.getbuf();
+    loopv(shadowmapmodelentries)
+    {
+        shadowmapmodelentry &e = shadowmapmodelentries[i];
+        if(e.flags&skip) continue;
+        shadowentry &p = placed[groupcounts[e.m->shadowgroup]++];
+        p.m = e.m;
+        p.bm = -1;
+        p.ent = e.ent;
+        p.sides = e.visible;
+        p.noinstance = (e.flags&SHADOWMME_NOINSTANCE) != 0;
     }
 }
 
-void renderhalomodelbatches(bool ontop)
+extern int smcullside;
+
+// with sides, draws the models into all those sides of a point light's shadow, or splits of the sun's, at once, uploading what they need of the stream once,
+// as each upload makes the GPU wait for the draws reading it; a point light's take a draw for the sides that cull front faces and one for those that cull back faces
+void rendershadowmodelbatches(bool dynmodel, int sides)
+{
+    static int lastgen = -1;
+    static bool lastdynmodel = false;
+    if(lastgen != shadowlistgen || lastdynmodel != dynmodel)
+    {
+        makeshadowentries(dynmodel);
+        lastgen = shadowlistgen;
+        lastdynmodel = dynmodel;
+    }
+    mdlinstancer.shadow = true;
+    // the sides that keep and flip the culling of +X, as a point light's sides' views don't all have the same handedness, while the splits' all do
+    bool cube = sides && shadowmapping == SM_CUBEMAP;
+    int groups[2] = { cube ? sides&SHADOWSIDEGROUP(0) : (sides ? sides : 1<<shadowside), cube ? sides&SHADOWSIDEGROUP(1) : 0 };
+    loopk(2) if(groups[k])
+    {
+        GLenum cull = cube ? (k ^ smcullside ? GL_FRONT : GL_BACK) : 0;
+        loopv(shadowentries)
+        {
+            shadowentry &e = shadowentries[i];
+            int drawn = e.sides&groups[k];
+            if(!drawn) continue;
+            if(e.bm >= 0) mdlinstancer.add(e.m, batchedmodels[e.bm], -1, sides ? drawn : 0, cull);
+            else mdlinstancer.addmapmodel(e.m, e.ent, e.noinstance, sides ? drawn : 0, cull);
+        }
+    }
+    mdlinstancer.flush();
+    mdlinstancer.shadow = false;
+}
+
+// models drawn straight away instead of batched, like the first person avatar, with the projection they used
+struct auraimmediate
+{
+    model *m;
+    modelstate state;
+    dynent *d;
+    int attached;
+    matrix4 proj;
+};
+static vector<auraimmediate> auraimmediates;
+static vector<modelattach> auraattached;
+
+void clearauramodels()
+{
+    auraimmediates.setsize(0);
+    auraattached.setsize(0);
+}
+
+static void addauraimmediate(model *m, const modelstate &state, dynent *d)
+{
+    auraimmediate &a = auraimmediates.add();
+    a.m = m;
+    a.state = state;
+    a.d = d;
+    a.proj = projmatrix;
+    a.attached = state.attached ? auraattached.length() : -1;
+    if(state.attached) for(int i = 0;; i++) { auraattached.add(state.attached[i]); if(!state.attached[i].tag) break; }
+}
+
+// the mask shader takes the aura colour from the third material and the on-top flag from the alpha
+static void setauramask(modelstate &state, bool ontop)
+{
+    bvec colour = bvec::fromcolor(vec(state.aura.r, state.aura.g, state.aura.b).mul(state.aura.a).clamp(0.f, 1.f));
+    loopk(MAXMDLMATERIALS) state.material[k] = colour;
+    state.matbright = vec4(1, 1, 1, 1);
+    state.color = vec4(1, 1, 1, ontop ? 1 : 0);
+    state.streak = vec4(0, 0, 0, 0);
+}
+
+void renderauramaskbatches()
 {
     loopv(batches)
     {
         modelbatch &b = batches[i];
+        if(b.flags&MDL_MAPMODEL) continue;
         bool rendered = false;
         for(int j = b.batched; j >= 0;)
         {
             batchedmodel &bm = batchedmodels[j];
             j = bm.next;
-            if(bm.state.flags&MDL_ONLYSHADOW) continue;
-            bool istop = (bm.state.flags&MDL_HALO_TOP) != 0;
-            if(ontop != istop) continue;
-            bm.culled = cullmodel(b.m, bm.state.center, bm.state.radius, bm.state.flags&~MDL_CULL_OCCLUDED, bm.d);
-            if(bm.culled) continue;
+            if(bm.state.aura.a <= 0 || bm.state.flags&MDL_ONLYSHADOW) continue;
+            // queries may not be ready yet, and an aura on top shows through what occludes its model
+            bool ontop = (bm.state.flags&MDL_AURA_TOP) != 0;
+            if(culledwithout(bm.culled, MDL_CULL_QUERY|(ontop ? MDL_CULL_OCCLUDED : 0))) continue;
+            batchedmodel mask = bm;
+            setauramask(mask.state, ontop);
             if(!rendered) { b.m->startrender(); rendered = true; }
-            renderbatchedmodel(b.m, bm);
+            renderbatchedmodel(b.m, mask);
         }
         if(rendered) b.m->endrender();
+    }
+
+    if(auraimmediates.empty()) return;
+
+    loopv(auraimmediates)
+    {
+        auraimmediate &a = auraimmediates[i];
+        modelstate mask = a.state;
+        if(a.attached >= 0) mask.attached = &auraattached[a.attached];
+        setauramask(mask, (mask.flags&MDL_AURA_TOP) != 0);
+        projmatrix = a.proj;
+        setcamprojmatrix(false);
+        a.m->startrender();
+        a.m->render(mask.anim|ANIM_NOSKIN, &mask, a.d);
+        a.m->endrender();
     }
 }
 
@@ -809,16 +1627,15 @@ void rendermapmodelbatches()
     {
         modelbatch &b = batches[i];
         if(!(b.flags&MDL_MAPMODEL)) continue;
-        b.m->startrender();
-        setaamask(isbatchdynamic(b));
+        int aamask = isbatchdynamic(b) ? 1 : 0;
         for(int j = b.batched; j >= 0;)
         {
             batchedmodel &bm = batchedmodels[j];
-            renderbatchedmodel(b.m, bm);
+            if(!(bm.state.flags&MDL_ONLYSHADOW)) mdlinstancer.add(b.m, bm, aamask);
             j = bm.next;
         }
-        b.m->endrender();
     }
+    mdlinstancer.flush();
     disableaamask();
 }
 
@@ -857,26 +1674,22 @@ void rendermodelbatches()
                 }
                 continue;
             }
-            if(!rendered)
-            {
-                b.m->startrender();
-                rendered = true;
-                setaamask(true);
-            }
+            rendered = true;
             if(bm.state.flags&MDL_CULL_QUERY)
             {
                 bm.d->query = newquery(bm.d);
                 if(bm.d->query)
                 {
+                    mdlinstancer.begin(b.m);
+                    setaamask(true);
                     startquery(bm.d->query);
                     renderbatchedmodel(b.m, bm);
                     endquery(bm.d->query);
                     continue;
                 }
             }
-            renderbatchedmodel(b.m, bm);
+            mdlinstancer.add(b.m, bm, 1);
         }
-        if(rendered) b.m->endrender();
         if(b.flags&MDL_CULL_QUERY)
         {
             bool queried = false;
@@ -888,6 +1701,7 @@ void rendermodelbatches()
                 {
                     if(!queried)
                     {
+                        mdlinstancer.end(); // the queries draw boxes, not models
                         if(rendered) setaamask(false);
                         enablecullmodelquery();
                         queried = true;
@@ -898,7 +1712,33 @@ void rendermodelbatches()
             if(queried) disablecullmodelquery();
         }
     }
+    mdlinstancer.flush();
     disableaamask();
+}
+
+bool transdepthmodels = false;
+
+// the depth of the models rendertransparentmodelbatches draws, for the transparent depth, whose blending keeps the nearest
+void rendertransdepthmodelbatches()
+{
+    transdepthmodels = true;
+    loopv(batches)
+    {
+        modelbatch &b = batches[i];
+        if(b.flags&MDL_MAPMODEL) continue;
+        bool rendered = false;
+        for(int j = b.batched; j >= 0;)
+        {
+            batchedmodel &bm = batchedmodels[j];
+            j = bm.next;
+            if(!(bm.state.color.a < 1 || bm.state.flags&MDL_FORCETRANSPARENT) || bm.state.flags&MDL_ONLYSHADOW) continue;
+            if(culledwithout(bm.culled, MDL_CULL_QUERY)) continue; // queries are left to the transparent pass
+            if(!rendered) { b.m->startrender(); rendered = true; }
+            renderbatchedmodel(b.m, bm);
+        }
+        if(rendered) b.m->endrender();
+    }
+    transdepthmodels = false;
 }
 
 void rendertransparentmodelbatches(int stencil)
@@ -913,7 +1753,6 @@ void rendertransparentmodelbatches(int stencil)
         {
             batchedmodel &bm = batchedmodels[j];
             j = bm.next;
-            bm.culled = cullmodel(b.m, bm.state.center, bm.state.radius, bm.state.flags, bm.d);
             if(bm.culled || !(bm.state.color.a < 1 || bm.state.flags&MDL_FORCETRANSPARENT) || bm.state.flags&MDL_ONLYSHADOW) continue;
             if(!rendered)
             {
@@ -981,12 +1820,15 @@ void endmodelquery()
     modelquery = NULL;
     batches.setsize(modelquerybatches);
     batchedmodels.setsize(modelquerymodels);
+    shadowlistgen++;
     modelattached.setsize(modelqueryattached);
     disableaamask();
 }
 
 void clearbatchedmapmodels()
 {
+    shadowlistgen++;
+    shadowmapmodelentries.setsize(0);
     loopv(batches)
     {
         modelbatch &b = batches[i];
@@ -999,54 +1841,51 @@ void clearbatchedmapmodels()
     }
 }
 
-float lodmodelfovsqdist = 0;
-VAR(IDF_PERSIST, lodmodels, 0, 1, 1);
-VAR(IDF_PERSIST, lodmodelfov, 0, 1, 1);
-FVAR(IDF_PERSIST, lodmodelfovmax, 1, 90, 180);
-FVAR(IDF_PERSIST, lodmodelfovmin, 1, 10, 180);
-FVARF(IDF_PERSIST, lodmodelfovdist, 0, 0, FVAR_MAX, lodmodelfovsqdist = lodmodelfovdist*lodmodelfovdist);
-FVAR(IDF_PERSIST, lodmodelfovscale, 0, 1, 1000);
+VARF(IDF_PERSIST, lodmodels, 0, 1, 1, changedshadowmeshes());
+VARF(IDF_PERSIST, lodmodelshadow, 0, 1, 2, changedshadowmeshes()); // how many LODs simpler models are in shadows than their size in its texels or on screen gives
+FVAR(IDF_PERSIST, lodmodelscale, 0.01f, 1, 100); // how large models count as on screen when choosing their LOD, higher keeps detail further away
 
-model *loadbestlod(model *m, const vec &center, float radius, float offset, bool lodvis)
+// the squared pixels a unit covers at a distance of one unit, only worked out again when the view changes
+static inline float lodsqpixelscale()
 {
-    if(!lodmodels || !m || !m->haslod()) return m;
-    const char *mdl = NULL;
-
-    if(cullmodel(m, center, radius, MDL_CULL_DIST|(lodvis ? MDL_CULL_VFC|MDL_CULL_OCCLUDED : 0)))
-        mdl = m->lowestlod(); // if we can't see it then use the lowest detail model
-    else
+    static struct { float fovy, scale, sqpixels; int viewh; } last = { -1, -1, 0, -1 };
+    if(fovy != last.fovy || viewh != last.viewh || lodmodelscale != last.scale)
     {
-        float sqdist = camera1->o.squaredist(center);
-        if(sqdist > 0)
-        {
-            if(lodvis && lodmodelfov && (!lodmodelfovdist || sqdist <= lodmodelfovsqdist))
-            {
-                float fovmin = min(lodmodelfovmin, lodmodelfovmax),
-                    fovmax = max(lodmodelfovmax, fovmin + 1.f),
-                    fovnow = clamp(curfov, fovmin, fovmax);
-
-                if(fovnow < fovmax) sqdist *= fovnow / fovmax * lodmodelfovscale;
-            }
-
-            mdl = m->bestlod(sqdist, offset * offset);
-        }
+        last.fovy = fovy;
+        last.viewh = viewh;
+        last.scale = lodmodelscale;
+        float pixels = lodmodelscale*max(viewh, 1)/(2*tanf(fovy/2*RAD));
+        last.sqpixels = pixels*pixels;
     }
+    return last.sqpixels;
+}
 
-    if(!mdl || !*mdl) return m;
+// in a shadow pass, shadowmask has the sides the model is in, and a shadow shows no more than the texels of the finest one or the pixels it lands on
+model *loadbestlod(model *m, const vec &center, float sqradius, float scale, int shadowmask)
+{
+    if(!lodmodels || !m || !m->haslod() || drawtex == DRAWTEX_ENVMAP) return m; // environment maps are small and kept, so their pixels don't say what's seen
 
-    model *lm = loadmodel(mdl, -1, false, m);
+    float sqdist = camera1->o.squaredist(center);
+    if(sqdist <= 0) return m;
+
+    float sqpixels = 4*sqradius*scale*scale*lodsqpixelscale()/sqdist, // the model's squared width on screen
+          texels = shadowmapping ? shadowtexelscale(center, shadowmask) : 0;
+    if(texels > 0) sqpixels = min(sqpixels, 4*sqradius*scale*scale*texels*texels); // and in shadow texels
+
+    model *lm = m->bestlod(sqpixels, shadowmapping ? lodmodelshadow : 0);
     return lm ? lm : m;
 }
 
 VAR(0, showmapmodels, 0, 1, 1);
 
-void rendermapmodel(int idx, entmodelstate &state, bool tpass)
+// the map model's model and the centre and radius of its bounds, which don't depend on the light a shadow pass draws for
+model *prepmapmodel(int idx, entmodelstate &state)
 {
-    if(!mapmodels.inrange(idx) || (editmode && !showmapmodels)) return;
+    if(!mapmodels.inrange(idx) || (editmode && !showmapmodels)) return NULL;
 
     mapmodelinfo &mmi = mapmodels[idx];
     model *m = mmi.m ? mmi.m : loadmodel(mmi.name);
-    if(!m) return;
+    if(!m) return NULL;
 
     vec bbradius;
     m->boundbox(state.center, bbradius);
@@ -1057,27 +1896,53 @@ void rendermapmodel(int idx, entmodelstate &state, bool tpass)
     state.center.rotate_around_z(state.yaw*RAD);
     state.center.add(state.o);
     state.radius *= state.size;
+    return m;
+}
 
-    if(!(state.flags&MDL_NOLOD))
-        m = loadbestlod(m, state.center, state.radius, state.lodoffset, (state.flags&MDL_NOLODVIS) == 0);
+// the LOD a map model casts the shadow being drawn with, and the sides of it, or NULL where it casts none
+model *shadowmapmodellod(model *m, const vec &center, float radius, float lodscale, bool nolod, int &visible)
+{
+    visible = shadowmaskmodel(center, radius);
+    if(!visible || shadowculled(center, radius, visible)) return NULL;
+    if(!nolod) m = loadbestlod(m, center, radius*radius, lodscale, visible);
+    return m->shadow ? m : NULL;
+}
 
-    int visible = 0;
-    if(shadowmapping)
-    {
-        if(!m->shadow) return;
-        visible = shadowmaskmodel(state.center, state.radius);
-        if(!visible) return;
-    }
-    else if(state.flags&(MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED) && cullmodel(m, state.center, state.radius, state.flags))
-        return;
-
+void addmapmodelbatch(model *m, const entmodelstate &state, int visible, bool tpass, int ent)
+{
     batchedmodel &b = batchedmodels.add();
     (entmodelstate &)b.state = state;
     b.state.flags |= tpass ? MDL_FORCETRANSPARENT : MDL_MAPMODEL;
+    if(!m->shadow || m->alphablended()) b.state.flags |= MDL_NOSHADOW; // no light's shadow draws it, so it must not redo the sides they've cached either
     b.visible = visible;
+    b.culled = 0;
     b.d = NULL;
     b.attached = -1;
+    b.ent = ent;
+    b.shadowm = NULL;
     addbatchedmodel(m, b, batchedmodels.length()-1);
+}
+
+void batchmapmodel(model *m, const entmodelstate &state, bool tpass, int ent)
+{
+    int visible = 0;
+    if(shadowmapping)
+    {
+        m = shadowmapmodellod(m, state.center, state.radius, state.lodscale, (state.flags&MDL_NOLOD) != 0, visible);
+        if(!m) return;
+    }
+    else
+    {
+        if(!(state.flags&MDL_NOLOD)) m = loadbestlod(m, state.center, state.radius*state.radius, state.lodscale);
+        if(state.flags&(MDL_CULL_VFC|MDL_CULL_DIST|MDL_CULL_OCCLUDED) && cullmodel(m, state.center, state.radius, state.flags)) return;
+    }
+    addmapmodelbatch(m, state, visible, tpass, ent);
+}
+
+void rendermapmodel(int idx, entmodelstate &state, bool tpass, int ent)
+{
+    model *m = prepmapmodel(idx, state);
+    if(m) batchmapmodel(m, state, tpass, ent);
 }
 
 void rendermodel(const char *mdl, modelstate &state, dynent *d)
@@ -1118,15 +1983,24 @@ void rendermodel(const char *mdl, modelstate &state, dynent *d)
 hasboundbox:
     state.radius *= state.size;
 
+    if(drawtex == DRAWTEX_NONE && state.aura.a > 0 && !(state.flags&(MDL_NORENDER|MDL_ONLYSHADOW)))
+        aurasurf.add(state.center, state.radius);
+
     if(!(state.flags&MDL_NOLOD))
-        m = loadbestlod(m, state.center, state.radius, state.lodoffset, (state.flags&MDL_NOLODVIS) == 0);
+        m = loadbestlod(m, state.center, state.radius*state.radius, state.lodscale);
 
     if(state.flags&MDL_NORENDER) state.anim |= ANIM_NORENDER;
 
     if(state.attached) for(int i = 0; state.attached[i].tag; i++) if(state.attached[i].name)
     {
-        state.attached[i].m = loadmodel(state.attached[i].name);
-        if(!(state.flags&MDL_NOLOD)) state.attached[i].m = loadbestlod(state.attached[i].m, state.o, state.radius, state.lodoffset, (state.flags&MDL_NOLODVIS) == 0);
+        model *am = state.attached[i].m = loadmodel(state.attached[i].name);
+        if(am && am->haslod() && !(state.flags&MDL_NOLOD))
+        {
+            vec acenter, aradius;
+            am->boundbox(acenter, aradius);
+            float asize = state.size*max(state.attached[i].sizescale, 0.f);
+            state.attached[i].m = loadbestlod(am, state.o, aradius.squaredlen()*asize*asize, state.lodscale);
+        }
     }
 
     if(state.flags&MDL_CULL_QUERY)
@@ -1136,10 +2010,12 @@ hasboundbox:
 
     if(state.flags&MDL_NOBATCH)
     {
-        if(drawtex == DRAWTEX_HALO)
-        {
-            state.flags &= ~(MDL_CULL_OCCLUDED | MDL_CULL_QUERY);
-            state.anim |= ANIM_NOSKIN;
+        if(state.flags&MDL_NORENDER)
+        {   // only update animation state and tags, nothing is drawn
+            m->startrender();
+            m->render(state.anim, &state, d);
+            m->endrender();
+            return;
         }
         int culled = cullmodel(m, state.center, state.radius, state.flags, d);
         if(culled)
@@ -1158,6 +2034,7 @@ hasboundbox:
             d->query = newquery(d);
             if(d->query) startquery(d->query);
         }
+        if(drawtex == DRAWTEX_NONE && state.aura.a > 0) addauraimmediate(m, state, d);
         m->startrender();
         setaamask(true);
         if(state.flags&MDL_FULLBRIGHT) state.anim |= ANIM_FULLBRIGHT;
@@ -1170,8 +2047,12 @@ hasboundbox:
 
     batchedmodel &b = batchedmodels.add();
     b.state = state;
+    if(!(m->parentlod ? m->parentlod : m)->shadow || m->alphablended()) b.state.flags |= MDL_NOSHADOW; // shadows pick their own LOD, which may cast one
     b.visible = 0;
+    b.culled = 0;
+    b.shadowm = NULL;
     b.d = d;
+    b.ent = -1;
     b.attached = state.attached ? modelattached.length() : -1;
     if(state.attached) for(int i = 0;; i++) { modelattached.add(state.attached[i]); if(!state.attached[i].tag) break; }
     addbatchedmodel(m, b, batchedmodels.length()-1);
@@ -1245,4 +2126,517 @@ void setbbfrommodel(dynent *d, const char *mdl, float size)
         d->aboveeye += zrad;
         d->height += zrad;
     }
+}
+
+
+namespace UI { extern int uihidden; }
+
+// The model editor: a loaded model's placement and its skeleton's tags changed live, put back by clearing the model so it reloads
+#define MODELEDIT_SAME 0.00005f // a value this close to the current one is the same, as the editor shows them to 0.0001
+
+namespace modeledit
+{
+    enum { SCALE = 0, X, Y, Z, YAW, PITCH, ROLL, NUMFIELDS };
+    static const char * const fieldnames[NUMFIELDS] = { "scale", "x", "y", "z", "yaw", "pitch", "roll" };
+    static const char * const formatnames[NUMMODELTYPES] = { "md2", "md3", "md5", "obj", "smd", "iqm" };
+
+    // the editor's setup, kept for next time: the host model, its attachments as model and tag pairs, its animation, and where to save
+    SVAR(IDF_PERSIST, modeledithost, "actors/player/male/hwep");
+    SVAR(IDF_PERSIST, modeleditattached, "");
+    SVAR(IDF_PERSIST, modeleditanim, "");
+    SVAR(IDF_PERSIST, modeleditfile, "mdledit.cfg");
+
+    struct savedtag
+    {
+        char *name;
+        int bone;
+        matrix4x3 matrix;
+
+        savedtag() : name(NULL) {}
+        ~savedtag() { DELETEA(name); }
+    };
+
+    struct savedskel
+    {
+        skelmodel::skeleton *skel;
+        bool shared; // a shared skeleton outlives its models, so is always there to put back
+        vector<savedtag> tags;
+    };
+
+    struct tagangles
+    {
+        skelmodel::skeleton *skel;
+        char *name;
+        vec rot;
+
+        tagangles() : skel(NULL), name(NULL), rot(0, 0, 0) {}
+        ~tagangles() { DELETEA(name); }
+    };
+
+    struct state
+    {
+        vector<char *> touched; // models changed, cleared when the editor lets go of them
+        vector<savedskel *> skels; // tags as they were before the editor first changed a skeleton
+        vector<tagangles> angles; // the angles a tag was last given, which its matrix can't give back exactly
+        bool kept, release; // whether the editor's Panel was in the interface last built, and if not, to let go of its changes
+        bool unsaved; // changed since the last save
+
+        state() : kept(false), release(false), unsaved(false) {}
+    } st;
+
+    static int findfield(const char *name)
+    {
+        loopi(NUMFIELDS) if(!strcmp(fieldnames[i], name)) return i;
+        return -1;
+    }
+
+    static bool canedit()
+    {
+        if(!curpeer) return true;
+        conoutf(colourred, "The model editor can't change models while connected to a server");
+        return false;
+    }
+
+    static model *getmodel(const char *name)
+    {
+        return name && *name ? loadmodel(name) : NULL;
+    }
+
+    static bool touched(const char *name)
+    {
+        loopv(st.touched) if(!strcmp(st.touched[i], name)) return true;
+        return false;
+    }
+
+    static void touch(model *m)
+    {
+        if(!touched(m->name)) st.touched.add(newstring(m->name));
+        st.unsaved = true;
+    }
+
+    static void getskels(model *m, vector<skelmodel::skeleton *> &skels)
+    {
+        if(!m || !m->skeletal()) return;
+        skelmodel *sm = (skelmodel *)m;
+        loopv(sm->parts)
+        {
+            skelmodel::skelmeshgroup *g = (skelmodel::skelmeshgroup *)sm->parts[i]->meshes;
+            if(g && g->skel) skels.addunique(g->skel);
+        }
+    }
+
+    // the skeleton holding a tag, and the tag's index in it
+    static skelmodel::skeleton *findtag(model *m, const char *name, int &idx)
+    {
+        vector<skelmodel::skeleton *> skels;
+        getskels(m, skels);
+        loopv(skels) loopvj(skels[i]->tags) if(!strcmp(skels[i]->tags[j].name, name))
+        {
+            idx = j;
+            return skels[i];
+        }
+        idx = -1;
+        return NULL;
+    }
+
+    static void saveskel(skelmodel::skeleton *skel)
+    {
+        loopv(st.skels) if(st.skels[i]->skel == skel) return;
+        savedskel *s = st.skels.add(new savedskel);
+        s->skel = skel;
+        s->shared = skel->shared > 0;
+        loopv(skel->tags)
+        {
+            savedtag &t = s->tags.add();
+            t.name = newstring(skel->tags[i].name);
+            t.bone = skel->tags[i].bone;
+            t.matrix = skel->tags[i].matrix;
+        }
+    }
+
+    static void restoreskel(savedskel *s)
+    {
+        vector<skelmodel::tag> &tags = s->skel->tags;
+        loopvrev(tags)
+        {
+            savedtag *t = NULL;
+            loopvj(s->tags) if(!strcmp(s->tags[j].name, tags[i].name)) { t = &s->tags[j]; break; }
+            if(t)
+            {
+                tags[i].bone = t->bone;
+                tags[i].matrix = t->matrix;
+                continue;
+            }
+            // added by the editor, so close the gap; nothing keeps a tag's index between draws
+            DELETEA(tags[i].name);
+            for(int j = i; j < tags.length()-1; j++)
+            {
+                tags[j].name = tags[j+1].name;
+                tags[j].bone = tags[j+1].bone;
+                tags[j].matrix = tags[j+1].matrix;
+            }
+            tags.last().name = NULL;
+            tags.drop();
+        }
+    }
+
+    // whether a skeleton saved before is still there, as one a model cleared some other way took with it isn't
+    static bool liveskel(savedskel *s)
+    {
+        if(s->shared) return true;
+        bool live = false;
+        enumerate(models, model *, m,
+        {
+            vector<skelmodel::skeleton *> skels;
+            getskels(m, skels);
+            if(skels.find(s->skel) >= 0) live = true;
+        });
+        return live;
+    }
+
+    static void clearangles(skelmodel::skeleton *skel)
+    {
+        loopvrev(st.angles) if(!skel || st.angles[i].skel == skel) st.angles.remove(i);
+    }
+
+    // puts back a model, or every model the editor changed
+    static void reset(const char *name = NULL)
+    {
+        loopvrev(st.touched)
+        {
+            if(name && strcmp(st.touched[i], name)) continue;
+            model *m = models.find(st.touched[i], NULL);
+            if(m)
+            {
+                vector<skelmodel::skeleton *> skels;
+                getskels(m, skels);
+                loopvj(skels) loopvkrev(st.skels) if(st.skels[k]->skel == skels[j])
+                {
+                    restoreskel(st.skels[k]);
+                    clearangles(skels[j]);
+                    delete st.skels.remove(k);
+                }
+            }
+            clearmodel(st.touched[i], false);
+            delete[] st.touched.remove(i);
+        }
+        if(!name)
+        {
+            loopv(st.skels) if(liveskel(st.skels[i])) restoreskel(st.skels[i]);
+            st.skels.deletecontents();
+            clearangles(NULL);
+        }
+        if(st.touched.empty()) st.unsaved = false;
+    }
+
+    static float getvalue(model *m, int field)
+    {
+        bool flip = ((animmodel *)m)->flipy(); // these formats' loading turned mdltrans's y around
+        switch(field)
+        {
+            case SCALE: return m->scale*100;
+            case X: return m->translate.x;
+            case Y: return flip ? -m->translate.y : m->translate.y;
+            case Z: return m->translate.z;
+            case YAW: return m->offsetyaw;
+            case PITCH: return m->offsetpitch;
+            case ROLL: return m->offsetroll;
+        }
+        return 0;
+    }
+
+    static void setvalue(model *m, int field, float val)
+    {
+        bool flip = ((animmodel *)m)->flipy();
+        switch(field)
+        {
+            case SCALE: m->scale = val > 0 ? val/100 : 1; break;
+            case X: m->translate.x = val; break;
+            case Y: m->translate.y = flip ? -val : val; break;
+            case Z: m->translate.z = val; break;
+            case YAW: m->offsetyaw = val; break;
+            case PITCH: m->offsetpitch = val; break;
+            case ROLL: m->offsetroll = val; break;
+            default: return;
+        }
+        m->bbradius = m->collideradius = vec(-1, -1, -1); // worked out again from the new placement
+    }
+
+    // the angles iqmtag takes, the inverse of how it builds the tag's rotation
+    static vec tagrot(skelmodel::skeleton *skel, const skelmodel::tag &t)
+    {
+        loopv(st.angles) if(st.angles[i].skel == skel && !strcmp(st.angles[i].name, t.name)) return st.angles[i].rot;
+        quat q(t.matrix);
+        float rx = atan2f(2*(q.w*q.x + q.y*q.z), 1 - 2*(q.x*q.x + q.y*q.y)),
+              ry = asinf(clamp(2*(q.w*q.y - q.z*q.x), -1.0f, 1.0f)),
+              rz = atan2f(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z));
+        vec rot(rx/RAD, ry/RAD, rz/RAD);
+        loopk(3) rot[k] = roundf(rot[k]*1000)/1000 + 0.0f; // no float noise or negative zero in what's saved
+        return rot;
+    }
+
+    static void settagrot(skelmodel::skeleton *skel, skelmodel::tag &t, const vec &rot)
+    {
+        tagangles *a = NULL;
+        loopv(st.angles) if(st.angles[i].skel == skel && !strcmp(st.angles[i].name, t.name)) { a = &st.angles[i]; break; }
+        if(!a)
+        {
+            a = &st.angles.add();
+            a->skel = skel;
+            a->name = newstring(t.name);
+        }
+        a->rot = rot;
+        float cx = cosf(rot.x/2*RAD), sx = sinf(rot.x/2*RAD), cy = cosf(rot.y/2*RAD), sy = sinf(rot.y/2*RAD), cz = cosf(rot.z/2*RAD), sz = sinf(rot.z/2*RAD);
+        t.matrix = matrix4x3(matrix3(quat(sx*cy*cz - cx*sy*sz, cx*sy*cz + sx*cy*sz, cx*cy*sz - sx*sy*cz, cx*cy*cz + sx*sy*sz)), t.matrix.d);
+    }
+
+    // the lines to paste into the model's configuration for what's on screen
+    static void writemodel(model *m, vector<char> &buf)
+    {
+        defformatstring(line, "// %s\n", m->name);
+        buf.put(line, strlen(line));
+        formatstring(line, "mdlscale %s\n", floatstr(getvalue(m, SCALE)));
+        buf.put(line, strlen(line));
+        formatstring(line, "mdltrans %s", floatstr(getvalue(m, X)));
+        concformatstring(line, " %s", floatstr(getvalue(m, Y)));
+        concformatstring(line, " %s\n", floatstr(getvalue(m, Z)));
+        buf.put(line, strlen(line));
+        formatstring(line, "mdlyaw %s\nmdlpitch %s\nmdlroll %s\n", floatstr(getvalue(m, YAW)), floatstr(getvalue(m, PITCH)), floatstr(getvalue(m, ROLL)));
+        buf.put(line, strlen(line));
+        vector<skelmodel::skeleton *> skels;
+        getskels(m, skels);
+        loopv(skels) loopvj(skels[i]->tags)
+        {
+            skelmodel::tag &t = skels[i]->tags[j];
+            vec rot = tagrot(skels[i], t);
+            const char *bone = skels[i]->bones[t.bone].name;
+            formatstring(line, "%stag %s", formatnames[m->type()], escapestring(bone ? bone : ""));
+            concformatstring(line, " %s", escapestring(t.name));
+            concformatstring(line, " %s", floatstr(t.matrix.d.x));
+            concformatstring(line, " %s", floatstr(t.matrix.d.y));
+            concformatstring(line, " %s", floatstr(t.matrix.d.z));
+            concformatstring(line, " %s", floatstr(rot.x));
+            concformatstring(line, " %s", floatstr(rot.y));
+            concformatstring(line, " %s\n", floatstr(rot.z));
+            buf.put(line, strlen(line));
+        }
+    }
+
+    // after the interface is built: an interface without the editor's Panel lets go of its changes
+    void built()
+    {
+        if(UI::uihidden) return; // hiding the interface for a screenshot isn't leaving the editor
+        if(!st.kept && (st.touched.length() || st.skels.length())) st.release = true;
+        st.kept = false;
+    }
+
+    // once a frame, outside drawing, so nothing being drawn has its model cleared
+    void update()
+    {
+        if(st.touched.empty() && st.skels.empty()) st.release = false;
+        else if(curpeer || st.release)
+        {
+            reset();
+            st.release = false;
+        }
+    }
+
+    ICOMMAND(0, modeleditkeep, "", (), st.kept = true);
+    ICOMMAND(0, modeleditreset, "", (), reset());
+    ICOMMAND(0, modeleditrevert, "s", (char *name), reset(name));
+    ICOMMAND(0, modeleditchanged, "s", (char *name), intret(touched(name) ? 1 : 0));
+    ICOMMAND(0, modeleditunsaved, "", (), intret(st.unsaved ? 1 : 0));
+
+    ICOMMAND(0, modeleditformat, "s", (char *name),
+    {
+        model *m = getmodel(name);
+        result(m ? formatnames[m->type()] : "");
+    });
+
+    ICOMMAND(0, modeleditget, "ss", (char *name, char *field),
+    {
+        model *m = getmodel(name);
+        int f = findfield(field);
+        floatret(m && f >= 0 ? getvalue(m, f) : 0);
+    });
+
+    ICOMMAND(0, modeleditset, "ssf", (char *name, char *field, float *val),
+    {
+        model *m = getmodel(name);
+        int f = findfield(field);
+        if(!m || f < 0 || fabs(getvalue(m, f) - *val) < MODELEDIT_SAME || !canedit()) return; // a field or slider let go unchanged changes nothing
+        touch(m);
+        setvalue(m, f, *val);
+    });
+
+    ICOMMAND(0, modeledittags, "s", (char *name),
+    {
+        model *m = getmodel(name);
+        vector<char> buf;
+        if(m)
+        {
+            animmodel *am = (animmodel *)m;
+            vector<const char *> names;
+            loopv(am->parts) if(am->parts[i]->meshes)
+            {
+                const char *tag;
+                for(int j = 0; (tag = am->parts[i]->meshes->tagname(j)); j++) names.addunique(tag);
+            }
+            loopv(names)
+            {
+                if(buf.length()) buf.add(' ');
+                const char *s = escapestring(names[i]);
+                buf.put(s, strlen(s));
+            }
+        }
+        buf.add('\0');
+        result(buf.getbuf());
+    });
+
+    ICOMMAND(0, modeleditbones, "s", (char *name),
+    {
+        vector<skelmodel::skeleton *> skels;
+        getskels(getmodel(name), skels);
+        vector<char> buf;
+        loopv(skels) loopj(skels[i]->numbones) if(skels[i]->bones[j].name)
+        {
+            if(buf.length()) buf.add(' ');
+            const char *s = escapestring(skels[i]->bones[j].name);
+            buf.put(s, strlen(s));
+        }
+        buf.add('\0');
+        result(buf.getbuf());
+    });
+
+    // bone, x, y, z, rx, ry, rz, or editable for whether the editor can change it
+    ICOMMAND(0, modeledittagget, "sss", (char *name, char *tag, char *field),
+    {
+        int idx = -1;
+        skelmodel::skeleton *skel = findtag(getmodel(name), tag, idx);
+        if(!strcmp(field, "editable")) { intret(skel ? 1 : 0); return; }
+        if(!skel) { if(!strcmp(field, "bone")) result(""); else floatret(0); return; }
+        skelmodel::tag &t = skel->tags[idx];
+        if(!strcmp(field, "bone")) { result(skel->bones[t.bone].name ? skel->bones[t.bone].name : ""); return; }
+        vec rot = tagrot(skel, t);
+        if(!strcmp(field, "x")) floatret(t.matrix.d.x);
+        else if(!strcmp(field, "y")) floatret(t.matrix.d.y);
+        else if(!strcmp(field, "z")) floatret(t.matrix.d.z);
+        else if(!strcmp(field, "rx")) floatret(rot.x);
+        else if(!strcmp(field, "ry")) floatret(rot.y);
+        else if(!strcmp(field, "rz")) floatret(rot.z);
+        else floatret(0);
+    });
+
+    ICOMMAND(0, modeledittagset, "sssf", (char *name, char *tag, char *field, float *val),
+    {
+        model *m = getmodel(name);
+        int idx = -1;
+        skelmodel::skeleton *skel = findtag(m, tag, idx);
+        if(!skel) return;
+        skelmodel::tag &t = skel->tags[idx];
+        vec rot = tagrot(skel, t);
+        float cur = !strcmp(field, "x") ? t.matrix.d.x : (!strcmp(field, "y") ? t.matrix.d.y : (!strcmp(field, "z") ? t.matrix.d.z :
+                    (!strcmp(field, "rx") ? rot.x : (!strcmp(field, "ry") ? rot.y : (!strcmp(field, "rz") ? rot.z : *val)))));
+        if(fabs(cur - *val) < MODELEDIT_SAME || !canedit()) return;
+        saveskel(skel);
+        touch(m);
+        if(!strcmp(field, "x")) t.matrix.d.x = *val;
+        else if(!strcmp(field, "y")) t.matrix.d.y = *val;
+        else if(!strcmp(field, "z")) t.matrix.d.z = *val;
+        else if(!strcmp(field, "rx")) { rot.x = *val; settagrot(skel, t, rot); }
+        else if(!strcmp(field, "ry")) { rot.y = *val; settagrot(skel, t, rot); }
+        else if(!strcmp(field, "rz")) { rot.z = *val; settagrot(skel, t, rot); }
+    });
+
+    ICOMMAND(0, modeledittagadd, "sss", (char *name, char *bone, char *tag),
+    {
+        model *m = getmodel(name);
+        vector<skelmodel::skeleton *> skels;
+        getskels(m, skels);
+        if(skels.empty()) { conoutf(colourred, "Only a skeletal model can have tags added"); intret(0); return; }
+        if(!*tag) { conoutf(colourred, "A tag needs a name"); intret(0); return; }
+        if(!canedit()) { intret(0); return; }
+        loopv(skels) if(skels[i]->findtag(tag) >= 0) { conoutf(colourred, "Model %s already has a tag called %s", m->name, tag); intret(0); return; }
+        loopv(skels)
+        {
+            int b = skels[i]->findbone(bone);
+            if(b < 0) continue;
+            saveskel(skels[i]);
+            touch(m);
+            matrix4x3 ident;
+            ident.identity();
+            skelmodel::tag &t = skels[i]->tags.add();
+            t.name = newstring(tag);
+            t.bone = b;
+            t.matrix = ident;
+            intret(1);
+            return;
+        }
+        conoutf(colourred, "Model %s has no bone called %s", m->name, bone);
+        intret(0);
+    });
+
+    ICOMMAND(0, modeleditanims, "s", (char *name),
+    {
+        model *m = getmodel(name);
+        vector<char> buf;
+        if(m)
+        {
+            animmodel *am = (animmodel *)m;
+            loopi(game::numanims())
+            {
+                bool has = false;
+                loopvj(am->parts) loopk(am->parts[j]->numanimparts) if(am->parts[j]->anims[k] && am->parts[j]->anims[k][i].length()) has = true;
+                const char *anim = has ? game::animname(i) : NULL;
+                if(!anim || !*anim) continue;
+                if(buf.length()) buf.add(' ');
+                const char *s = escapestring(anim);
+                buf.put(s, strlen(s));
+            }
+        }
+        buf.add('\0');
+        result(buf.getbuf());
+    });
+
+    ICOMMAND(0, modeleditanimlength, "ss", (char *name, char *anim),
+    {
+        model *m = getmodel(name);
+        vector<int> anims;
+        if(m && *anim) game::findanims(anim, anims);
+        intret(anims.length() ? m->animlength(anims[0]) : 0);
+    });
+
+    // the lines for each model on screen, to paste into its configuration
+    ICOMMAND(0, modeleditcopy, "s", (char *name),
+    {
+        model *m = getmodel(name);
+        if(!m) return;
+        vector<char> buf;
+        writemodel(m, buf);
+        buf.add('\0');
+        SDL_SetClipboardText(buf.getbuf());
+    });
+
+    ICOMMAND(0, modeleditsave, "ss", (char *file, char *names),
+    {
+        if(!*file) file = *modeleditfile ? modeleditfile : (char *)"mdledit.cfg";
+        vector<char *> list;
+        explodelist(names, list);
+        vector<char> buf;
+        loopv(list)
+        {
+            model *m = getmodel(list[i]);
+            if(!m) continue;
+            if(buf.length()) buf.add('\n');
+            writemodel(m, buf);
+        }
+        list.deletearrays();
+        stream *f = openutf8file(file, "w");
+        if(!f) { conoutf(colourred, "Could not write %s", file); intret(0); return; }
+        f->write(buf.getbuf(), buf.length());
+        delete f;
+        st.unsaved = false;
+        conoutf(colourwhite, "Saved model placement to %s", file);
+        intret(1);
+    });
 }

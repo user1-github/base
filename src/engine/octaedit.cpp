@@ -1,6 +1,12 @@
 #include "engine.h"
 
 VAR(0, showpastegrid, 0, 0, 1);
+VAR(IDF_PERSIST, pastepreview, 0, 1, 1);
+CVAR(IDF_PERSIST, pastepreviewcolour, 0xFFA020);
+FVAR(IDF_PERSIST, pastepreviewblend, 0, 0.5f, 1);
+FVAR(IDF_PERSIST, pastepreviewlineblend, 0, 1, 1);
+FVAR(IDF_PERSIST, pastepreviewbehind, 0, 0.5f, 1); // how strong the parts behind the world are drawn
+VAR(IDF_PERSIST, pastepreviewmaxverts, 0, 1<<18, 1<<24); // bigger copies only get the paste grid box
 VAR(0, showcursorgrid, 0, 0, 1);
 VAR(0, showselboxgrid, 0, 0, 1);
 
@@ -90,6 +96,76 @@ void boxsgrid(int orient, vec o, vec s, int g)
         gle::attrib(o);
     }
     xtraverts += gle::end();
+}
+
+#define EDITGRIDVERTS 48
+
+struct editgridvert { vec pos, offset; };
+
+static GLuint editgridvbo = 0;
+
+void cleanupeditgrid()
+{
+    if(editgridvbo) { glDeleteBuffers_(1, &editgridvbo); editgridvbo = 0; }
+}
+
+// the same faces as boxs3D of a unit box, where offset is the direction boxoutline moves each face
+static void setupeditgrid()
+{
+    if(editgridvbo) return;
+    editgridvert verts[EDITGRIDVERTS], *v = verts;
+    loopi(6)
+    {
+        int d = dimension(i), dc = dimcoord(i);
+        vec offset(0, 0, 0), corners[4];
+        offset[D[d]] = dc > 0 ? 1 : -1;
+        loopj(4)
+        {
+            corners[j] = vec(0, 0, 0);
+            corners[j][D[d]] = dc;
+            corners[j][R[d]] = j == 1 || j == 2 ? 1 : 0;
+            corners[j][C[d]] = j >= 2 ? 1 : 0;
+        }
+        loopj(4)
+        {
+            v->pos = corners[j]; v->offset = offset; v++;
+            v->pos = corners[(j+1)%4]; v->offset = offset; v++;
+        }
+    }
+    glGenBuffers_(1, &editgridvbo);
+    gle::bindvbo(editgridvbo);
+    glBufferData_(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    gle::clearvbo();
+}
+
+// boxes of the size r*s stepped by s across the world along each axis from o, leaving the colour as it was set
+static void planargrid(const vec &o, const vec &r, int s)
+{
+    if(s <= 0 || s >= worldsize) return;
+    int steps = (worldsize-1)/s;
+    setupeditgrid();
+    SETSHADER(editgrid);
+    LOCALPARAMF(editgridsize, r.x*s, r.y*s, r.z*s);
+    LOCALPARAMF(editgridoutline, boxoutline ? 0.2f : 0.0f);
+    gle::bindvbo(editgridvbo);
+    gle::vertexpointer(sizeof(editgridvert), &((editgridvert *)NULL)->pos);
+    gle::normalpointer(sizeof(editgridvert), &((editgridvert *)NULL)->offset);
+    gle::enablevertex();
+    gle::enablenormal();
+    loopi(3)
+    {
+        vec origin = o, step(0, 0, 0);
+        origin[i] = 0;
+        step[i] = s;
+        LOCALPARAM(editgridorigin, origin);
+        LOCALPARAM(editgridstep, step);
+        glDrawArraysInstanced_(GL_LINES, 0, EDITGRIDVERTS, steps);
+        xtraverts += EDITGRIDVERTS*steps;
+    }
+    gle::disablenormal();
+    gle::disablevertex();
+    gle::clearvbo();
+    ldrnotextureshader->set();
 }
 
 void renderboundboxes()
@@ -221,6 +297,13 @@ bool selvisible()
 }
 ICOMMANDV(0, selvisible, selvisible());
 
+// why an edit over the selection can't be made online now, or nothing when it can, for the editor's buttons
+ICOMMAND(0, editproblem, "", (),
+{
+    const char *problem = havesel ? client::editselproblem(sel) : NULL;
+    result(problem ? problem : "");
+});
+
 bool noedit(bool view, bool msg)
 {
     if(!editmode) { conoutf(colourred, "Operation only allowed in edit mode"); return true; }
@@ -337,6 +420,41 @@ void countselchild(cube *c, const ivec &cor, int size)
             if(c[i].material != MAT_AIR) countselmat(c[i].material);
         }
     }
+}
+
+// what countselchild found, so that it only walks the world when the selection or the world has changed
+struct selchildinfo
+{
+    bool valid;
+    ivec o, s;
+    int grid, count;
+    ushort mat[MATF_NUMVOL];
+};
+static selchildinfo selchildcache = { false };
+
+void changedselchild()
+{
+    selchildcache.valid = false;
+}
+
+static void updateselchild()
+{
+    selchildinfo &c = selchildcache;
+    if(!c.valid || c.o != sel.o || c.s != sel.s || c.grid != sel.grid)
+    {
+        selchildcount = 0;
+        memset(selchildmat, 0, sizeof(selchildmat));
+        countselchild(worldroot, ivec(0, 0, 0), worldsize/2);
+        c.valid = true;
+        c.o = sel.o;
+        c.s = sel.s;
+        c.grid = sel.grid;
+        c.count = selchildcount;
+        memcpy(c.mat, selchildmat, sizeof(selchildmat));
+        return;
+    }
+    selchildcount = c.count;
+    memcpy(selchildmat, c.mat, sizeof(selchildmat));
 }
 
 void normalizelookupcube(const ivec &o)
@@ -481,6 +599,10 @@ int geteditorient(int curorient, int axis)
 
     return finalorient;
 }
+
+static void renderpastepreview(const vec &o, int grid);
+extern bool pastereplaces();
+extern void renderpasteents(const vec &o, int grid, const vec &colour, float blend, float behind);
 
 void rendereditcursor()
 {
@@ -642,9 +764,7 @@ void rendereditcursor()
             }
 
             sel.corner = (cor[R[d]]-(lu[R[d]]*2)/gridsize)+(cor[C[d]]-(lu[C[d]]*2)/gridsize)*2;
-            selchildcount = 0;
-            memset(selchildmat, 0, sizeof(selchildmat));
-            countselchild(worldroot, ivec(0, 0, 0), worldsize/2);
+            updateselchild();
             if(mag>=1 && selchildcount==1)
             {
                 countselmat(c->material);
@@ -673,17 +793,6 @@ void rendereditcursor()
     }
     enablepolygonoffset(GL_POLYGON_OFFSET_LINE, offset);
 
-    #define planargrid(q,r,s) \
-    { \
-        for (float v = 0.f; v < (worldsize-s); v += s) \
-        { \
-            vec a; \
-            a = q; a.x = v; boxs3D(a, r, s); \
-            a = q; a.y = v; boxs3D(a, r, s); \
-            a = q; a.z = v; boxs3D(a, r, s); \
-        } \
-    }
-
     if(!moving && !hovering && !hidecursor)
     {
         bool ishmap = hmapedit == 1 && hmapsel;
@@ -699,7 +808,7 @@ void rendereditcursor()
             gle::colorub(col.r, col.g, col.b);
             if(selgridwidth != 1) glLineWidth(selgridwidth);
             planargrid(vec(lu), vec(1, 1, 1), gridsize);
-            if(selectionwidth != 1) glLineWidth(1);
+            if(selgridwidth != 1) glLineWidth(1);
         }
         bvec col = ishmap ? selectionhmap : selectioncursor;
         if(!ishmap && selectionpulse)
@@ -728,7 +837,7 @@ void rendereditcursor()
         gle::colorub(col.r, col.g, col.b);
         if(selboxgridwidth != 1) glLineWidth(selboxgridwidth);
         boxsgrid(sel.orient, vec(sel.o), vec(sel.s), sel.grid);
-        if(selectionwidth != 1) glLineWidth(1);
+        if(selboxgridwidth != 1) glLineWidth(1);
 
         col = selboxgridref;
         if(selboxgridpulse)
@@ -758,7 +867,7 @@ void rendereditcursor()
         gle::colorub(col.r, col.g, col.b);
         if(selbox2dwidth != 1) glLineWidth(selbox2dwidth);
         boxs(sel.orient, co, cs);
-        if(selectionwidth != 1) glLineWidth(1);
+        if(selbox2dwidth != 1) glLineWidth(1);
 
         col = hmapedit ? selbox3dhmap : selbox3dcursor;
         if(!hmapedit && selbox3dpulse)
@@ -794,15 +903,27 @@ void rendereditcursor()
         }
     }
 
-    if(showpastegrid && localedit && localedit->copy)
+    // a paste that replaces an entity places none of the copied cubes
+    bool showpaste = showpastegrid && localedit && localedit->copy && !pastereplaces();
+    vec pasteo = havesel ? vec(sel.o) : vec(lu);
+    int pastegrid = havesel ? sel.grid : gridsize;
+    if(showpaste)
     {
         gle::colorub(0, 192, 192);
-        boxs3D(havesel ? vec(sel.o) : vec(lu), vec(localedit->copy->s), havesel ? sel.grid : gridsize);
+        boxs3D(pasteo, vec(localedit->copy->s), pastegrid);
     }
 
     disablepolygonoffset(GL_POLYGON_OFFSET_LINE);
 
     boxoutline = false;
+
+    if(showpastegrid && pastepreview)
+    {
+        // the cursors add their light, which would wash this out against anything bright
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        renderpasteents(pasteo, pastegrid, pastepreviewcolour.tocolor(), pastepreviewlineblend, pastepreviewbehind);
+        if(showpaste) renderpastepreview(pasteo, pastegrid);
+    }
 
     glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
@@ -832,7 +953,35 @@ void tryedit()
 
 //////////// ready changes to vertex arrays ////////////
 
-static bool haschanged = false;
+static struct editchange
+{
+    bool pending = false, blendpending = false;
+    ivec bbmin, bbmax, blendmin, blendmax;
+
+    static void grow(bool &has, ivec &a, ivec &b, const ivec &lo, const ivec &hi)
+    {
+        if(!has)
+        {
+            a = lo;
+            b = hi;
+            has = true;
+        }
+        else
+        {
+            a.min(lo);
+            b.max(hi);
+        }
+    }
+
+    void add(const ivec &lo, const ivec &hi) { grow(pending, bbmin, bbmax, lo, hi); }
+    void addblend(const ivec &lo, const ivec &hi) { grow(blendpending, blendmin, blendmax, lo, hi); }
+} editchanges;
+
+// paint changed in the box without its geometry changing; the next commitchanges updates its faces and textures
+void blendchanged(const ivec &bbmin, const ivec &bbmax)
+{
+    editchanges.addblend(bbmin, bbmax);
+}
 
 void readychanges(const ivec &bbmin, const ivec &bbmax, cube *c, const ivec &cor, int size)
 {
@@ -846,7 +995,12 @@ void readychanges(const ivec &bbmin, const ivec &bbmax, cube *c, const ivec &cor
                 int hasmerges = c[i].ext->va->hasmerges;
                 destroyva(c[i].ext->va);
                 c[i].ext->va = NULL;
-                if(hasmerges) invalidatemerges(c[i], o, size, true);
+                if(hasmerges)
+                {
+                    // this resets the surfaces of every merged cube under it, so their blend layers need restoring too
+                    invalidatemerges(c[i], o, size, true);
+                    editchanges.add(o, ivec(o).add(size));
+                }
             }
             freeoctaentities(c[i]);
             c[i].ext->tjoints = -1;
@@ -867,8 +1021,19 @@ void readychanges(const ivec &bbmin, const ivec &bbmax, cube *c, const ivec &cor
 
 void commitchanges(bool force)
 {
-    if(!force && !haschanged) return;
-    haschanged = false;
+    if(!force && !editchanges.pending && !editchanges.blendpending) return;
+    if(editchanges.pending)
+    {
+        // readychanges resets edited faces to the top texture, so restore their blend layers
+        calcblendsurfaces(editchanges.bbmin, editchanges.bbmax);
+        editchanges.pending = false;
+    }
+    if(editchanges.blendpending)
+    {
+        editchanges.blendpending = false;
+        updateblendtextures(editchanges.blendmin, editchanges.blendmax);
+        calcblendsurfaces(editchanges.blendmin, editchanges.blendmax);
+    }
 
     int oldlen = valist.length();
     resetclipplanes();
@@ -883,8 +1048,9 @@ void commitchanges(bool force)
 
 void changed(const ivec &bbmin, const ivec &bbmax, bool commit)
 {
+    changedselchild();
     readychanges(bbmin, bbmax, worldroot, ivec(0, 0, 0), worldsize/2);
-    haschanged = true;
+    editchanges.add(bbmin, bbmax);
 
     if(commit) commitchanges();
 }
@@ -892,8 +1058,10 @@ void changed(const ivec &bbmin, const ivec &bbmax, bool commit)
 void changed(const block3 &sel, bool commit)
 {
     if(sel.s.iszero()) return;
-    readychanges(ivec(sel.o).sub(1), ivec(sel.s).mul(sel.grid).add(sel.o).add(1), worldroot, ivec(0, 0, 0), worldsize/2);
-    haschanged = true;
+    changedselchild();
+    ivec bbmin = ivec(sel.o).sub(1), bbmax = ivec(sel.s).mul(sel.grid).add(sel.o).add(1);
+    readychanges(bbmin, bbmax, worldroot, ivec(0, 0, 0), worldsize/2);
+    editchanges.add(bbmin, bbmax);
 
     if(commit) commitchanges();
 }
@@ -925,10 +1093,27 @@ void blockcopy(const block3 &s, int rgrid, block3 *b)
     loopxyz(s, rgrid, copycube(c, *q++));
 }
 
+// the cubes in a box of size s, counted without overflow as a selection sent from elsewhere can hold more than an int counts,
+// or -1 when a side is negative or the count doesn't fit
+static int64_t blockcells(const ivec &s)
+{
+    if(s.x < 0 || s.y < 0 || s.z < 0) return -1;
+    int64_t xy = int64_t(s.x)*s.y;
+    if(s.z && xy > (int64_t(1)<<62) / s.z) return -1;
+    return xy*s.z;
+}
+
+// whether a block of that many cubes fits in limit bytes, checked before allocating it
+static bool blockfits(int64_t cells, int64_t limit)
+{
+    return cells >= 0 && limit >= int64_t(sizeof(block3)) && cells <= (limit - int64_t(sizeof(block3))) / int64_t(sizeof(cube));
+}
+
 block3 *blockcopy(const block3 &s, int rgrid)
 {
-    int bsize = sizeof(block3)+sizeof(cube)*s.size();
-    if(bsize <= 0 || bsize > (100<<20)) return NULL;
+    int64_t cells = blockcells(s.s);
+    if(!blockfits(cells, 100<<20)) return NULL;
+    size_t bsize = sizeof(block3) + sizeof(cube)*size_t(cells);
     block3 *b = (block3 *)new (false) uchar[bsize];
     if(b) blockcopy(s, rgrid, b);
     return b;
@@ -949,7 +1134,58 @@ void selgridmap(const selinfo &sel, uchar *g)                           // gener
 void freeundo(undoblock *u)
 {
     if(!u->numents) freeblock(u->block(), false);
+    DELETEA(u->blend);
     delete[] (uchar *)u;
+}
+
+// Undo records keep their paint compressed, as a whole map's can run to megabytes: its box (so blendregionbox reads
+// it), the region's length, then the region compressed
+#define UNDOBLEND_MAXLEN (1<<28)
+
+static void setundoblend(undoblock *u, const ivec &bbmin, const ivec &bbmax)
+{
+    vector<uchar> region, buf;
+    copyblendregion(bbmin, bbmax, region);
+    ivec lo, hi;
+    blendregionbox(region.getbuf(), region.length(), lo, hi);
+    loopi(3) putint(buf, lo[i]);
+    loopi(3) putint(buf, hi[i]);
+    putint(buf, region.length());
+    uLongf len = compressBound(region.length());
+    int start = buf.length();
+    buf.pad(len);
+    if(compress2(&buf[start], &len, region.getbuf(), region.length(), Z_BEST_SPEED) != Z_OK) len = 0;
+    buf.setsize(start + len);
+    DELETEA(u->blend);
+    u->blendlen = buf.length();
+    u->blend = new uchar[u->blendlen];
+    memcpy(u->blend, buf.getbuf(), u->blendlen);
+}
+
+// the length a record's paint unpacks to, or -1 if its header is cut short
+static int undoblendrawlen(const uchar *data, int len)
+{
+    ucharbuf p((uchar *)data, len);
+    loopi(6) getint(p);
+    int rawlen = getint(p);
+    return p.overread() ? -1 : rawlen;
+}
+
+// paint from other players (maxlen PACKEDIT_MAXLEN) is held to what a packed edit may unpack to, as it costs no more to send
+static void pasteundoblend(const uchar *data, int len, int maxlen = UNDOBLEND_MAXLEN)
+{
+    if(!data) return;
+    ucharbuf p((uchar *)data, len);
+    loopi(6) getint(p);
+    int rawlen = getint(p);
+    if(p.overread() || rawlen <= 0 || rawlen > maxlen) return;
+    uchar *raw = new (false) uchar[rawlen];
+    if(!raw) return;
+    uLongf outlen = rawlen;
+    ivec bbmin, bbmax;
+    if(uncompress(raw, &outlen, &data[p.length()], p.remaining()) == Z_OK && pasteblendregion(raw, int(outlen), BlendXform(), bbmin, bbmax))
+        blendchanged(bbmin, bbmax);
+    delete[] raw;
 }
 
 void pasteundoblock(block3 *b, uchar *g)
@@ -961,7 +1197,11 @@ void pasteundoblock(block3 *b, uchar *g)
 void pasteundo(undoblock *u)
 {
     if(u->numents) pasteundoents(u);
-    else pasteundoblock(u->block(), u->gridmap());
+    else
+    {
+        pasteundoblock(u->block(), u->gridmap());
+        pasteundoblend(u->blend, u->blendlen);
+    }
 }
 
 static inline int undosize(undoblock *u)
@@ -977,7 +1217,7 @@ static inline int undosize(undoblock *u)
     {
         block3 *b = u->block();
         cube *q = b->c();
-        int size = b->size(), total = size;
+        int size = b->size(), total = size + u->blendlen;
         loopj(size) total += familysize(*q++)*sizeof(cube);
         return total;
     }
@@ -1023,7 +1263,66 @@ struct undolist
 };
 
 undolist undos, redos;
-VAR(IDF_PERSIST, undomegs, 0, 8, 100);                              // bounded by n megs
+
+static void undoentslots(undolist &list, int type, int offset, const vector<int> *remap, vector<entslotuse> *use)
+{
+    for(undoblock *u = list.first; u; u = u->next) if(u->numents)
+    {
+        undoent *ue = u->ents();
+        int *attrs = u->attrs();
+        loopi(u->numents)
+        {
+            int slot = ue[i].e.type == type && ue[i].numattrs > 0 ? attrs[0] - offset : -1;
+            if(use && use->inrange(slot)) (*use)[slot].history = true;
+            if(remap && remap->inrange(slot) && (*remap)[slot] >= 0) attrs[0] = (*remap)[slot] + offset;
+            attrs += ue[i].numattrs;
+        }
+    }
+}
+
+// entity records in the undo and redo lists keep the slot they referred to, so they count as using it and follow it when it moves
+void undoentslots(int type, int offset, const vector<int> *remap, vector<entslotuse> *use)
+{
+    undoentslots(undos, type, offset, remap, use);
+    undoentslots(redos, type, offset, remap, use);
+}
+
+static bool vslotfrom(int index, int from)
+{
+    if(!vslots.inrange(index)) return false;
+    const VSlot &vs = *vslots[index];
+    if(vs.slot && vs.slot->index >= from) return true;
+    return (vs.layer && vslots.inrange(vs.layer) && vslots[vs.layer]->slot && vslots[vs.layer]->slot->index >= from) ||
+           (vs.detail && vslots.inrange(vs.detail) && vslots[vs.detail]->slot && vslots[vs.detail]->slot->index >= from);
+}
+
+static bool cubesuseslots(cube *c, int n, int from)
+{
+    loopi(n)
+    {
+        if(c[i].children)
+        {
+            if(cubesuseslots(c[i].children, 8, from)) return true;
+        }
+        else loopj(6) if(vslotfrom(c[i].texture[j], from)) return true;
+    }
+    return false;
+}
+
+extern vector<editinfo *> editinfos;
+
+// whether geometry uses texture slots from on, in the world, the undo and redo records or the copy buffers
+void textureslotuse(int from, bool &world, bool &history, bool &copied)
+{
+    world = cubesuseslots(worldroot, 8, from);
+    history = false;
+    loopi(2) for(undoblock *u = (i ? redos : undos).first; u && !history; u = u->next)
+        if(!u->numents && cubesuseslots(u->block()->c(), u->block()->size(), from)) history = true;
+    copied = false;
+    loopv(editinfos) if(!copied && editinfos[i]->copy && cubesuseslots(editinfos[i]->copy->c(), editinfos[i]->copy->size(), from)) copied = true;
+}
+
+VAR(IDF_PERSIST, undomegs, 0, 128, 1024);                           // bounded by n megs, which undomegs<<20 keeps within an int
 VARR(totalundos, 0);
 
 void pruneundos(int maxremain)                          // bound memory
@@ -1049,22 +1348,28 @@ COMMAND(0, clearundos, "");
 
 undoblock *newundocube(const selinfo &s)
 {
-    int ssize = s.size(),
-        selgridsize = ssize,
-        blocksize = sizeof(block3)+ssize*sizeof(cube);
-    if(blocksize <= 0 || blocksize > (undomegs<<20)) return NULL;
+    int64_t cells = blockcells(s.s);
+    if(!blockfits(cells, int64_t(undomegs)<<20)) return NULL;
+    size_t selgridsize = size_t(cells),
+           blocksize = sizeof(block3) + size_t(cells)*sizeof(cube);
     undoblock *u = (undoblock *)new (false) uchar[sizeof(undoblock) + blocksize + selgridsize];
     if(!u) return NULL;
     u->numents = 0;
+    u->blend = NULL;
+    u->blendlen = 0;
     block3 *b = u->block();
     blockcopy(s, -s.grid, b);
     uchar *g = u->gridmap();
     selgridmap(s, g);
+    setundoblend(u, s.o, ivec(s.s).mul(s.grid).add(s.o));
     return u;
 }
 
+int undoserial = 0; // how many undo records have been made, so an edit can tell its own
+
 void addundo(undoblock *u)
 {
+    undoserial++;
     u->size = undosize(u);
     u->timestamp = totalmillis;
     undos.add(u);
@@ -1087,14 +1392,36 @@ void makeundo()                        // stores state of selected cubes before 
     makeundo(sel);
 }
 
-static inline int countblock(cube *c, int n = 8)
+// drops the last undo record, a paint-only one, putting back the paint it holds
+void cancelblendundo()
 {
-    int r = 0;
-    loopi(n) if(c[i].children) r += countblock(c[i].children); else ++r;
-    return r;
+    if(undos.empty() || undos.last->numents || !undos.last->block()->s.iszero()) return;
+    undoblock *u = undos.poplast();
+    totalundos -= u->size;
+    pasteundoblend(u->blend, u->blendlen);
+    freeundo(u);
+    commitchanges();
 }
 
-static int countblock(block3 *b) { return countblock(b->c(), b->size()); }
+// records the paint in a box before it is painted; records made with the same stroke time undo together
+void makeblendundo(const ivec &bbmin, const ivec &bbmax, int stroke)
+{
+    undoblock *u = (undoblock *)new (false) uchar[sizeof(undoblock) + sizeof(block3)];
+    if(!u) return;
+    u->numents = 0;
+    u->blend = NULL;
+    u->blendlen = 0;
+    block3 *b = u->block();
+    b->o = bbmin;
+    b->s = ivec(0, 0, 0);
+    b->grid = 1;
+    b->orient = 0;
+    setundoblend(u, bbmin, bbmax);
+    addundo(u);
+    if(stroke) u->timestamp = stroke;
+    forcenextundo();
+}
+
 
 enum
 {
@@ -1103,6 +1430,13 @@ enum
     UNDO_ENT
 };
 
+static bool undofits(undoblock *u);
+struct undochunks;
+static undochunks *packundochunks(undoblock *u);
+static void sendundochunks(undochunks *c, int op);
+static void freeundochunks(undochunks *c);
+static undoblock *undochunksrecord(undochunks *c);
+
 int swapundo(undolist &a, undolist &b, int op)
 {
     int undotype = UNDO_NONE;
@@ -1110,37 +1444,53 @@ int swapundo(undolist &a, undolist &b, int op)
     if(noedit()) return UNDO_NONE;
     if(a.empty()) { conoutf(colourred, "Nothing more to %s", op == EDIT_REDO ? "redo" : "undo"); return UNDO_NONE; }
     int ts = a.last->timestamp;
+    // records too big for one message are sent a part at a time, packed before anything changes so one too big for that
+    // refuses the whole undo
+    vector<undochunks *> big;
     if(multiplayer(false))
     {
-        int n = 0, ops = 0;
         for(undoblock *u = a.last; u && ts==u->timestamp; u = u->prev)
         {
-            ++ops;
-            n += u->numents ? u->numents : countblock(u->block());
-            if(ops > 10 || n > 2500)
+            if(u->numents || undofits(u)) continue;
+            undochunks *c = packundochunks(u);
+            if(c) { big.add(c); continue; }
+            conoutf(colourred, "Undo too big for multiplayer");
+            if(nompedit)
             {
-                conoutf(colourred, "Undo too big for multiplayer");
-                if(nompedit) { multiplayer(); return UNDO_NONE; }
-                op = -1;
-                break;
+                loopv(big) freeundochunks(big[i]);
+                multiplayer();
+                return UNDO_NONE;
             }
+            op = -1;
+            break;
         }
     }
     selinfo l = sel;
     while(!a.empty() && ts==a.last->timestamp)
     {
-        if(op >= 0) client::edittrigger(sel, op);
+        if(op >= 0)
+        {
+            undochunks *c = NULL;
+            loopv(big) if(undochunksrecord(big[i]) == a.last) { c = big[i]; break; }
+            if(c) sendundochunks(c, op);
+            else client::edittrigger(sel, op);
+        }
         undoblock *u = a.poplast(), *r;
         undotype = u->numents ? UNDO_ENT : UNDO_CUBE;
         if(u->numents) r = copyundoents(u);
         else
         {
             block3 *ub = u->block();
-            l.o = ub->o;
-            l.s = ub->s;
-            l.grid = ub->grid;
-            l.orient = ub->orient;
-            r = newundocube(l);
+            selinfo ul = l;
+            ul.o = ub->o;
+            ul.s = ub->s;
+            ul.grid = ub->grid;
+            ul.orient = ub->orient;
+            r = newundocube(ul);
+            // paint-only records have no cubes, so take their paint's box and leave the selection where it is
+            ivec bbmin, bbmax;
+            if(!ub->s.iszero()) l = ul;
+            else if(r && u->blend && blendregionbox(u->blend, u->blendlen, bbmin, bbmax)) setundoblend(r, bbmin, bbmax);
         }
         if(r)
         {
@@ -1153,6 +1503,7 @@ int swapundo(undolist &a, undolist &b, int op)
         freeundo(u);
     }
     commitchanges();
+    loopv(big) freeundochunks(big[i]);
     if(!hmapsel)
     {
         sel = l;
@@ -1162,6 +1513,8 @@ int swapundo(undolist &a, undolist &b, int op)
 
     return undotype;
 }
+
+bool hasedits() { return !undos.empty(); }
 
 int editundo() { return swapundo(undos, redos, EDIT_UNDO); }
 int editredo() { return swapundo(redos, undos, EDIT_REDO); }
@@ -1202,10 +1555,11 @@ static void packcube(cube &c, B &buf)
     }
 }
 
+
 template<class B>
 static bool packblock(block3 &b, B &buf)
 {
-    if(b.size() <= 0 || b.size() > (1<<20)) return false;
+    if(b.size() < 0 || b.size() > PACKBLOCK_MAXSIZE) return false;
     block3 hdr = b;
     lilswap(hdr.o.v, 3);
     lilswap(hdr.s.v, 3);
@@ -1253,22 +1607,34 @@ static void packvslots(block3 &b, vector<uchar> &buf)
     memset(buf.pad(sizeof(vslothdr)), 0, sizeof(vslothdr));
 }
 
-template<class B>
-static void unpackcube(cube &c, B &buf)
+// a known volume and clip, and only known flags
+static inline bool knownmaterial(int mat)
 {
-    int mat = buf.get();
-    if(mat == 0xFF)
+    return (mat&MATF_VOLUME) <= MAT_VOLFOG && (mat&MATF_CLIP) <= MAT_AICLIP && !(mat&MATF_FLAGS&~(MAT_DEATH|MAT_LADDER|MAT_ALPHA|MAT_HURT|MAT_NOGI));
+}
+
+// a cube splits at most until its children are the smallest size, which also keeps the recursion shallow; false if the
+// buffer ends before the cube does, or its material isn't known
+template<class B>
+static bool unpackcube(cube &c, B &buf, int splits)
+{
+    uchar mat[2];
+    if(int(buf.get(mat, 1)) < 1) return false;
+    if(mat[0] == 0xFF)
     {
+        if(splits <= 0) return false;
         c.children = newcubes(F_EMPTY);
-        loopi(8) unpackcube(c.children[i], buf);
+        loopi(8) if(!unpackcube(c.children[i], buf, splits-1)) return false;
     }
     else
     {
-        c.material = mat | (buf.get()<<8);
-        buf.get(c.edges, sizeof(c.edges));
-        buf.get((uchar *)c.texture, sizeof(c.texture));
+        if(int(buf.get(&mat[1], 1)) < 1) return false;
+        c.material = mat[0] | (mat[1]<<8);
+        if(!knownmaterial(c.material)) return false;
+        if(int(buf.get(c.edges, sizeof(c.edges))) < int(sizeof(c.edges)) || int(buf.get((uchar *)c.texture, sizeof(c.texture))) < int(sizeof(c.texture))) return false;
         lilswap(c.texture, 6);
     }
+    return true;
 }
 
 template<class B>
@@ -1281,15 +1647,33 @@ static bool unpackblock(block3 *&b, B &buf)
     lilswap(hdr.s.v, 3);
     lilswap(&hdr.grid, 1);
     lilswap(&hdr.orient, 1);
-    if(hdr.size() > (1<<20) || hdr.grid <= 0 || hdr.grid > (1<<12)) return false;
+    // each side on its own, as their product could wrap around to something small
+    loopk(3) if(hdr.s[k] <= 0 || hdr.s[k] > PACKBLOCK_MAXSIZE) return false;
+    if((long long)hdr.s.x*hdr.s.y*hdr.s.z > PACKBLOCK_MAXSIZE || hdr.grid <= 0 || hdr.grid > PACKBLOCK_MAXGRID || hdr.grid&(hdr.grid-1)) return false;
+    if(hdr.orient < 0 || hdr.orient > 5) return false;
     b = (block3 *)new (false) uchar[sizeof(block3)+hdr.size()*sizeof(cube)];
     if(!b) return false;
     *b = hdr;
     cube *c = b->c();
     memset(c, 0, b->size()*sizeof(cube));
-    loopi(b->size()) unpackcube(c[i], buf);
+    int splits = 0;
+    while(1<<splits < hdr.grid) splits++;
+    loopi(b->size()) if(!unpackcube(c[i], buf, splits))
+    {
+        freeblock(b);
+        b = NULL;
+        return false;
+    }
     return true;
 }
+
+static vector<int *> editingvslots;
+struct vslotref
+{
+    vslotref(int &index) { editingvslots.add(&index); }
+    ~vslotref() { editingvslots.pop(); }
+};
+#define editingvslot(...) vslotref vslotrefs[] = { __VA_ARGS__ }; (void)vslotrefs;
 
 struct vslotmap
 {
@@ -1301,11 +1685,11 @@ struct vslotmap
 };
 static vector<vslotmap> unpackingvslots;
 
-static void unpackvslots(cube &c, ucharbuf &buf)
+static void unpackvslots(cube &c)
 {
     if(c.children)
     {
-        loopi(8) unpackvslots(c.children[i], buf);
+        loopi(8) unpackvslots(c.children[i]);
     }
     else loopi(6)
     {
@@ -1314,25 +1698,42 @@ static void unpackvslots(cube &c, ucharbuf &buf)
     }
 }
 
-static void unpackvslots(block3 &b, ucharbuf &buf)
+// false if the texture slots end before their last, which packvslots marks with an empty header
+static bool unpackvslots(block3 &b, ucharbuf &buf)
 {
+    bool ended = false;
     while(buf.remaining() >= int(sizeof(vslothdr)))
     {
         vslothdr &hdr = *(vslothdr *)buf.pad(sizeof(vslothdr));
         lilswap(&hdr.index, 2);
-        if(!hdr.index) break;
+        if(!hdr.index) { ended = true; break; }
         VSlot &vs = *lookupslot(hdr.slot, false).variants;
         VSlot ds;
-        if(!unpackvslot(buf, ds, false)) break;
+        if(!unpackvslot(buf, ds, false) || buf.overread()) break;
         if(vs.index < 0 || vs.index == DEFAULT_SKY) continue;
+        editingvslot(ds.layer, ds.detail, ds.touchtex);
         VSlot *edit = editvslot(vs, ds);
         unpackingvslots.add(vslotmap(hdr.index, edit ? edit : &vs));
     }
 
-    cube *c = b.c();
-    loopi(b.size()) unpackvslots(c[i], buf);
+    if(ended)
+    {
+        cube *c = b.c();
+        loopi(b.size()) unpackvslots(c[i]);
+    }
 
     unpackingvslots.setsize(0);
+    return ended;
+}
+
+// the paint that ends a packed edit, which must take up the rest of it
+static bool unpackeditblend(ucharbuf &buf, uchar *&blend, int &blendlen)
+{
+    blend = NULL;
+    blendlen = getint(buf);
+    if(buf.overread() || blendlen < 0 || blendlen != buf.remaining()) return false;
+    if(blendlen) blend = buf.pad(blendlen);
+    return true;
 }
 
 static bool compresseditinfo(const uchar *inbuf, int inlen, uchar *&outbuf, int &outlen)
@@ -1370,6 +1771,8 @@ bool packeditinfo(editinfo *e, int &inlen, uchar *&outbuf, int &outlen)
     vector<uchar> buf;
     if(!e || !e->copy || !packblock(*e->copy, buf)) return false;
     packvslots(*e->copy, buf);
+    putint(buf, e->blend.length());
+    buf.put(e->blend.getbuf(), e->blend.length());
     inlen = buf.length();
     return compresseditinfo(buf.getbuf(), buf.length(), outbuf, outlen);
 }
@@ -1381,12 +1784,16 @@ bool unpackeditinfo(editinfo *&e, const uchar *inbuf, int inlen, int outlen)
     if(!uncompresseditinfo(inbuf, inlen, outbuf, outlen)) return false;
     ucharbuf buf(outbuf, outlen);
     if(!e) e = editinfos.add(new editinfo);
-    if(!unpackblock(e->copy, buf))
+    e->blend.setsize(0);
+    uchar *blend = NULL;
+    int blendlen = 0;
+    if(!checkpackededit(outbuf, outlen, false) || !unpackblock(e->copy, buf) || !unpackvslots(*e->copy, buf) || !unpackeditblend(buf, blend, blendlen))
     {
+        if(e->copy) { freeblock(e->copy); e->copy = NULL; }
         delete[] outbuf;
         return false;
     }
-    unpackvslots(*e->copy, buf);
+    if(blendlen) e->blend.put(blend, blendlen);
     delete[] outbuf;
     return true;
 }
@@ -1400,16 +1807,8 @@ void freeeditinfo(editinfo *&e)
     e = NULL;
 }
 
-struct undoenthdr
+static bool buildundo(undoblock *u, vector<uchar> &buf)
 {
-    ushort i;
-    entbase e;
-    uchar numattrs;
-};
-
-bool packundo(undoblock *u, int &inlen, uchar *&outbuf, int &outlen)
-{
-    vector<uchar> buf;
     buf.reserve(512);
     *(ushort *)buf.pad(2) = lilswap(ushort(u->numents));
     if(u->numents)
@@ -1431,45 +1830,53 @@ bool packundo(undoblock *u, int &inlen, uchar *&outbuf, int &outlen)
     else
     {
         block3 &b = *u->block();
+        if(u->blend && undoblendrawlen(u->blend, u->blendlen) > PACKEDIT_MAXLEN) return false; // receivers refuse it
         if(!packblock(b, buf)) return false;
         buf.put(u->gridmap(), b.size());
         packvslots(b, buf);
+        putint(buf, u->blendlen);
+        if(u->blend) buf.put(u->blend, u->blendlen);
     }
+    return true;
+}
+
+bool packundo(undoblock *u, int &inlen, uchar *&outbuf, int &outlen)
+{
+    vector<uchar> buf;
+    if(!buildundo(u, buf)) return false;
     inlen = buf.length();
     return compresseditinfo(buf.getbuf(), buf.length(), outbuf, outlen);
 }
 
-bool unpackundo(const uchar *inbuf, int inlen, int outlen)
+// whether an undo record packs small enough to send, compressing it only when it might not
+static bool undofits(undoblock *u)
 {
+    vector<uchar> buf;
+    if(!buildundo(u, buf)) return false;
+    if(compressBound(buf.length()) <= (1<<16)) return true;
     uchar *outbuf = NULL;
-    if(!uncompresseditinfo(inbuf, inlen, outbuf, outlen)) return false;
-    ucharbuf buf(outbuf, outlen);
-    if(buf.remaining() < 2)
-    {
-        delete[] outbuf;
-        return false;
-    }
+    int outlen = 0;
+    bool fits = compresseditinfo(buf.getbuf(), buf.length(), outbuf, outlen);
+    delete[] outbuf;
+    return fits;
+}
 
+// false, pasting nothing, if the record doesn't hold exactly what it claims or reaches outside the world
+static bool unpackundo(ucharbuf &buf)
+{
+    if(!checkpackededit(buf.buf, buf.maxlen, true)) return false;
     int numents = lilswap(*(const ushort *)buf.pad(2));
     if(numents)
     {
-        if(buf.remaining() < numents*int(sizeof(undoenthdr)))
-        {
-            delete[] outbuf;
-            return false;
-        }
+        if(buf.remaining() < numents*int(sizeof(undoenthdr))) return false;
         undoenthdr *hdr = (undoenthdr *)buf.pad(numents*sizeof(undoenthdr));
         int numattrs = 0;
         loopi(numents)
         {
-            lilswap(&hdr[i].i);
+            hdr[i].i = lilswap(hdr[i].i);
             numattrs += hdr[i].numattrs;
         }
-        if(buf.remaining() < numattrs*int(sizeof(int)))
-        {
-            delete[] outbuf;
-            return false;
-        }
+        if(buf.remaining() != numattrs*int(sizeof(int))) return false;
         int *attrs = (int *)buf.pad(numattrs*sizeof(int));
         lilswap(attrs, numattrs);
         loopi(numents)
@@ -1477,22 +1884,69 @@ bool unpackundo(const uchar *inbuf, int inlen, int outlen)
             pasteundoent(hdr[i].i, hdr[i].e, attrs, hdr[i].numattrs);
             attrs += hdr[i].numattrs;
         }
+        return true;
     }
-    else
+
+    uchar *blend = NULL;
+    int blendlen = 0;
+    // a paint-only record (see makeblendundo) has an empty block, which unpackblock refuses: its paint follows the
+    // block's header and the end of its texture slots
+    block3 hdr;
+    memcpy(&hdr, &buf.buf[buf.len], sizeof(hdr));
+    lilswap(hdr.s.v, 3);
+    if(hdr.s.iszero())
     {
-        block3 *b = NULL;
-        if(!unpackblock(b, buf) || b->grid >= worldsize || buf.remaining() < b->size())
-        {
-            freeblock(b);
-            delete[] outbuf;
-            return false;
-        }
-        uchar *g = buf.pad(b->size());
-        unpackvslots(*b, buf);
-        pasteundoblock(b, g);
-        changed(*b, false);
-        freeblock(b);
+        buf.pad(sizeof(hdr));
+        if(buf.remaining() < int(sizeof(vslothdr)) || memcmp(buf.pad(sizeof(vslothdr)), "\0\0\0\0", sizeof(vslothdr))) return false;
+        if(!unpackeditblend(buf, blend, blendlen)) return false;
+        if(blendlen) pasteundoblend(blend, blendlen, PACKEDIT_MAXLEN);
+        return true;
     }
+
+    block3 *b = NULL;
+    bool valid = unpackblock(b, buf) && b->grid < worldsize && buf.remaining() >= b->size();
+    if(valid) loopk(3) if(b->o[k] < 0 || b->o[k] + int64_t(b->s[k])*b->grid > worldsize) valid = false;
+    uchar *g = valid ? buf.pad(b->size()) : NULL;
+    if(!valid || !unpackvslots(*b, buf) || !unpackeditblend(buf, blend, blendlen))
+    {
+        if(b) freeblock(b);
+        return false;
+    }
+    pasteundoblock(b, g);
+    if(blendlen) pasteundoblend(blend, blendlen, PACKEDIT_MAXLEN);
+    changed(*b, false);
+    freeblock(b);
+    return true;
+}
+
+bool unpackundo(const uchar *inbuf, int inlen, int outlen)
+{
+    uchar *outbuf = NULL;
+    if(!uncompresseditinfo(inbuf, inlen, outbuf, outlen)) return false;
+    ucharbuf buf(outbuf, outlen);
+    bool pasted = unpackundo(buf);
+    delete[] outbuf;
+    if(pasted) commitchanges();
+    return pasted;
+}
+
+// sends the samples a stamp changed to other clients, since they may not have its brush (see applyblenddelta)
+bool sendblendpaint(const vector<uchar> &buf)
+{
+    uchar *outbuf = NULL;
+    int outlen = 0;
+    if(!compresseditinfo(buf.getbuf(), buf.length(), outbuf, outlen)) return false;
+    client::editpaint(outbuf, buf.length(), outlen);
+    delete[] outbuf;
+    return true;
+}
+
+bool unpackblendpaint(const uchar *inbuf, int inlen, int outlen)
+{
+    uchar *outbuf = NULL;
+    if(!uncompresseditinfo(inbuf, inlen, outbuf, outlen)) return false;
+    ivec bbmin, bbmax;
+    if(applyblenddelta(outbuf, outlen, bbmin, bbmax)) blendchanged(bbmin, bbmax);
     delete[] outbuf;
     commitchanges();
     return true;
@@ -1508,34 +1962,279 @@ bool packundo(int op, int &inlen, uchar *&outbuf, int &outlen)
     }
 }
 
+#define EDITCUBES_MAXCHUNKS 256 // the most messages one edit may send its cubes in, each packing under 64KB
+
+// the cubes of a box, in cells of its grid size along the world's axes, copied out a part at a time to be sent
+struct editcubesource
+{
+    block3 box;
+
+    editcubesource(const block3 &box) : box(box) {}
+    virtual ~editcubesource() {}
+
+    // the cells from lo, size of them, as a block with the bottom face selected (x, y and z along the world's) and the size
+    // of the cube at each cell in g
+    virtual block3 *get(const ivec &lo, const ivec &size, uchar *&g) = 0;
+    virtual void release(block3 *b, uchar *g) = 0;
+
+    block3 part(const ivec &lo, const ivec &size)
+    {
+        block3 p = box;
+        p.o = ivec(lo).mul(box.grid).add(box.o);
+        p.s = size;
+        p.orient = 4;
+        return p;
+    }
+};
+
+// cubes as they are in the world now
+struct worldcubesource : editcubesource
+{
+    worldcubesource(const block3 &box) : editcubesource(box) {}
+
+    block3 *get(const ivec &lo, const ivec &size, uchar *&g)
+    {
+        block3 p = part(lo, size);
+        block3 *b = blockcopy(p, -p.grid);
+        if(!b) return NULL;
+        g = new (false) uchar[p.size()];
+        if(!g) { freeblock(b); return NULL; }
+        selinfo s;
+        s.o = p.o;
+        s.s = p.s;
+        s.grid = p.grid;
+        s.orient = p.orient;
+        selgridmap(s, g);
+        return b;
+    }
+
+    void release(block3 *b, uchar *g)
+    {
+        freeblock(b);
+        delete[] g;
+    }
+};
+
+// cubes as an undo record holds them, read in place whatever face its block was copied from
+struct undocubesource : editcubesource
+{
+    undoblock *u;
+
+    undocubesource(undoblock *u) : editcubesource(*u->block()), u(u)
+    {
+        box.orient = 4;
+    }
+
+    // the record's index of the cell w cells along the world's axes from its corner
+    int index(const ivec &w)
+    {
+        block3 &b = *u->block();
+        int dim = dimension(b.orient), dc = dimcoord(b.orient), z = dc ? b.s[dim]-1-w[dim] : w[dim];
+        return (z*b.s[C[dim]] + w[C[dim]])*b.s[R[dim]] + w[R[dim]];
+    }
+
+    // the part's cubes share the record's children, so release frees only the part itself
+    block3 *get(const ivec &lo, const ivec &size, uchar *&g)
+    {
+        block3 p = part(lo, size);
+        block3 *b = (block3 *)new (false) uchar[sizeof(block3) + p.size()*sizeof(cube)];
+        if(!b) return NULL;
+        g = new (false) uchar[p.size()];
+        if(!g) { delete[] (uchar *)b; return NULL; }
+        *b = p;
+        cube *src = u->block()->c(), *dst = b->c();
+        uchar *srcg = u->gridmap(), *dstg = g;
+        loop(z, size.z) loop(y, size.y) loop(x, size.x)
+        {
+            int i = index(ivec(x, y, z).add(lo));
+            *dst++ = src[i];
+            *dstg++ = srcg[i];
+        }
+        return b;
+    }
+
+    void release(block3 *b, uchar *g)
+    {
+        delete[] (uchar *)b;
+        delete[] g;
+    }
+};
+
+struct editcubechunk
+{
+    uchar *buf;
+    int inlen, outlen;
+};
+
+// packs the cells from lo, size of them, as one or more chunks laid out as an undo record without paint, which receivers paste
+// with unpackundo; a part that won't pack under 64KB is halved along its longest side; false if it can't be done in few enough
+static bool packeditcubes(editcubesource &src, const ivec &lo, const ivec &size, vector<editcubechunk> &chunks)
+{
+    if(chunks.length() >= EDITCUBES_MAXCHUNKS) return false;
+    clientkeepalive(); // packing a large edit takes a while
+    int64_t cells = int64_t(size.x)*size.y*size.z;
+    if(cells <= PACKBLOCK_MAXSIZE)
+    {
+        uchar *g = NULL;
+        block3 *b = src.get(lo, size, g);
+        if(!b) return false;
+        vector<uchar> buf;
+        *(ushort *)buf.pad(2) = 0;
+        bool packed = packblock(*b, buf);
+        if(packed)
+        {
+            buf.put(g, b->size());
+            packvslots(*b, buf);
+            putint(buf, 0);
+        }
+        src.release(b, g);
+        editcubechunk c;
+        if(packed && compresseditinfo(buf.getbuf(), buf.length(), c.buf, c.outlen))
+        {
+            c.inlen = buf.length();
+            chunks.add(c);
+            return true;
+        }
+        if(cells <= 1) return false;
+    }
+    int d = size.x >= size.y && size.x >= size.z ? 0 : (size.y >= size.z ? 1 : 2);
+    ivec half = size, rest = size, mid = lo;
+    half[d] /= 2;
+    rest[d] -= half[d];
+    mid[d] += half[d];
+    return packeditcubes(src, lo, half, chunks) && packeditcubes(src, mid, rest, chunks);
+}
+
+static void freeeditcubes(vector<editcubechunk> &chunks)
+{
+    loopv(chunks) delete[] chunks[i].buf;
+    chunks.setsize(0);
+}
+
+// sends the cubes src holds to other players as op (EDIT_CUBES for an edit, or EDIT_UNDO or EDIT_REDO), in as many
+// messages as they need; false, sending nothing, when that is more than EDITCUBES_MAXCHUNKS
+static bool sendeditcubes(editcubesource &src, int op)
+{
+    vector<editcubechunk> chunks;
+    if(!packeditcubes(src, ivec(0, 0, 0), src.box.s, chunks))
+    {
+        freeeditcubes(chunks);
+        conoutf(colourred, "Edit of %d x %d x %d cubes is too big to send to other players", src.box.s.x, src.box.s.y, src.box.s.z);
+        return false;
+    }
+    loopv(chunks) client::editcubes(op, chunks[i].buf, chunks[i].inlen, chunks[i].outlen);
+    freeeditcubes(chunks);
+    return true;
+}
+
+// a record too big for one message: its cubes in parts, and its paint as a record of its own
+struct undochunks
+{
+    undoblock *u;
+    vector<editcubechunk> cubes;
+    uchar *paint;
+    int paintin, paintout;
+
+    undochunks(undoblock *u) : u(u), paint(NULL), paintin(0), paintout(0) {}
+    ~undochunks() { freeeditcubes(cubes); delete[] paint; }
+};
+
+static undoblock *undochunksrecord(undochunks *c) { return c->u; }
+static void freeundochunks(undochunks *c) { delete c; }
+
+static undochunks *packundochunks(undoblock *u)
+{
+    undochunks *c = new undochunks(u);
+    undocubesource src(u);
+    bool packed = packeditcubes(src, ivec(0, 0, 0), src.box.s, c->cubes);
+    if(packed && u->blendlen)
+    {
+        // a paint-only record over the same box, borrowing the record's paint
+        undoblock *p = (undoblock *)new (false) uchar[sizeof(undoblock) + sizeof(block3)];
+        if(!p) packed = false;
+        else
+        {
+            p->numents = 0;
+            p->blend = u->blend;
+            p->blendlen = u->blendlen;
+            block3 *b = p->block();
+            *b = *u->block();
+            b->s = ivec(0, 0, 0);
+            packed = packundo(p, c->paintin, c->paint, c->paintout);
+            delete[] (uchar *)p;
+        }
+    }
+    if(!packed) { delete c; return NULL; }
+    return c;
+}
+
+static void sendundochunks(undochunks *c, int op)
+{
+    loopv(c->cubes) client::editcubes(op, c->cubes[i].buf, c->cubes[i].inlen, c->cubes[i].outlen);
+    if(c->paint) client::editcubes(op, c->paint, c->paintin, c->paintout);
+}
+
+// sends the cubes of box b as they are now to other players; when they can't be sent the edit is taken back with the undo
+// records made since undoserial was serial, which are its own, so everyone keeps the same map
+bool sendeditcubes(const block3 &b, int serial)
+{
+    if(!multiplayer(false) || b.s.iszero()) return true;
+    worldcubesource src(b);
+    if(sendeditcubes(src, EDIT_CUBES)) return true;
+    // its records were all made in this frame, which also stops at an older one should the undo buffer have dropped some
+    int ts = undos.empty() ? 0 : undos.last->timestamp;
+    for(int n = undoserial - serial; n > 0 && !undos.empty() && !undos.last->numents && undos.last->timestamp == ts; n--)
+    {
+        undoblock *u = undos.poplast();
+        totalundos -= u->size;
+        pasteundo(u);
+        changed(*u->block(), false);
+        freeundo(u);
+    }
+    commitchanges();
+    return false;
+}
+
+#define PREFAB_MAXBLEND (64<<20)
+
 struct prefabheader
 {
     char magic[4];
     int version;
 };
 
-struct prefab : editinfo
+struct prefabgeom
 {
-    char *name;
     GLuint ebo, vbo;
-    int numtris, numverts;
+    int numtris, numlines, numverts;
+    bool generated;
 
-    prefab() : name(NULL), ebo(0), vbo(0), numtris(0), numverts(0) {}
-    ~prefab() { DELETEA(name); if(copy) freeblock(copy); }
+    prefabgeom() : ebo(0), vbo(0), numtris(0), numlines(0), numverts(0), generated(false) {}
 
     void cleanup()
     {
         if(ebo) { glDeleteBuffers_(1, &ebo); ebo = 0; }
         if(vbo) { glDeleteBuffers_(1, &vbo); vbo = 0; }
-        numtris = numverts = 0;
+        numtris = numlines = numverts = 0;
+        generated = false;
     }
 };
 
+struct prefab : editinfo, prefabgeom
+{
+    char *name;
+
+    prefab() : name(NULL) {}
+    ~prefab() { DELETEA(name); if(copy) freeblock(copy); }
+};
+
 static hashnameset<prefab> prefabs;
+static prefabgeom pastemesh; // of the local paste buffer, built when first shown after a copy
 
 void cleanupprefabs()
 {
     enumerate(prefabs, prefab, p, p.cleanup());
+    pastemesh.cleanup();
 }
 
 void delprefab(char *name)
@@ -1552,31 +2251,60 @@ COMMAND(0, delprefab, "s");
 
 void saveprefab(char *name)
 {
-    if(!name[0] || noedit(true) || (nompedit && multiplayer())) return;
+    // it only writes a file, so it works the same in multiplayer
+    if(!name[0] || noedit(true)) return;
+    block3 *copy = NULL;
+    protectsel(copy = blockcopy(block3(sel), sel.grid));
+    changed(sel);
+    if(!copy) { conoutf(colourred, "Could not copy the selection for prefab %s", name); return; }
+    vector<uchar> blend;
+    copyblendregion(sel.o, ivec(sel.s).mul(sel.grid).add(sel.o), blend);
+    if(copy->size() > PACKBLOCK_MAXSIZE)
+    {
+        conoutf(colourred, "Selection of %d cubes is too big for prefab %s, the limit is %d", copy->size(), name, PACKBLOCK_MAXSIZE);
+        freeblock(copy);
+        return;
+    }
+    // the rest of these wouldn't load back as they were saved
+    if(copy->grid > PACKBLOCK_MAXGRID)
+    {
+        conoutf(colourred, "Grid size %d is too big for prefab %s, the limit is %d", copy->grid, name, PACKBLOCK_MAXGRID);
+        freeblock(copy);
+        return;
+    }
+    if(blend.length() > PREFAB_MAXBLEND)
+    {
+        conoutf(colourred, "The paint in the selection is too big for prefab %s, at %d bytes with a limit of %d", name, blend.length(), PREFAB_MAXBLEND);
+        freeblock(copy);
+        return;
+    }
+    defformatstring(filename, strpbrk(name, "/\\") ? "%s.obr" : "prefab/%s.obr", name);
+    path(filename);
+    stream *f = opengzfile(filename, "wb");
+    if(!f) { conoutf(colourred, "Could not write prefab to %s", filename); freeblock(copy); return; }
+    prefabheader hdr;
+    memcpy(hdr.magic, "OEBR", 4);
+    hdr.version = 1; // 1 adds the paint around the block, see copyblendregion
+    lilswap(&hdr.version, 1);
+    f->write(&hdr, sizeof(hdr));
+    streambuf<uchar> s(f);
+    packblock(*copy, s);
+    f->putlil<int>(blend.length());
+    f->write(blend.getbuf(), blend.length());
+    delete f;
     prefab *b = prefabs.access(name);
     if(!b)
     {
         b = &prefabs[name];
         b->name = newstring(name);
     }
+    b->cleanup();
     if(b->copy) freeblock(b->copy);
-    protectsel(b->copy = blockcopy(block3(sel), sel.grid));
-    changed(sel);
-    defformatstring(filename, strpbrk(name, "/\\") ? "%s.obr" : "prefab/%s.obr", name);
-    path(filename);
-    stream *f = opengzfile(filename, "wb");
-    if(!f) { conoutf(colourred, "Could not write prefab to %s", filename); return; }
-    prefabheader hdr;
-    memcpy(hdr.magic, "OEBR", 4);
-    hdr.version = 0;
-    lilswap(&hdr.version, 1);
-    f->write(&hdr, sizeof(hdr));
-    streambuf<uchar> s(f);
-    if(!packblock(*b->copy, s)) { delete f; conoutf(colourred, "Could not pack prefab %s", filename); return; }
-    delete f;
+    b->copy = copy;
+    b->blend.move(blend);
     conoutf(colourwhite, "Wrote prefab file %s", filename);
 }
-ICOMMAND(0, saveprefab, "s", (char *s), if(!(identflags&IDF_MAP)) saveprefab(s));
+ICOMMAND(0, saveprefab, "s", (char *s), saveprefab(s));
 
 void pasteblock(block3 &b, selinfo &sel, bool local)
 {
@@ -1600,15 +2328,22 @@ prefab *loadprefab(const char *name, bool msg = true)
    prefabheader hdr;
    if(f->read(&hdr, sizeof(hdr)) != sizeof(prefabheader) || memcmp(hdr.magic, "OEBR", 4)) { delete f; if(msg) conoutf(colourred, "Prefab %s has malformatted header", filename); return NULL; }
    lilswap(&hdr.version, 1);
-   if(hdr.version != 0) { delete f; if(msg) conoutf(colourred, "Prefab %s uses unsupported version", filename); return NULL; }
+   if(hdr.version < 0 || hdr.version > 1) { delete f; if(msg) conoutf(colourred, "Prefab %s uses unsupported version", filename); return NULL; }
    streambuf<uchar> s(f);
    block3 *copy = NULL;
    if(!unpackblock(copy, s)) { delete f; if(msg) conoutf(colourred, "Could not unpack prefab %s", filename); return NULL; }
+   vector<uchar> blend;
+   if(hdr.version >= 1)
+   {
+       int blendlen = f->getlil<int>();
+       if(blendlen > 0 && blendlen <= PREFAB_MAXBLEND && f->read(blend.pad(blendlen), blendlen) != size_t(blendlen)) blend.setsize(0);
+   }
    delete f;
 
    b = &prefabs[name];
    b->name = newstring(name);
    b->copy = copy;
+   b->blend.move(blend);
 
    return b;
 }
@@ -1624,40 +2359,69 @@ block3 *copyblock(block3 *s)
     return b;
 }
 
+extern vector<entity> entcopybuf;
+
 /* Copy prefab `name` to clipboard */
 void copyprefab(char *name)
 {
     if(!name[0] || noedit()) return;
     prefab *b = loadprefab(name, true);
     if(!b) return;
-    if(multiplayer(false)) client::edittrigger(sel, EDIT_COPY, 1);
+    if(multiplayer(false) && !client::edittrigger(sel, EDIT_COPY, 1)) return;
     if(!localedit) localedit = editinfos.add(new editinfo);
     if(localedit->copy) freeblock(localedit->copy);
     localedit->copy = copyblock(b->copy);
+    localedit->blend.setsize(0);
+    localedit->blend.put(b->blend.getbuf(), b->blend.length());
+    entcopybuf.shrink(0);
+    alias("entcopybuf", "");
+    pastemesh.cleanup();
 }
 COMMAND(0, copyprefab, "s");
+
+#define OUTLINE_EPSILON 0.01f
+#define OUTLINE_DIRSCALE 1024.0f
+#define OUTLINE_POSSCALE 16.0f
 
 struct prefabmesh
 {
     struct vertex { vec pos; bvec4 norm; };
 
-    static const int SIZE = 1<<9;
-    int table[SIZE];
+    vector<int> table;
     vector<vertex> verts;
     vector<int> chain;
-    vector<ushort> tris;
+    vector<uint> tris, lines;
+    int maxverts;
 
-    prefabmesh() { memset(table, -1, sizeof(table)); }
+    prefabmesh(int maxverts = 0) : maxverts(maxverts) { rehash(1<<9); }
+
+    bool overflowed() const { return maxverts && verts.length() > maxverts; }
+
+    void rehash(int size)
+    {
+        table.setsize(0);
+        loopi(size) table.add(-1);
+        loopv(verts)
+        {
+            uint h = hthash(verts[i].pos)&(size-1);
+            chain[i] = table[h];
+            table[h] = i;
+        }
+    }
 
     int addvert(const vertex &v)
     {
-        uint h = hthash(v.pos)&(SIZE-1);
+        uint h = hthash(v.pos)&(table.length()-1);
         for(int i = table[h]; i>=0; i = chain[i])
         {
             const vertex &c = verts[i];
             if(c.pos==v.pos && c.norm==v.norm) return i;
         }
-        if(verts.length() >= int(USHRT_MAX)) return -1;
+        if(verts.length() >= table.length())
+        {
+            rehash(table.length()*2);
+            h = hthash(v.pos)&(table.length()-1);
+        }
         verts.add(v);
         chain.add(table[h]);
         return table[h] = verts.length()-1;
@@ -1671,7 +2435,119 @@ struct prefabmesh
         return addvert(vtx);
    }
 
-    void setup(prefab &p)
+    // lengths of a line of edges in one plane, and how many faces lie to each side of it
+    struct outlineedge
+    {
+        int line[6], plane[4];
+        vec dir, origin, normal;
+        float t0, t1;
+        bool flipped;
+    };
+    struct outlineevent
+    {
+        float t;
+        int left, right;
+    };
+
+    static inline int quantise(float v, float scale) { return int(floor(v*scale+0.5f)); }
+
+    static bool edgeless(const outlineedge &a, const outlineedge &b)
+    {
+        loopi(6) if(a.line[i] != b.line[i]) return a.line[i] < b.line[i];
+        loopi(4) if(a.plane[i] != b.plane[i]) return a.plane[i] < b.plane[i];
+        return false;
+    }
+    static bool sameline(const outlineedge &a, const outlineedge &b) { return !memcmp(a.line, b.line, sizeof(a.line)); }
+    static bool sameplane(const outlineedge &a, const outlineedge &b) { return !memcmp(a.plane, b.plane, sizeof(a.plane)); }
+    static bool eventless(const outlineevent &a, const outlineevent &b) { return a.t < b.t; }
+
+    static void addoutlineedge(vector<outlineedge> &edges, const vec &p, const vec &q, const vec &n, float d)
+    {
+        vec u = vec(q).sub(p);
+        float len = u.magnitude();
+        if(len < OUTLINE_EPSILON) return;
+        u.div(len);
+        bool flipped = false;
+        loopi(3) if(fabs(u[i]) > 1e-4f) { flipped = u[i] < 0; break; }
+        if(flipped) u.neg();
+        vec o = vec(p).sub(vec(u).mul(p.dot(u)));
+        outlineedge &e = edges.add();
+        loopi(3)
+        {
+            e.line[i] = quantise(u[i], OUTLINE_DIRSCALE);
+            e.line[i+3] = quantise(o[i], OUTLINE_POSSCALE);
+            e.plane[i] = quantise(n[i], OUTLINE_DIRSCALE);
+        }
+        e.plane[3] = quantise(d, OUTLINE_POSSCALE);
+        e.dir = u;
+        e.origin = o;
+        e.normal = n;
+        float a = p.dot(u), b = q.dot(u);
+        e.t0 = min(a, b);
+        e.t1 = max(a, b);
+        e.flipped = flipped;
+    }
+
+    // keeps what shapes the mesh: a length of edge counts where faces of one plane only lie to one side of it, so it
+    // isn't drawn between cubes on a flat surface, even where one big face meets several small ones
+    void genoutline()
+    {
+        vector<outlineedge> edges;
+        for(int i = 0; i+2 < tris.length(); i += 3)
+        {
+            const vec &a = verts[tris[i]].pos, &b = verts[tris[i+1]].pos, &c = verts[tris[i+2]].pos;
+            vec n;
+            n.cross(vec(b).sub(a), vec(c).sub(a));
+            if(n.iszero()) continue;
+            n.normalize();
+            float d = n.dot(a);
+            addoutlineedge(edges, a, b, n, d);
+            addoutlineedge(edges, b, c, n, d);
+            addoutlineedge(edges, c, a, n, d);
+        }
+        edges.sort(edgeless);
+
+        vector<outlineevent> events;
+        for(int i = 0; i < edges.length();)
+        {
+            int lineend = i;
+            while(lineend < edges.length() && sameline(edges[i], edges[lineend])) lineend++;
+            while(i < lineend)
+            {
+                events.setsize(0);
+                const outlineedge &first = edges[i];
+                for(; i < lineend && sameplane(first, edges[i]); i++)
+                {
+                    const outlineedge &e = edges[i];
+                    outlineevent start = { e.t0, e.flipped ? 0 : 1, e.flipped ? 1 : 0 }, end = { e.t1, -start.left, -start.right };
+                    events.add(start);
+                    events.add(end);
+                }
+                events.sort(eventless);
+                int left = 0, right = 0;
+                loopvj(events)
+                {
+                    left += events[j].left;
+                    right += events[j].right;
+                    if(j+1 >= events.length() || (left > 0) == (right > 0) || events[j+1].t - events[j].t < OUTLINE_EPSILON) continue;
+                    addoutlinevert(vec(first.dir).mul(events[j].t).add(first.origin), first.normal);
+                    addoutlinevert(vec(first.dir).mul(events[j+1].t).add(first.origin), first.normal);
+                }
+            }
+        }
+    }
+
+    // the outline carries the normal of its face, to be left out when that faces away from the camera
+    void addoutlinevert(const vec &pos, const vec &normal)
+    {
+        vertex v;
+        v.pos = pos;
+        v.norm = bvec(normal);
+        lines.add(verts.length());
+        verts.add(v);
+    }
+
+    void setup(prefabgeom &p)
     {
         if(tris.empty()) return;
 
@@ -1686,15 +2562,18 @@ struct prefabmesh
 
         if(!p.ebo) glGenBuffers_(1, &p.ebo);
         gle::bindebo(p.ebo);
-        glBufferData_(GL_ELEMENT_ARRAY_BUFFER, tris.length()*sizeof(ushort), tris.getbuf(), GL_STATIC_DRAW);
-        gle::clearebo();
         p.numtris = tris.length()/3;
+        p.numlines = lines.length()/2;
+        tris.put(lines.getbuf(), lines.length());
+        glBufferData_(GL_ELEMENT_ARRAY_BUFFER, tris.length()*sizeof(uint), tris.getbuf(), GL_STATIC_DRAW);
+        gle::clearebo();
     }
 
 };
 
 static void genprefabmesh(prefabmesh &r, cube &c, const ivec &co, int size)
 {
+    if(r.overflowed()) return;
     if(c.children)
     {
         neighbourstack[++neighbourdepth] = c.children;
@@ -1733,13 +2612,16 @@ static void genprefabmesh(prefabmesh &r, cube &c, const ivec &co, int size)
     }
 }
 
-void genprefabmesh(prefab &p)
+static void genprefabmesh(prefabgeom &p, block3 &copy, int maxverts = 0, bool outline = false)
 {
-    block3 b = *p.copy;
+    block3 b = copy;
     b.o = ivec(0, 0, 0);
 
     cube *oldworldroot = worldroot;
     int oldworldscale = worldscale, oldworldsize = worldsize;
+    // finding cubes in the stand-in world moves the cursor's, which may be in use for this frame
+    ivec oldlu = lu;
+    int oldlusize = lusize;
 
     worldroot = newcubes();
     worldscale = 1;
@@ -1750,31 +2632,35 @@ void genprefabmesh(prefab &p)
         worldsize *= 2;
     }
 
-    cube *s = p.copy->c();
+    cube *s = copy.c();
     loopxyz(b, b.grid, if(!isempty(*s) || s->children) pastecube(*s, c); s++);
 
-    prefabmesh r;
+    prefabmesh r(maxverts);
     neighbourstack[++neighbourdepth] = worldroot;
     loopi(8) genprefabmesh(r, worldroot[i], ivec(i, ivec(0, 0, 0), worldsize/2), worldsize/2);
     --neighbourdepth;
-    r.setup(p);
+    if(!r.overflowed())
+    {
+        if(outline) r.genoutline();
+        r.setup(p);
+    }
 
     freeocta(worldroot);
 
     worldroot = oldworldroot;
     worldscale = oldworldscale;
     worldsize = oldworldsize;
+    lu = oldlu;
+    lusize = oldlusize;
 
+    p.generated = true;
     useshaderbyname("prefab");
 }
 
 static void renderprefab(prefab &p, const vec &o, float yaw, float pitch, float roll, float size, const vec &color, float blend)
 {
-    if(!p.numtris)
-    {
-        genprefabmesh(p);
-        if(!p.numtris) return;
-    }
+    if(!p.generated) genprefabmesh(p, *p.copy);
+    if(!p.numtris) return;
 
     block3 &b = *p.copy;
 
@@ -1802,7 +2688,7 @@ static void renderprefab(prefab &p, const vec &o, float yaw, float pitch, float 
     GLOBALPARAM(prefabworld, w);
     SETSHADER(prefab);
     gle::colorf(color.x*ldrscale, color.y*ldrscale, color.z*ldrscale, blend);
-    glDrawRangeElements_(GL_TRIANGLES, 0, p.numverts-1, p.numtris*3, GL_UNSIGNED_SHORT, (ushort *)0);
+    glDrawRangeElements_(GL_TRIANGLES, 0, p.numverts-1, p.numtris*3, GL_UNSIGNED_INT, (uint *)0);
 
     glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
     enablepolygonoffset(GL_POLYGON_OFFSET_LINE);
@@ -1811,7 +2697,7 @@ static void renderprefab(prefab &p, const vec &o, float yaw, float pitch, float 
     GLOBALPARAM(prefabmatrix, pm);
     SETSHADER(prefab);
     gle::colorf(outlinecolour.x*ldrscale, outlinecolour.y*ldrscale, outlinecolour.z*ldrscale, blend);
-    glDrawRangeElements_(GL_TRIANGLES, 0, p.numverts-1, p.numtris*3, GL_UNSIGNED_SHORT, (ushort *)0);
+    glDrawRangeElements_(GL_TRIANGLES, 0, p.numverts-1, p.numtris*3, GL_UNSIGNED_INT, (uint *)0);
 
     disablepolygonoffset(GL_POLYGON_OFFSET_LINE);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -1841,21 +2727,103 @@ void previewprefab(const char *name, const vec &color, float blend, float yaw, f
     }
 }
 
+static void renderpastemesh(GLenum mode, const matrix4 &m, const vec &viewpos, const vec &colour, float blend, int count, int offset)
+{
+    matrix4 pm;
+    pm.mul(camprojmatrix, m);
+    GLOBALPARAM(prefabmatrix, pm);
+    GLOBALPARAM(prefabviewpos, viewpos);
+    SETSHADER(pastepreview);
+    gle::colorf(colour.x, colour.y, colour.z, blend);
+    glDrawRangeElements_(mode, 0, pastemesh.numverts-1, count, GL_UNSIGNED_INT, (uint *)0 + offset);
+}
+
+// where the world is in front of it the same picture is drawn again, only fainter, so a paste into a wall can be read
+static void renderpastepreview(const vec &o, int grid)
+{
+    block3 &b = *localedit->copy;
+    if(!pastemesh.generated) genprefabmesh(pastemesh, b, pastepreviewmaxverts, true);
+    if(!pastemesh.numtris) return;
+
+    useshaderbyname("pastepreview");
+    vec colour = pastepreviewcolour.tocolor();
+
+    matrix4 m;
+    m.identity();
+    m.settranslation(o);
+    m.scale(float(grid)/b.grid);
+    vec viewpos = vec(camera1->o).sub(o).mul(float(b.grid)/grid);
+
+    glEnable(GL_CULL_FACE);
+
+    gle::bindvbo(pastemesh.vbo);
+    gle::bindebo(pastemesh.ebo);
+    gle::enablevertex();
+    gle::enablenormal();
+    prefabmesh::vertex *v = (prefabmesh::vertex *)0;
+    gle::vertexpointer(sizeof(prefabmesh::vertex), v->pos.v);
+    gle::normalpointer(sizeof(prefabmesh::vertex), v->norm.v, GL_BYTE);
+
+    // pulled forward so a face lying on the world it's pasted over counts as in front, rather than flickering between the two
+    enablepolygonoffset(GL_POLYGON_OFFSET_FILL);
+    loopi(2)
+    {
+        float strength = i ? pastepreviewbehind : 1;
+        glDepthFunc(i ? GL_GREATER : GL_LEQUAL);
+        renderpastemesh(GL_TRIANGLES, m, viewpos, colour, pastepreviewblend*strength, pastemesh.numtris*3, 0);
+        renderpastemesh(GL_LINES, m, viewpos, colour, pastepreviewlineblend*strength, pastemesh.numlines*2, pastemesh.numtris*3);
+    }
+    glDepthFunc(GL_LESS);
+    disablepolygonoffset(GL_POLYGON_OFFSET_FILL);
+
+    gle::disablevertex();
+    gle::disablenormal();
+    gle::clearebo();
+    gle::clearvbo();
+
+    ldrnotextureshader->set();
+}
+
 void mpcopy(editinfo *&e, selinfo &sel, bool local)
 {
-    if(local) client::edittrigger(sel, EDIT_COPY);
+    if(local)
+    {
+        if(!client::edittrigger(sel, EDIT_COPY)) return;
+        pastemesh.cleanup();
+    }
     if(e==NULL) e = editinfos.add(new editinfo);
     if(e->copy) freeblock(e->copy);
     e->copy = NULL;
     protectsel(e->copy = blockcopy(block3(sel), sel.grid));
+    e->blend.setsize(0);
+    if(!e->copy) return; // too big to copy
+    copyblendregion(sel.o, ivec(sel.s).mul(sel.grid).add(sel.o), e->blend);
     changed(sel);
+}
+
+// a paste replaces the paint around the pasted box with the copy's, moved to where it lands and scaled as its cubes are
+// when pasted at another grid size
+static void pasteblend(editinfo &e, const selinfo &sel)
+{
+    ivec srcmin, srcmax, dstmin, dstmax;
+    if(e.blend.empty() || !blendregionbox(e.blend.getbuf(), e.blend.length(), srcmin, srcmax)) return;
+    bool pasted = e.copy->grid == sel.grid ?
+        pasteblendregion(e.blend.getbuf(), e.blend.length(), BlendXform::translate(ivec(sel.o).sub(srcmin)), dstmin, dstmax) :
+        pasteblendregion(e.blend.getbuf(), e.blend.length(), sel.o, float(sel.grid)/e.copy->grid, dstmin, dstmax);
+    if(!pasted) return;
+    blendchanged(dstmin, dstmax);
+    // the block's own changes were committed before the paint landed
+    commitchanges();
 }
 
 void mppaste(editinfo *&e, selinfo &sel, bool local)
 {
     if(e==NULL) return;
-    if(local) client::edittrigger(sel, EDIT_PASTE);
-    if(e->copy) pasteblock(*e->copy, sel, local);
+    if(local && !client::edittrigger(sel, EDIT_PASTE)) return;
+    if(!e->copy) return;
+    // after the block, whose undo record then holds the paint over the pasted box
+    pasteblock(*e->copy, sel, local);
+    pasteblend(*e, sel);
 }
 
 void copy()
@@ -1868,6 +2836,7 @@ void pasteclear()
 {
     if(!localedit) return;
     freeeditinfo(localedit);
+    pastemesh.cleanup();
 }
 
 void pastehilight()
@@ -1890,14 +2859,6 @@ COMMAND(0, pastehilight, "");
 COMMAND(0, paste, "");
 ICOMMAND(0, undo, "", (), intret(editundo()));
 ICOMMAND(0, redo, "", (), intret(editredo()));
-
-static vector<int *> editingvslots;
-struct vslotref
-{
-    vslotref(int &index) { editingvslots.add(&index); }
-    ~vslotref() { editingvslots.pop(); }
-};
-#define editingvslot(...) vslotref vslotrefs[] = { __VA_ARGS__ }; (void)vslotrefs;
 
 void compacteditvslots()
 {
@@ -2296,6 +3257,7 @@ namespace hmap
         }
         nz = worldsize-gridsize;
         mz = 0;
+        int serial = undoserial;
         hundo.s = ivec(d,1,1,5);
         hundo.orient = sel.orient;
         hundo.grid = gridsize;
@@ -2318,12 +3280,13 @@ namespace hmap
         rippleandset();                       // pull up points to cubify, and set
         changes.s.sub(changes.o).shr(gridpower).add(1);
         changed(changes);
+        sendeditcubes(changes, serial);
     }
 }
 
 void edithmap(int dir, int mode)
 {
-    if((nompedit && multiplayer()) || !hmapsel) return;
+    if(!hmapsel) return;
     hmap::run(dir, mode);
 }
 
@@ -2472,8 +3435,7 @@ int mpeditface(int dir, int mode, selinfo &sel, bool local)
 {
     if(mode==1 && (sel.cx || sel.cy || sel.cxs&1 || sel.cys&1)) mode = 0;
 
-    if(local)
-        client::edittrigger(sel, EDIT_FACE, dir, mode);
+    if(local && !client::edittrigger(sel, EDIT_FACE, dir, mode)) return 0;
 
     selinfo oldsel = sel;
     int state = editfaceinternal(dir, mode, sel, local);
@@ -2524,7 +3486,7 @@ void pushsel(int *dir)
 
 void mpdelcube(selinfo &sel, bool local)
 {
-    if(local) client::edittrigger(sel, EDIT_DELCUBE);
+    if(local && !client::edittrigger(sel, EDIT_DELCUBE)) return;
     loopselxyz(discardchildren(c, true); emptyfaces(c));
 }
 
@@ -2617,7 +3579,7 @@ void mpeditvslot(int delta, VSlot &ds, int allfaces, selinfo &sel, bool local)
 {
     if(local)
     {
-        client::edittrigger(sel, EDIT_VSLOT, delta, allfaces, 0, &ds);
+        if(!client::edittrigger(sel, EDIT_VSLOT, delta, allfaces, 0, &ds)) return;
         if(!(lastsel==sel)) tofronttex();
         if(allfaces || !(repsel == sel)) reptex = -1;
         repsel = sel;
@@ -2643,7 +3605,7 @@ bool mpeditvslot(int delta, int allfaces, selinfo &sel, ucharbuf &buf)
 {
     VSlot ds;
     if(!unpackvslot(buf, ds, delta != 0)) return false;
-    editingvslot(ds.layer, ds.detail);
+    editingvslot(ds.layer, ds.detail, ds.touchtex);
     mpeditvslot(delta, ds, allfaces, sel, false);
     return true;
 }
@@ -2664,7 +3626,7 @@ void vrotate(int *n)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_ROTATION;
+    ds.changed = VSLOTBIT(VSLOT_ROTATION);
     ds.rotation = usevdelta ? *n : clamp(*n, 0, 7);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2675,7 +3637,7 @@ void vangle(float *a)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_ANGLE;
+    ds.changed = VSLOTBIT(VSLOT_ANGLE);
     ds.angle = vec(*a, sinf(RAD**a), cosf(RAD**a));
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2686,7 +3648,7 @@ void voffset(int *x, int *y)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_OFFSET;
+    ds.changed = VSLOTBIT(VSLOT_OFFSET);
     ds.offset = usevdelta ? ivec2(*x, *y) : ivec2(*x, *y).max(0);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2702,7 +3664,7 @@ void vscroll(float *s, float *t)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_SCROLL;
+    ds.changed = VSLOTBIT(VSLOT_SCROLL);
     ds.scroll = vec2(*s/1000.0f, *t/1000.0f);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2718,7 +3680,7 @@ void vscale(float *scale)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_SCALE;
+    ds.changed = VSLOTBIT(VSLOT_SCALE);
     ds.scale = *scale <= 0 ? 1 : (usevdelta ? *scale : clamp(*scale, 1/8.0f, 8.0f));
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2729,12 +3691,9 @@ void vlayer(int *n)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_LAYER;
-    if(vslots.inrange(*n))
-    {
-        ds.layer = *n;
-        if(vslots[ds.layer]->changed && nompedit && multiplayer()) return;
-    }
+    ds.changed = VSLOTBIT(VSLOT_LAYER);
+    // a changed slot goes to other players as its slot and changes (see packvslotref), so they get the same one
+    if(vslots.inrange(*n)) ds.layer = *n;
     editingvslot(ds.layer);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2745,12 +3704,9 @@ void vdetail(int *n)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_DETAIL;
-    if(vslots.inrange(*n))
-    {
-        ds.detail = *n;
-        if(vslots[ds.detail]->changed && nompedit && multiplayer()) return;
-    }
+    ds.changed = VSLOTBIT(VSLOT_DETAIL);
+    // a changed slot goes to other players as its slot and changes (see packvslotref), so they get the same one
+    if(vslots.inrange(*n)) ds.detail = *n;
     editingvslot(ds.detail);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2761,7 +3717,7 @@ void valpha(float *front, float *back)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_ALPHA;
+    ds.changed = VSLOTBIT(VSLOT_ALPHA);
     ds.alphafront = clamp(*front, 0.0f, 1.0f);
     ds.alphaback = clamp(*back, 0.0f, 1.0f);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
@@ -2778,7 +3734,7 @@ void vcolour(float *r, float *g, float *b)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_COLOR;
+    ds.changed = VSLOTBIT(VSLOT_COLOR);
     ds.colorscale = vec(max(*r, 0.0f), max(*g, 0.0f), max(*b, 0.0f));
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2793,7 +3749,7 @@ void vpalette(int *p, int *x)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_PALETTE;
+    ds.changed = VSLOTBIT(VSLOT_PALETTE);
     ds.palette = max(*p, 0);
     ds.palindex = max(*x, 0);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
@@ -2810,7 +3766,7 @@ void vshadow(float *shadow)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_SHADOW;
+    ds.changed = VSLOTBIT(VSLOT_SHADOW);
     ds.shadow = *shadow;
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2821,7 +3777,7 @@ void vrefract(float *k, float *r, float *g, float *b)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_REFRACT;
+    ds.changed = VSLOTBIT(VSLOT_REFRACT);
     ds.refractscale = clamp(*k, 0.0f, 1.0f);
     if(ds.refractscale > 0 && (*r > 0 || *g > 0 || *b > 0))
         ds.refractcolor = vec(clamp(*r, 0.0f, 1.0f), clamp(*g, 0.0f, 1.0f), clamp(*b, 0.0f, 1.0f));
@@ -2842,7 +3798,7 @@ void vcoastscale(float *value)
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_COAST;
+    ds.changed = VSLOTBIT(VSLOT_COAST);
     ds.coastscale = clamp(*value, 0.f, 1000.f);
     mpeditvslot(usevdelta, ds, allfaces, sel, true);
 }
@@ -2861,7 +3817,7 @@ void vshaderparam(const char *name, float *x, float *y, float *z, float *w, int 
 {
     if(noedit()) return;
     VSlot ds;
-    ds.changed = 1<<VSLOT_SHPARAM;
+    ds.changed = VSLOTBIT(VSLOT_SHPARAM);
     if(name[0])
     {
         SlotShaderParam p = { getshaderparamname(name), -1, 0, *palette, *palindex, {*x, *y, *z, *w} };
@@ -2906,30 +3862,478 @@ ICOMMAND(0, getvindex, "ii", (int *tex, int *type), intret(universallookup(*tex,
 ICOMMAND(0, getvsmooth, "ii", (int *tex, int *type), intret(universallookup(*tex, *type).slot->smooth));
 ICOMMAND(0, getvtexmask, "ii", (int *tex, int *type), intret(universallookup(*tex, *type).slot->texmask));
 
-ICOMMAND(0, getvgrassname, "i", (int *tex),  result(lookupvslot(*tex, false).slot->grass));
-ICOMMAND(0, getvgrasscolour, "i", (int *tex),
-{
-    VSlot &vslot = lookupvslot(*tex, false);
-    result(vslot.slot->grasscolor);
-});
-ICOMMAND(0, getvgrassblend, "i", (int *tex), floatret(lookupvslot(*tex, false).slot->grassblend));
-ICOMMAND(0, getvgrasscale, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grassscale));
-ICOMMAND(0, getvgrassheight, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grassheight));
+ICOMMAND(0, getvgrass, "i", (int *tex), intret(lookupvslot(*tex, false).hasgrass() ? 1 : 0));
 
-ICOMMAND(0, getvgrasstexname, "i", (int *tex), result(lookupvslot(*tex, false).slot->grasstex->name));
-ICOMMAND(0, getvgrasstextype, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->type));
-ICOMMAND(0, getvgrasstexwidth, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->w));
-ICOMMAND(0, getvgrasstexheight, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->h));
-ICOMMAND(0, getvgrasstexxs, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->xs));
-ICOMMAND(0, getvgrasstexys, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->ys));
-ICOMMAND(0, getvgrasstexbpp, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->bpp));
-ICOMMAND(0, getvgrasstexclamp, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->tclamp));
-ICOMMAND(0, getvgrasstexframe, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->frame));
-ICOMMAND(0, getvgrasstexdelay, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->delay));
-ICOMMAND(0, getvgrasstexlast, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->last));
-ICOMMAND(0, getvgrasstexthrob, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->throb ? 1 : 0));
-ICOMMAND(0, getvgrasstextype, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->type));
-ICOMMAND(0, getvgrasstexframes, "i", (int *tex), intret(lookupvslot(*tex, false).slot->grasstex->frames.length()));
+// each grass setting of a texture, changed for the selected faces like the other variant settings
+void vgrasscolourroot(int *colour)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSCOLOURROOT);
+    ds.editgrass().colours[0] = clampgrasscolour(*colour);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasscolourroot, "i");
+ICOMMAND(0, getvgrasscolourroot, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().colours[0]));
+
+void vgrasscolourmiddle(int *colour)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSCOLOURMIDDLE);
+    ds.editgrass().colours[1] = clampgrasscolour(*colour);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasscolourmiddle, "i");
+ICOMMAND(0, getvgrasscolourmiddle, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().colours[1]));
+
+void vgrasscolourtip(int *colour)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSCOLOURTIP);
+    ds.editgrass().colours[2] = clampgrasscolour(*colour);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasscolourtip, "i");
+ICOMMAND(0, getvgrasscolourtip, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().colours[2]));
+
+void vgrassblend(float *blend)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSBLEND);
+    ds.editgrass().blend = clamp(*blend, 0.0f, 1.0f);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassblend, "f");
+ICOMMAND(0, getvgrassblend, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().blend));
+
+void vgrassdensity(float *density)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSDENSITY);
+    ds.editgrass().density = clamp(*density, 0.0f, 16.0f);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassdensity, "f");
+ICOMMAND(0, getvgrassdensity, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().density));
+
+void vgrasswidth(float *width)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSWIDTH);
+    ds.editgrass().width = clamp(*width, 0.0f, 8.0f);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasswidth, "f");
+ICOMMAND(0, getvgrasswidth, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().width));
+
+void vgrassheight(int *height)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEIGHT);
+    ds.editgrass().height = clamp(*height, 0, 64);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheight, "i");
+ICOMMAND(0, getvgrassheight, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().height));
+
+void vgrassspec(float *spec)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSSPEC);
+    ds.editgrass().spec = clampgrassmap(*spec);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassspec, "f");
+ICOMMAND(0, getvgrassspec, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().spec));
+
+void vgrassnormalblend(float *blend)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSNORMALBLEND);
+    ds.editgrass().normalblend = clampgrassmap(*blend);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassnormalblend, "f");
+ICOMMAND(0, getvgrassnormalblend, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().normalblend));
+
+void vgrassrecover(int *millis)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSRECOVER);
+    ds.editgrass().recover = clamp(*millis, 0, 60000);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassrecover, "i");
+ICOMMAND(0, getvgrassrecover, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().recover));
+
+void vgrasstramplehold(float *hold)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSTRAMPLEHOLD);
+    ds.editgrass().tramplehold = clampgrassmap(*hold);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasstramplehold, "f");
+ICOMMAND(0, getvgrasstramplehold, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().tramplehold));
+
+void vgrasscastshadow(int *cast)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSCASTSHADOW);
+    ds.editgrass().castshadow = clamp(*cast, 0, 2);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasscastshadow, "i");
+ICOMMAND(0, getvgrasscastshadow, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().castshadow));
+
+void vgrassstiffness(float *stiffness)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSSTIFFNESS);
+    ds.editgrass().stiffness = clampgrassmap(*stiffness);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassstiffness, "f");
+ICOMMAND(0, getvgrassstiffness, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().stiffness));
+
+void vgrassanimmillis(int *millis)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSANIMMILLIS);
+    ds.editgrass().animmillis = clamp(*millis, 0, 60000);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassanimmillis, "i");
+ICOMMAND(0, getvgrassanimmillis, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().animmillis));
+
+void vgrassanimscale(float *scale)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSANIMSCALE);
+    ds.editgrass().animscale = clampgrassmap(*scale);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassanimscale, "f");
+ICOMMAND(0, getvgrassanimscale, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().animscale));
+
+void vgrassvariation(float *variation)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSVARIATION);
+    ds.editgrass().variation = clampgrassmap(*variation);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassvariation, "f");
+ICOMMAND(0, getvgrassvariation, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().variation));
+
+void vgrassmottle(float *mottle)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSMOTTLE);
+    ds.editgrass().mottle = clampgrassmap(*mottle);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassmottle, "f");
+ICOMMAND(0, getvgrassmottle, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().mottle));
+
+void vgrassmottlesize(int *size)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSMOTTLESIZE);
+    ds.editgrass().mottlesize = clampgrassmottlesize(*size);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassmottlesize, "i");
+ICOMMAND(0, getvgrassmottlesize, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().mottlesize));
+
+void vgrassbladetaper(float *taper)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSBLADETAPER);
+    ds.editgrass().bladetaper = clampgrassmap(*taper);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassbladetaper, "f");
+ICOMMAND(0, getvgrassbladetaper, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().bladetaper));
+
+void vgrassfrondribbons(int *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSFRONDRIBBONS);
+    ds.editgrass().frondribbons = clampgrassfrondribbons(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassfrondribbons, "i");
+ICOMMAND(0, getvgrassfrondribbons, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().frondribbons));
+
+void vgrassfrondwaves(float *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSFRONDWAVES);
+    ds.editgrass().frondwaves = clampgrassfrondrate(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassfrondwaves, "f");
+ICOMMAND(0, getvgrassfrondwaves, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().frondwaves));
+
+void vgrassfrondswing(float *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSFRONDSWING);
+    ds.editgrass().frondswing = clampgrassfrondswing(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassfrondswing, "f");
+ICOMMAND(0, getvgrassfrondswing, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().frondswing));
+
+void vgrassfrondruffle(float *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSFRONDRUFFLE);
+    ds.editgrass().frondruffle = clampgrassmap(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassfrondruffle, "f");
+ICOMMAND(0, getvgrassfrondruffle, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().frondruffle));
+
+void vgrassfrondripple(float *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSFRONDRIPPLE);
+    ds.editgrass().frondripple = clampgrassfrondrate(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassfrondripple, "f");
+ICOMMAND(0, getvgrassfrondripple, "i", (int *tex), floatret(lookupvslot(*tex, false).getgrass().frondripple));
+
+void vgrasselements(int *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSELEMENTS);
+    ds.editgrass().elements = clampgrasselements(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrasselements, "i");
+ICOMMAND(0, getvgrasselements, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().elements));
+
+void vgrassscorchhold(int *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSSCORCHHOLD);
+    ds.editgrass().scorchhold = clampgrassscorchhold(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassscorchhold, "i");
+ICOMMAND(0, getvgrassscorchhold, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().scorchhold));
+
+void vgrassscorchregrow(int *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSSCORCHREGROW);
+    ds.editgrass().scorchregrow = clampgrassscorchregrow(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassscorchregrow, "i");
+ICOMMAND(0, getvgrassscorchregrow, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().scorchregrow));
+
+void vtouchtexfade(int *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_TOUCHTEXFADE);
+    ds.touchtexfade = clamptouchtexfade(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vtouchtexfade, "i");
+ICOMMAND(0, getvtouchtexfade, "i", (int *tex), intret(lookupvslot(*tex, false).touchtexfade));
+
+void vtouchtexby(int *val)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_TOUCHTEXBY);
+    ds.touchtexby = clamptouchtexby(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vtouchtexby, "i");
+ICOMMAND(0, getvtouchtexby, "i", (int *tex), intret(lookupvslot(*tex, false).touchtexby));
+
+void vtouchtex(int *n)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_TOUCHTEX);
+    // a changed slot goes to other players as its slot and changes (see packvslotref), so they get the same one
+    if(vslots.inrange(*n)) ds.touchtex = *n;
+    editingvslot(ds.touchtex);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vtouchtex, "i");
+ICOMMAND(0, getvtouchtex, "i", (int *tex), intret(lookupvslot(*tex, false).touchtex));
+
+void vgrassbladeshape(int *shape)
+{
+    if(noedit()) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSBLADESHAPE);
+    ds.editgrass().bladeshape = clampgrassbladeshape(*shape);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassbladeshape, "i");
+ICOMMAND(0, getvgrassbladeshape, "i", (int *tex), intret(lookupvslot(*tex, false).getgrass().bladeshape));
+
+// a texture's kind of head, or the usual one for a kind there isn't
+static const VSlotGrassHead &getvgrasshead(int tex, int slot)
+{
+    return slot >= 0 && slot < GRASSHEADS ? lookupvslot(tex, false).getgrass().heads[slot] : VSlotGrass::usual.heads[0];
+}
+
+void vgrassheadshape(int *slot, int *shape)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSHAPE + *slot);
+    ds.editgrass().heads[*slot].shape = clampgrassheadshape(*shape);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadshape, "ii");
+ICOMMAND(0, getvgrassheadshape, "ii", (int *tex, int *slot), intret(getvgrasshead(*tex, *slot).shape));
+
+void vgrassheadcolour(int *slot, int *colour)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADCOLOUR + *slot);
+    ds.editgrass().heads[*slot].colour = clampgrasscolour(*colour);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadcolour, "ii");
+ICOMMAND(0, getvgrassheadcolour, "ii", (int *tex, int *slot), intret(getvgrasshead(*tex, *slot).colour));
+
+void vgrassheadshare(int *slot, float *share)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSHARE + *slot);
+    ds.editgrass().heads[*slot].share = clamp(*share, 0.0f, 1.0f);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadshare, "if");
+ICOMMAND(0, getvgrassheadshare, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).share));
+
+void vgrassheadsize(int *slot, float *size)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSIZE + *slot);
+    ds.editgrass().heads[*slot].size = clamp(*size, 0.1f, 3.0f);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadsize, "if");
+ICOMMAND(0, getvgrassheadsize, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).size));
+
+void vgrassheadvariance(int *slot, float *variance)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADVARIANCE + *slot);
+    ds.editgrass().heads[*slot].variance = clamp(*variance, 0.0f, 1.0f);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadvariance, "if");
+ICOMMAND(0, getvgrassheadvariance, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).variance));
+
+void vgrassheadstiffness(int *slot, float *stiffness)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSTIFFNESS + *slot);
+    ds.editgrass().heads[*slot].stiffness = clampgrassmap(*stiffness);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadstiffness, "if");
+ICOMMAND(0, getvgrassheadstiffness, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).stiffness));
+
+void vgrassheadstalkheight(int *slot, float *val)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSTALKHEIGHT + *slot);
+    ds.editgrass().heads[*slot].stalkheight = clampgrassstalk(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadstalkheight, "if");
+ICOMMAND(0, getvgrassheadstalkheight, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).stalkheight));
+
+void vgrassheadstalkwidth(int *slot, float *val)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSTALKWIDTH + *slot);
+    ds.editgrass().heads[*slot].stalkwidth = clampgrassstalk(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadstalkwidth, "if");
+ICOMMAND(0, getvgrassheadstalkwidth, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).stalkwidth));
+
+void vgrassheadstalktaper(int *slot, float *val)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSTALKTAPER + *slot);
+    ds.editgrass().heads[*slot].stalktaper = clampgrassmap(*val);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadstalktaper, "if");
+ICOMMAND(0, getvgrassheadstalktaper, "ii", (int *tex, int *slot), floatret(getvgrasshead(*tex, *slot).stalktaper));
+
+void vgrassheadaccent(int *slot, int *colour)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADACCENT + *slot);
+    ds.editgrass().heads[*slot].accent = clampgrasscolour(*colour);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadaccent, "ii");
+ICOMMAND(0, getvgrassheadaccent, "ii", (int *tex, int *slot), intret(getvgrasshead(*tex, *slot).accent));
+
+void vgrassheadstalkshape(int *slot, int *shape)
+{
+    if(noedit() || *slot < 0 || *slot >= GRASSHEADS) return;
+    VSlot ds;
+    ds.changed = VSLOTBIT(VSLOT_GRASSHEADSTALKSHAPE + *slot);
+    ds.editgrass().heads[*slot].stalkshape = clampgrassstalkshape(*shape);
+    mpeditvslot(usevdelta, ds, allfaces, sel, true);
+}
+COMMAND(0, vgrassheadstalkshape, "ii");
+ICOMMAND(0, getvgrassheadstalkshape, "ii", (int *tex, int *slot), intret(getvgrasshead(*tex, *slot).stalkshape));
 
 ICOMMAND(0, getvtexcount, "ii", (int *tex, int *type), intret(universallookup(*tex, *type).slot->sts.length()));
 ICOMMAND(0, getvtexname, "iii", (int *tex, int *sts, int *type),
@@ -3039,7 +4443,7 @@ void mpedittex(int tex, int allfaces, selinfo &sel, bool local)
 {
     if(local)
     {
-        client::edittrigger(sel, EDIT_TEX, tex, allfaces);
+        if(!client::edittrigger(sel, EDIT_TEX, tex, allfaces)) return;
         if(allfaces || !(repsel == sel)) reptex = -1;
         repsel = sel;
     }
@@ -3051,12 +4455,20 @@ static int unpacktex(int &tex, ucharbuf &buf, bool insert = true)
 {
     if(tex < 0x10000) return true;
     VSlot ds;
-    if(!unpackvslot(buf, ds, false)) return false;
+    if(!unpackvslot(buf, ds, false, insert)) return false;
     VSlot &vs = *lookupslot(tex & 0xFFFF, false).variants;
     if(vs.index < 0 || vs.index == DEFAULT_SKY) return false;
+    editingvslot(ds.layer, ds.detail, ds.touchtex);
     VSlot *edit = insert ? editvslot(vs, ds) : findvslot(*vs.slot, vs, ds);
     if(!edit) return false;
     tex = edit->index;
+    return true;
+}
+
+bool mpfixinsidefaces(int tex, ucharbuf &buf)
+{
+    if(!unpacktex(tex, buf)) return false;
+    mpfixinsidefaces(tex, false);
     return true;
 }
 
@@ -3331,7 +4743,7 @@ void replacetexcube(cube &c, int oldtex, int newtex)
 
 void mpreplacetex(int oldtex, int newtex, bool insel, selinfo &sel, bool local)
 {
-    if(local) client::edittrigger(sel, EDIT_REPLACE, oldtex, newtex, insel ? 1 : 0);
+    if(local && !client::edittrigger(sel, EDIT_REPLACE, oldtex, newtex, insel ? 1 : 0)) return;
     if(insel)
     {
         loopselxyz(replacetexcube(c, oldtex, newtex));
@@ -3339,8 +4751,8 @@ void mpreplacetex(int oldtex, int newtex, bool insel, selinfo &sel, bool local)
     else
     {
         loopi(8) replacetexcube(worldroot[i], oldtex, newtex);
+        allchanged();
     }
-    allchanged();
 }
 
 bool mpreplacetex(int oldtex, int newtex, bool insel, selinfo &sel, ucharbuf &buf)
@@ -3442,13 +4854,25 @@ void rotatecube(cube &c, int d) // rotates cube clockwise. see pics in cvs for h
     }
 }
 
+// moves the paint copied from a box with the cubes it lies on, once they have moved, as faces may read it through them
+static void transformblend(const vector<uchar> &paint, const BlendXform &xf)
+{
+    ivec dstmin, dstmax;
+    if(!pasteblendregion(paint.getbuf(), paint.length(), xf, dstmin, dstmax)) return;
+    blendchanged(dstmin, dstmax);
+    commitchanges();
+}
+
 void mpflip(selinfo &sel, bool local)
 {
     if(local)
     {
-        client::edittrigger(sel, EDIT_FLIP);
+        if(!client::edittrigger(sel, EDIT_FLIP)) return;
         makeundo();
     }
+    int fd = dimension(sel.orient);
+    vector<uchar> paint;
+    copyblendregion(sel.o, ivec(sel.s).mul(sel.grid).add(sel.o), paint);
     int zs = sel.s[dimension(sel.orient)];
     loopxy(sel)
     {
@@ -3461,6 +4885,7 @@ void mpflip(selinfo &sel, bool local)
         }
     }
     changed(sel);
+    transformblend(paint, BlendXform::flip(fd, sel.o[fd], sel.o[fd] + sel.s[fd]*sel.grid));
 }
 
 void flip()
@@ -3471,12 +4896,16 @@ void flip()
 
 void mprotate(int cw, selinfo &sel, bool local)
 {
-    if(local) client::edittrigger(sel, EDIT_ROTATE, cw);
+    if(local && !client::edittrigger(sel, EDIT_ROTATE, cw)) return;
     int d = dimension(sel.orient);
     if(!dimcoord(sel.orient)) cw = -cw;
     int m = sel.s[C[d]] < sel.s[R[d]] ? C[d] : R[d];
     int ss = sel.s[m] = max(sel.s[R[d]], sel.s[C[d]]);
     if(local) makeundo();
+    BlendXform turn = BlendXform::rotate(d, sel.o, ss*sel.grid), xf;
+    loopi(cw>0 ? 1 : 3) xf.then(turn);
+    vector<uchar> paint;
+    copyblendregion(sel.o, ivec(sel.s).mul(sel.grid).add(sel.o), paint);
     loop(z,sel.s[D[d]]) loopi(cw>0 ? 1 : 3)
     {
         loopxy(sel) rotatecube(selcube(x,y,z), d);
@@ -3489,6 +4918,7 @@ void mprotate(int cw, selinfo &sel, bool local)
         );
     }
     changed(sel);
+    transformblend(paint, xf);
 }
 
 void rotate(int *cw)
@@ -3533,7 +4963,7 @@ void setmat(cube &c, ushort mat, ushort matmask, ushort filtermat, ushort filter
 
 void mpeditmat(int matid, int filter, int style, selinfo &sel, bool local)
 {
-    if(local) client::edittrigger(sel, EDIT_MAT, matid, filter, style);
+    if(local && !client::edittrigger(sel, EDIT_MAT, matid, filter, style)) return;
 
     ushort filtermat = 0, filtermask = 0, matmask;
     int filtergeom = 0;
@@ -3564,6 +4994,7 @@ void mpeditmat(int matid, int filter, int style, selinfo &sel, bool local)
         if(isdeadly(matid&MATF_VOLUME)) matid |= MAT_DEATH;
     }
     loopselxyz(setmat(c, matid, matmask, filtermat, filtermask, filtergeom));
+    if(matid ? matid&(MATF_VOLUME|MATF_INDEX) : !filtermat || filtermat&(MATF_VOLUME|MATF_INDEX)) changedgrass(); // blades know the water over them, which only these edits can change
 }
 
 void editmat(char *name, char *filtername, int *style)

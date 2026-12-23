@@ -682,10 +682,6 @@ extern PFNGLCOLORMASKIPROC glColorMaski_;
 extern PFNGLENABLEIPROC glEnablei_;
 extern PFNGLDISABLEIPROC glDisablei_;
 
-// GL_NV_conditional_render
-extern PFNGLBEGINCONDITIONALRENDERPROC glBeginConditionalRender_;
-extern PFNGLENDCONDITIONALRENDERPROC glEndConditionalRender_;
-
 // GL_ARB_color_buffer_float
 extern PFNGLCLAMPCOLORPROC glClampColor_;
 
@@ -698,8 +694,6 @@ extern PFNGLTEXPARAMETERIIVPROC glTexParameterIiv_;
 extern PFNGLTEXPARAMETERIUIVPROC glTexParameterIuiv_;
 extern PFNGLGETTEXPARAMETERIIVPROC glGetTexParameterIiv_;
 extern PFNGLGETTEXPARAMETERIUIVPROC glGetTexParameterIuiv_;
-extern PFNGLCLEARCOLORIIEXTPROC glClearColorIi_;
-extern PFNGLCLEARCOLORIUIEXTPROC glClearColorIui_;
 
 #ifndef GL_ARB_half_float_vertex
 #define GL_ARB_half_float_vertex 1
@@ -713,6 +707,18 @@ extern PFNGLCLEARCOLORIUIEXTPROC glClearColorIui_;
 #define GL_TEXTURE_RECTANGLE              0x84F5
 #define GL_TEXTURE_BINDING_RECTANGLE      0x84F6
 #define GL_MAX_RECTANGLE_TEXTURE_SIZE     0x84F8
+typedef void (APIENTRYP PFNGLDRAWARRAYSINSTANCEDPROC) (GLenum mode, GLint first, GLsizei count, GLsizei instancecount);
+typedef void (APIENTRYP PFNGLDRAWELEMENTSINSTANCEDPROC) (GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount);
+#endif
+
+#ifndef GL_VERSION_3_2
+#define GL_VERSION_3_2 1
+#define GL_TEXTURE_CUBE_MAP_SEAMLESS      0x884F
+#endif
+
+#ifndef GL_VERSION_3_3
+#define GL_VERSION_3_3 1
+#define GL_TIME_ELAPSED                   0x88BF
 #endif
 
 #ifndef GL_ARB_copy_buffer
@@ -723,7 +729,11 @@ extern PFNGLCLEARCOLORIUIEXTPROC glClearColorIui_;
 #define GL_COPY_WRITE_BUFFER              GL_COPY_WRITE_BUFFER_BINDING
 typedef void (APIENTRYP PFNGLCOPYBUFFERSUBDATAPROC) (GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size);
 #endif
-extern PFNGLCOPYBUFFERSUBDATAPROC glCopyBufferSubData_;
+
+extern PFNGLDRAWARRAYSINSTANCEDPROC glDrawArraysInstanced_;
+extern PFNGLDRAWELEMENTSINSTANCEDPROC glDrawElementsInstanced_;
+
+extern PFNGLTEXBUFFERPROC glTexBuffer_;
 
 #ifndef GL_ARB_vertex_array_object
 #define GL_ARB_vertex_array_object 1
@@ -790,6 +800,16 @@ extern PFNGLBLENDFUNCSEPARATEIPROC glBlendFuncSeparatei_;
 #ifndef GL_RGB565
 #define GL_RGB565                         0x8D62
 #endif
+
+#ifndef GL_VERSION_4_1
+#define GL_VERSION_4_1 1
+typedef void (APIENTRYP PFNGLVIEWPORTARRAYVPROC) (GLuint first, GLsizei count, const GLfloat *v);
+typedef void (APIENTRYP PFNGLSCISSORARRAYVPROC) (GLuint first, GLsizei count, const GLint *v);
+#endif
+
+// GL_ARB_viewport_array
+extern PFNGLVIEWPORTARRAYVPROC glViewportArrayv_;
+extern PFNGLSCISSORARRAYVPROC glScissorArrayv_;
 
 #ifndef GL_VERSION_4_2
 #define GL_VERSION_4_2 1

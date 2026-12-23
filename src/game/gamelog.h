@@ -233,6 +233,7 @@ struct gamelog
         }
 
         sendpacket(target, 1, p.finalize());
+        webapi::gamelogged(*this);
 
         return true;
     }
@@ -261,25 +262,29 @@ struct gamelog
         static string text;
         int type = getint(p);
         gamelog *e = new gamelog(type);
+        // every count is the server's word, so each list stops where the packet does
         int ilen = getint(p);
         loopi(ilen)
         {
             getstring(text, p);
+            if(p.overread()) break;
             listinfo &t = e->lists.add(listinfo(text));
             int vlen = getint(p);
-            loopj(vlen) parseinfo(t.infos, p);
+            loopj(vlen) { if(p.overread()) break; parseinfo(t.infos, p); }
         }
         int tlen = getint(p);
         loopi(tlen)
         {
             getstring(text, p);
+            if(p.overread()) break;
             taginfo &t = e->tags.add(taginfo(text));
             int vlen = getint(p);
             loopj(vlen)
             {
+                if(p.overread()) break;
                 groupinfo &g = t.groups.add();
                 int glen = getint(p);
-                loopk(glen) parseinfo(g.infos, p);
+                loopk(glen) { if(p.overread()) break; parseinfo(g.infos, p); }
             }
         }
         e->push();
@@ -376,6 +381,9 @@ struct gamelog
         }
 
         log.add(this);
+        // scripts hear of it as it arrives, whether or not a feed is drawn to show it
+        if(type == GAMELOG_EVENT) triggereventcallbacks(CMD_EVENT_GAME_EVENT);
+        else if(type == GAMELOG_DEATH) triggereventcallbacks(CMD_EVENT_GAME_DEATH);
 
         return true;
     }

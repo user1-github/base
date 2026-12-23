@@ -1,5 +1,4 @@
 appname=$(APPNAME)
-appnamefull=$(shell sed -n 's/.define VERSION_NAME *"\([^"]*\)"/\1/p' version.h)
 appsrcname=$(APPNAME)
 cappname=$(shell echo $(appname) | tr '[:lower:]' '[:upper:]')# Captial appname
 appclient=$(APPCLIENT)$(APPMODIFIER)$(BIN_SUFFIX)
@@ -93,16 +92,10 @@ system-install-server: server
 system-install-common:
 	$(MKDIR) $(libexecdir)/$(appname)
 	$(MKDIR) $(datadir)/$(appname)
-	$(MKDIR) $(datadir)/$(appname)/doc
 	$(MKDIR) $(docdir)/$(appname)
 	cp -r ../config $(datadir)/$(appname)/config
 	ln -s $(patsubst $(DESTDIR)%,%,$(datadir))/$(appname)/config \
 		$(libexecdir)/$(appname)/config
-	install -m644 ../doc/guidelines.txt $(datadir)/$(appname)/doc
-	ln -s $(patsubst $(DESTDIR)%,%,$(datadir))/$(appname)/doc \
-		$(libexecdir)/$(appname)/doc
-	ln -s $(patsubst $(DESTDIR)%,%,$(datadir))/$(appname)/doc/guidelines.txt \
-		$(docdir)/$(appname)/guidelines.txt
 
 system-install-data:
 	$(MKDIR) $(datadir)/$(appname)
@@ -110,6 +103,9 @@ system-install-data:
 	cp -r ../data $(datadir)/$(appname)/data
 	ln -s $(patsubst $(DESTDIR)%,%,$(datadir))/$(appname)/data \
 		$(libexecdir)/$(appname)/data
+	cp -r ../docs $(datadir)/$(appname)/docs
+	ln -s $(patsubst $(DESTDIR)%,%,$(datadir))/$(appname)/docs \
+		$(libexecdir)/$(appname)/docs
 
 system-install-docs: $(MANPAGES)
 	$(MKDIR) $(mandir)/man6
@@ -119,16 +115,20 @@ system-install-docs: $(MANPAGES)
 		-e 's,@DOCDIR@,$(patsubst $(DESTDIR)%,%,$(docdir)),g' \
 		-e 's,@APPNAME@,$(appname),g' \
 		-e 's,@CAPPNAME@,$(cappname),g' \
-		../doc/man/$(appsrcname).6.am | \
+		-e 's|@APPNAMEFULL@|$(call sedesc,$(call roffesc,$(appnamefull)))|g' \
+		-e 's|@APPVERSION@|$(appversion)|g' \
+		doc/man/$(appsrcname).6.am | \
 		gzip -9 -n -c > $(mandir)/man6/$(appname).6.gz
 	sed -e 's,@LIBEXECDIR@,$(patsubst $(DESTDIR)%,%,$(libexecdir)),g' \
 		-e 's,@DATADIR@,$(patsubst $(DESTDIR)%,%,$(datadir)),g' \
 		-e 's,@DOCDIR@,$(patsubst $(DESTDIR)%,%,$(docdir)),g' \
 		-e 's,@APPNAME@,$(appname),g' \
 		-e 's,@CAPPNAME@,$(cappname),g' \
-		../doc/man/$(appsrcname)-server.6.am | \
+		-e 's|@APPNAMEFULL@|$(call sedesc,$(call roffesc,$(appnamefull)))|g' \
+		-e 's|@APPVERSION@|$(appversion)|g' \
+		doc/man/$(appsrcname)-server.6.am | \
 		gzip -9 -n -c > $(mandir)/man6/$(appname)-server.6.gz
-	cp -r ../doc/examples $(docdir)/$(appname)/examples
+	cp -r doc/examples $(docdir)/$(appname)/examples
 
 system-install-menus: icons
 	$(MKDIR) $(menudir)
@@ -143,12 +143,18 @@ system-install-menus: icons
 		-e 's,@DATADIR@,$(patsubst $(DESTDIR)%,%,$(datadir)),g' \
 		-e 's,@DOCDIR@,$(patsubst $(DESTDIR)%,%,$(docdir)),g' \
 		-e 's,@APPNAME@,$(appname),g' \
+		-e 's|@APPNAMEFULL@|$(call sedesc,$(call deskesc,$(appnamefull)))|g' \
+		-e 's|@APPUNAME@|$(call sedesc,$(appuname))|g' \
 		install/nix/$(appsrcname).desktop.am > \
 		$(menudir)/$(appname).desktop
 	sed -e 's,@LIBEXECDIR@,$(patsubst $(DESTDIR)%,%,$(libexecdir)),g' \
 		-e 's,@DATADIR@,$(patsubst $(DESTDIR)%,%,$(datadir)),g' \
 		-e 's,@DOCDIR@,$(patsubst $(DESTDIR)%,%,$(docdir)),g' \
 		-e 's,@APPNAME@,$(appname),g' \
+		-e 's|@APPNAMEFULL@|$(call sedesc,$(call xmlesc,$(appnamefull)))|g' \
+		-e 's|@APPAUTHORS@|$(call sedesc,$(call xmlesc,$(appauthors)))|g' \
+		-e 's|@APPRDNS@|$(call sedesc,$(call xmlesc,$(apprdns)))|g' \
+		-e 's|@APPURL@|$(call sedesc,$(call xmlesc,$(appurl)))|g' \
 		install/nix/$(appsrcname).metainfo.xml.am > \
 		$(metainfodir)/$(appname).metainfo.xml
 	install -m644 install/nix/$(appsrcname)_x16.png \
@@ -168,9 +174,9 @@ system-install-tessfont: tessfont system-install-tessfont-docs
 	$(MKDIR) $(bindir)
 	install -m755 tessfont$(BIN_SUFFIX) $(bindir)/tessfont
 
-system-install-tessfont-docs: ../doc/man/tessfont.1
+system-install-tessfont-docs: doc/man/tessfont.1
 	$(MKDIR) $(mandir)/man1
-	gzip -9 -n -c < ../doc/man/tessfont.1 \
+	gzip -9 -n -c < doc/man/tessfont.1 \
 		> $(mandir)/man1/tessfont.1.gz
 
 system-install: system-install-client system-install-server system-install-common system-install-data system-install-docs system-install-menus

@@ -1,6 +1,6 @@
 // WARNING: Before modifying this file, please read our Guidelines
 // This file can be found in the distribution under: ./docs/guidelines.txt
-// Or at: https://www.redeclipse.net/docs/Multiplayer_Guidelines
+// Or at: https://redeclipse.net/docs/Multiplayer_Guidelines
 //
 // The Red Eclipse Team provides the play.redeclipse.net master server for the
 // benefit of the Red Eclipse Community. We impose a general set of guidelines
@@ -38,6 +38,19 @@ bool checkpassword(clientinfo *ci, const char *wanted, const char *given)
     return !strcmp(hash, given);
 }
 
+namespace webapi { static bool authblocked(uint ip); static void authfailed(uint ip, bool guess); }
+
+// a wrong password counts as a failed sign-in from its address, as a bad token or challenge answer does, and while the address is
+// blocked no password is checked at all; 0 when one of the two given matched, -1 when blocked, else 1
+static int trypasswords(clientinfo *ci, const char *given, const char *first, const char *second = "")
+{
+    uint ip = ci->local ? 0 : getclientip(ci->clientnum);
+    if(ip && webapi::authblocked(ip)) return -1;
+    if((*first && checkpassword(ci, first, given)) || (*second && checkpassword(ci, second, given))) return 0;
+    if(ip) webapi::authfailed(ip, true);
+    return 1;
+}
+
 struct localop
 {
     char *name, *flags;
@@ -72,25 +85,34 @@ void localopadd(const char *name, const char *flags)
 }
 ICOMMAND(0, addlocalop, "ss", (char *n, char *f), localopadd(n, f));
 
+namespace webapi
+{
+    extern void vouch(uint id, const char *signin, const char *name, const char *flags);
+    extern void unvouch(const char *signin);
+    extern void registered();
+}
+
 VAR(IDF_PERSIST, quickauthchecks, 0, 0, 1);
 
 VAR(IDF_PERSIST, serverauthconnect, 0, 1, 1);
 SVAR(IDF_PERSIST, serveraccountname, "");
-SVAR(IDF_PERSIST, serveraccountpass, "");
+string serveraccountpass = ""; // set only by commands, so no script can read it back, and kept in secrets.cfg rather than saved
+ICOMMAND(0, serveraccountpass, "sN", (char *s, int *n), if(*n > 0) copystring(serveraccountpass, s));
 ICOMMAND(0, serverauthkey, "ss", (char *name, char *key),
 {
     setsvar("serveraccountname", name);
-    setsvar("serveraccountpass", key);
+    copystring(serveraccountpass, key);
 });
 
 namespace auth
 {
     int lastconnect = 0, lastregister = 0, quickcheck = 0;
     uint nextauthreq = 1;
-    bool hasauth = false;
+    bool hasauth = false, serverauthpending = false, serverauthwarned = false;
 
     clientinfo *findauth(uint id)
     {
+        if(!id) return NULL; // 0 is no request
         loopv(clients) if(clients[i]->authreq == id) return clients[i];
         loopv(connects) if(connects[i]->authreq == id) return connects[i];
         return NULL;
@@ -106,7 +128,10 @@ namespace auth
     void reqserverauth()
     {
         if(connectedmaster() && *serveraccountpass && serverauthconnect && !hasauth)
+        {
             requestmasterf("reqserverauth %s\n", serveraccountname);
+            serverauthpending = true;
+        }
     }
 
     void reqauth(clientinfo *ci)
@@ -129,9 +154,22 @@ namespace auth
         requestmasterf("reqauth %u %s %s\n", ci->authreq, ci->authname, gethostip(ci->clientnum));
     }
 
+    // the name is one word of the master's reqauth line, anything that splits or quotes it would shift the address after it
+    bool validauthname(const char *authname)
+    {
+        if(!authname || !*authname) return false;
+        for(const char *c = authname; *c; c++) if(uchar(*c) <= ' ' || uchar(*c) == 0x7F || *c == '"') return false;
+        return true;
+    }
+
     bool tryauth(clientinfo *ci, const char *authname = "")
     {
         if(!ci) return false;
+        if(!validauthname(authname))
+        {
+            srvmsggamelogf(ci->clientnum, colourorange, "Identity verification failed, please check your credentials");
+            return false;
+        }
         if(!connectedmaster() && !quickauthchecks)
         {
             if(!ci->local) srvmsggamelogf(ci->clientnum, colourorange, "Unable to verify, not connected to master server");
@@ -187,7 +225,7 @@ namespace auth
             ci->privilege = PRIV_NONE;
             ci->handle[0] = '\0';
             int others = 0;
-            loopv(clients) if((clients[i]->privilege&PRIV_TYPE) >= PRIV_MODERATOR || clients[i]->local) others++;
+            loopv(clients) if((clients[i]->privilege&PRIV_TYPE) >= G(masterlock) || clients[i]->local) others++; // anyone left who could set it back
             if(!others) mastermode = MASTERMODE_OPEN;
             if(!val && (privilege&PRIV_TYPE) >= PRIV_ELEVATED)
                 formatstring(msg, "%s relinquished \fs\fc%s\fS status", colourname(ci), privname(privilege));
@@ -195,13 +233,20 @@ namespace auth
         }
         if(val >= 0)
         {
-            if(*msg) srvoutgamelogf(4, colouryellow, "%s", msg);
+            // one signing in as they connect has it on their join instead
+            if(*msg && (!authed || ci->connected))
+            {
+                webapi::quietlog = authed && webapi::identify(ci, msg);
+                srvoutgamelogf(4, colouryellow, "%s", msg);
+                webapi::quietlog = false;
+            }
             sendf(ci->connected ? -1 : ci->clientnum, 1, "ri3s", N_CURRENTPRIV, ci->clientnum, ci->privilege, ci->handle);
         }
         if(paused)
         {
-            int others = 0;
-            loopv(clients) if((clients[i]->privilege&PRIV_TYPE) >= PRIV_ADMINISTRATOR || clients[i]->local) others++;
+            ident *id = idents.access("sv_gamepaused");
+            int unpause = id ? varlocklevel(id) : int(PRIV_FOUNDER), others = 0;
+            loopv(clients) if((clients[i]->privilege&PRIV_TYPE) >= unpause || clients[i]->local) others++; // anyone left who could unpause
             if(!others) setpause(false);
         }
         if(ci->connected && resendinit)
@@ -223,7 +268,7 @@ namespace auth
                 return true;
             }
         }
-        if(*pwd)
+        if(*pwd && (adminpass[0] || serverpass[0]) && !trypasswords(ci, pwd, adminpass, serverpass))
         {
             if(adminpass[0] && checkpassword(ci, adminpass, pwd))
             {
@@ -257,12 +302,12 @@ namespace auth
         if(!ip || !checkipinfo(control, ipinfo::EXCEPT, ip))
         {
             if(mastermode >= MASTERMODE_PRIVATE || serverpass[0] || (G(connectlock) && !haspriv(ci, G(connectlock)))) return DISC_PASSWORD;
-            ipinfo *info = checkipinfo(control, ipinfo::BAN, ip);
-            if(info)
-            {
-                srvmsgf(ci->clientnum, colourorange, "You are \fs\fcbanned\fS: \fy%s", info->reason && *info->reason ? info->reason : "no reason specified");
-                return DISC_IPBAN;
-            }
+        }
+        ipinfo *info = checkcontrol(control, ipinfo::BAN, ip);
+        if(info)
+        {
+            srvmsgf(ci->clientnum, colourorange, "You are \fs\fcbanned\fS: \fy%s", info->reason && *info->reason ? info->reason : "no reason specified");
+            return DISC_IPBAN;
         }
         return DISC_NONE;
     }
@@ -288,12 +333,13 @@ namespace auth
 
     void serverauthfailed()
     {
-        hasauth = false;
+        hasauth = serverauthpending = false;
         conoutf(colourred, "Server auth request failed");
     }
 
     void serverauthsucceeded(const char *name, const char *flags)
     {
+        serverauthpending = false;
         for(const char *c = flags; *c; c++) switch(*c)
         {
             case 's': case 'b': case 'm': default: hasauth = true; break;
@@ -309,7 +355,7 @@ namespace auth
         int n = -1;
         for(const char *c = flags; *c; c++) switch(*c)
         {
-            case 'c': case 'C': n = PRIV_CREATOR; break;
+            case 'c': case 'C': n = PRIV_FOUNDER; break;
             case 'd': case 'D': n = PRIV_DEVELOPER; break;
             case 'a': case 'A': n = PRIV_ADMINISTRATOR; break;
             case 'o': case 'O': case 'm': case 'M': n = PRIV_MODERATOR; break;
@@ -354,15 +400,17 @@ namespace auth
 
     void serverauthchallenged(const char *text)
     {
-        vector<char> buf;
-        answerchallenge(serveraccountpass, text, buf);
-        char *val = newstring(buf.getbuf());
-        for(char *s = val; *s; s++)
+        // answer only the challenge for our own pending request, and only once
+        if(!serverauthpending)
         {
-            if(!isxdigit(*s)) { *s = '\0'; break; }
+            if(!serverauthwarned) conoutf(colouryellow, "Ignoring unsolicited server auth challenge from master server");
+            serverauthwarned = true;
+            return;
         }
+        serverauthpending = false;
+        char val[AUTH_HASHANSWER];
+        if(!answerserverchallenge(serveraccountpass, text, serveraccountname, val)) return;
         requestmasterf("confserverauth %s\n", val);
-        DELETEA(val);
     }
 
     bool answerchallenge(clientinfo *ci, uint id, char *val)
@@ -370,11 +418,17 @@ namespace auth
         if(ci->authreq != id) return false;
         for(char *s = val; *s; s++)
         {
-            if(!isxdigit(*s)) { *s = '\0'; break; }
+            if(!isxdigit(uchar(*s))) { *s = '\0'; break; }
         }
+        if(!*val) return false;
         //srvmsgf(ci->clientnum, colouryellow, "Confirming identity with master server..");
         requestmasterf("confauth %u %s\n", id, val);
         return true;
+    }
+
+    void clearglobalcontrols()
+    {
+        loopvrev(control) if(control[i].flag == ipinfo::GLOBAL) control.remove(i);
     }
 
     void processinput(const char *p)
@@ -385,19 +439,21 @@ namespace auth
         loopi(MAXWORDS)
         {
             w[i] = (char *)"";
-            if(i > numargs) continue;
+            if(i >= numargs) continue;
             char *s = parsetext(p);
             if(s) w[i] = s;
             else numargs = i;
         }
         if(!strcmp(w[0], "error")) conoutf(colourwhite, "Master server error: %s", w[1]);
         else if(!strcmp(w[0], "echo")) { conoutf(colourwhite, "Master server reply: %s", w[1]); }
-        else if(!strcmp(w[0], "failauth")) authfailed((uint)(atoi(w[1])));
-        else if(!strcmp(w[0], "succauth")) authsucceeded((uint)(atoi(w[1])), w[2], w[3]);
+        else if(!strcmp(w[0], "failauth")) authfailed(uint(strtoul(w[1], NULL, 10)));
+        else if(!strcmp(w[0], "succauth")) authsucceeded(uint(strtoul(w[1], NULL, 10)), w[2], w[3]);
         else if(!strcmp(w[0], "failserverauth")) serverauthfailed();
         else if(!strcmp(w[0], "succserverauth")) serverauthsucceeded(w[1], w[2]);
-        else if(!strcmp(w[0], "chalauth")) authchallenged((uint)(atoi(w[1])), w[2]);
+        else if(!strcmp(w[0], "chalauth")) authchallenged(uint(strtoul(w[1], NULL, 10)), w[2]);
         else if(!strcmp(w[0], "chalserverauth")) serverauthchallenged(w[1]);
+        else if(!strcmp(w[0], "vouch")) webapi::vouch(uint(strtoul(w[1], NULL, 10)), w[2], w[3], w[4]);
+        else if(!strcmp(w[0], "unvouch")) webapi::unvouch(w[1]);
         else if(!strcmp(w[0], "sync"))
         {
             int oldversion = versioning;
@@ -405,13 +461,15 @@ namespace auth
             if(servcmd(2, w[1], w[2])) conoutf(colourwhite, "Master server variable synced: %s", w[1]);
             versioning = oldversion;
         }
+        else if(!strcmp(w[0], "clearcontrols")) clearglobalcontrols();
         else loopj(ipinfo::SYNCTYPES) if(!strcmp(w[0], ipinfotypes[j]))
         {
             ipinfo &c = control.add();
-            c.ip = uint(atoi(w[1]));
-            c.mask = uint(atoi(w[2]));
+            c.ip = uint(strtoul(w[1], NULL, 10));
+            c.mask = uint(strtoul(w[2], NULL, 10));
             c.type = j;
             c.flag = ipinfo::GLOBAL; // master info
+            c.source = ipinfo::SRC_MASTER;
             c.time = totalmillis ? totalmillis : 1;
             if(w[3] && *w[3]) c.reason = newstring(w[3]);
             updatecontrols = true;
@@ -422,17 +480,18 @@ namespace auth
 
     void regserver()
     {
-        loopvrev(control) if(control[i].flag == ipinfo::GLOBAL) control.remove(i);
+        clearglobalcontrols();
         lastregister = totalmillis ? totalmillis : 1;
         if(quickcheck)
         {
             quickcheck = lastregister;
-            requestmasterf("quick\n");
+            requestmasterf("quick %d %d\n", serverport, VERSION_GAME);
         }
         else
         {
             conoutf(colourwhite, "Updating master server");
-            requestmasterf("server %d %s %d %s 0 %s\n", serverport, *serverip ? serverip : "*", CUR_VERSION, escapestring(limitstring(G(serverdesc), MAXSDESCLEN+1)), escapestring(versionbranch));
+            requestmasterf("server %d %s %d %s %d %s\n", serverport, serveraddressip(), CUR_VERSION, escapestring(limitstring(G(serverdesc), MAXSDESCLEN+1)), VERSION_GAME, escapestring(versionbranch));
+            webapi::registered();
         }
         reqserverauth();
     }
@@ -457,6 +516,7 @@ namespace auth
 
     void masterconnected()
     {
+        serverauthpending = false;
         regserver();
         loopv(clients) if(clients[i]->authreq) reqauth(clients[i]);
         loopv(connects) if(connects[i]->authreq) reqauth(connects[i]);
@@ -464,8 +524,9 @@ namespace auth
 
     void masterdisconnected()
     {
+        webapi::unvouch(NULL);
         quickcheck = 0;
-        hasauth = false;
+        hasauth = serverauthpending = serverauthwarned = false;
         loopv(clients) if(clients[i]->authreq) authfailed(clients[i]);
         loopv(connects) if(connects[i]->authreq) authfailed(connects[i]);
     }

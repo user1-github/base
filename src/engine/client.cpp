@@ -5,6 +5,7 @@
 ENetHost *clienthost = NULL;
 ENetPeer *curpeer = NULL, *connpeer = NULL;
 int connmillis = 0, connattempts = 0, discmillis = 0;
+bool discleanup = false; // tearing down the game after a disconnect, so the loading screen says so
 
 bool multiplayer(bool msg)
 {
@@ -84,7 +85,7 @@ ICOMMAND(0, connectedport, "", (),
 
 ICOMMAND(0, openurl, "s", (char *href),
 {
-    if(identflags&IDF_MAP || !isvalidurl(href)) return; // maps may come from servers, so they must not open links
+    if(!isvalidurl(href)) return;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
     SDL_OpenURL(href);
 #elif !defined(WIN32)
@@ -160,7 +161,7 @@ void connectserv(const char *name, int port, const char *password)
     {
         if(!connectguidelines)
         {
-            defformatstring(s, "connect %s %d %s", name, port, password && *password ? password : "");
+            defformatstring(s, "connect %s %d %s", escapestring(name), port, escapestring(password ? password : ""));
             setsvar("guidelinesaction", s);
             triggereventcallbacks(CMD_EVENT_GAME_GUIDELINES);
             return;
@@ -224,7 +225,7 @@ void disconnect(bool onlyclean, bool async)
             curpeer = NULL;
         }
         discmillis = 0;
-        conoutf(colourred, "Disconnected");
+        conoutf(colourgrey, "Disconnected");
         cleanup = true;
     }
     if(!connpeer && clienthost)
@@ -234,9 +235,11 @@ void disconnect(bool onlyclean, bool async)
     }
     if(cleanup)
     {
+        discleanup = true;
         client::gamedisconnect(onlyclean);
         localdisconnect();
         cdpi::clientdisconnect();
+        discleanup = false;
     }
     if(!onlyclean) localconnect(false);
 }

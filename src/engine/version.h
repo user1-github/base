@@ -26,8 +26,11 @@
 #define VERSION_UNAME "redeclipse"
 #define VERSION_VNAME "REDECLIPSE"
 #define VERSION_RELEASE "Big Bang Beta"
-#define VERSION_URL "www.redeclipse.net"
-#define VERSION_COPY "2009-2025"
+#define VERSION_URL "redeclipse.net"
+#define VERSION_COPY "2009-2026"
+#define VERSION_AUTHORS "Quinton Reeves, Lee Salzman, Sławomir Błauciak" // UTF-8, the build files read it as it is; every other string here must be ASCII
+#define VERSION_PUBLISHER "Quinton Reeves"
+#define VERSION_RDNS "net.redeclipse"
 #define VERSION_DESC "An arena shooter for the modern era"
 #define VERSION_STEAM_APPID 967460
 #define VERSION_STEAM_DEPOT 967461
@@ -45,4 +48,5 @@
 
 #define LAN_PORT 28799
 #define MASTER_PORT 28800
+#define MASTER_HOST "play.redeclipse.net" // the official master, the only one whose list may carry a script that runs
 #define SERVER_PORT 28801

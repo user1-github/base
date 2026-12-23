@@ -362,52 +362,48 @@ static inline void rendervolume(const materialsurface &m, int mat = MAT_WATER)
         rendervertwater(m.csize, m.o.x, m.o.y, m.o.z, m.csize, mat);
 }
 
-#define WATERVARS(type, name) \
-    VAR(IDF_MAP, name##enabled##type, 0, 1, 1); \
-    CVAR(IDF_MAP, name##colour##type, 0x01212C); \
-    CVAR(IDF_MAP, name##deepcolour##type, 0x010A10); \
-    CVAR(IDF_MAP, name##deepfade##type, 0x60BFFF); \
-    CVAR(IDF_MAP, name##reflectcolour##type, 0xFFFFFF); \
-    CVAR(IDF_MAP, name##refractcolour##type, 0xFFFFFF); \
-    CVAR(IDF_MAP, name##edgecolour##type, 0xFFFFFF); \
-    FVAR(IDF_MAP, name##edgefade##type, FVAR_NONZERO, 4.0f, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgedist##type, FVAR_NONZERO, FVAR_NONZERO, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgebright##type, 0, 1.0f, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgebrightref##type, 0, 0.5f, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgebrightbump##type, FVAR_MIN, -0.5f, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgescale##type, FVAR_NONZERO, 8.0f, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgeaccum##type, 0, 2.0f, FVAR_MAX); \
-    FVAR(IDF_MAP, name##edgespeed##type, 0, 2.0f, FVAR_MAX); \
-    VAR(IDF_MAP, name##fog##type, 0, 30, 10000); \
-    VAR(IDF_MAP, name##deep##type, 0, 50, 10000); \
-    VAR(IDF_MAP, name##spec##type, 0, 150, 200); \
-    FVAR(IDF_MAP, name##refract##type, 0, 0.1f, FVAR_MAX); \
-    CVAR(IDF_MAP, name##fallcolour##type, 0); \
-    CVAR(IDF_MAP, name##fallrefractcolour##type, 0); \
-    VAR(IDF_MAP, name##fallspec##type, 0, 150, 200); \
-    FVAR(IDF_MAP, name##fallrefract##type, 0, 0.1f, FVAR_MAX); \
-    VAR(IDF_MAP, name##reflectstep##type, 1, 32, 10000); \
-    FVAR(IDF_MAP, name##fallscrollx##type, FVAR_MIN, 0, FVAR_MAX); \
-    FVAR(IDF_MAP, name##fallscrolly##type, FVAR_MIN, -5, FVAR_MAX);
+#define WATERVARS(name) \
+    MPVDECL(VAR, IDF_MAP, name##enabled, 0, 1, 1); \
+    MPVDECL(CVAR, IDF_MAP, name##colour, 0x01212C); \
+    MPVDECL(CVAR, IDF_MAP, name##deepcolour, 0x010A10); \
+    MPVDECL(CVAR, IDF_MAP, name##deepfade, 0x60BFFF); \
+    MPVDECL(CVAR, IDF_MAP, name##reflectcolour, 0xFFFFFF); \
+    MPVDECL(CVAR, IDF_MAP, name##refractcolour, 0xFFFFFF); \
+    MPVDECL(CVAR, IDF_MAP, name##edgecolour, 0xFFFFFF); \
+    MPVDECL(FVAR, IDF_MAP, name##edgefade, FVAR_NONZERO, 4.0f, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgedist, FVAR_NONZERO, FVAR_NONZERO, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgebright, 0, 1.0f, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgebrightref, 0, 0.5f, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgebrightbump, FVAR_MIN, -0.5f, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgescale, FVAR_NONZERO, 8.0f, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgeaccum, 0, 2.0f, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##edgespeed, 0, 2.0f, FVAR_MAX); \
+    MPVDECL(VAR, IDF_MAP, name##fog, 0, 30, 10000); \
+    MPVDECL(VAR, IDF_MAP, name##deep, 0, 50, 10000); \
+    MPVDECL(VAR, IDF_MAP, name##spec, 0, 150, 200); \
+    MPVDECL(FVAR, IDF_MAP, name##refract, 0, 0.1f, FVAR_MAX); \
+    MPVDECL(CVAR, IDF_MAP, name##fallcolour, 0); \
+    MPVDECL(CVAR, IDF_MAP, name##fallrefractcolour, 0); \
+    MPVDECL(VAR, IDF_MAP, name##fallspec, 0, 150, 200); \
+    MPVDECL(FVAR, IDF_MAP, name##fallrefract, 0, 0.1f, FVAR_MAX); \
+    MPVDECL(VAR, IDF_MAP, name##reflectstep, 1, 32, 10000); \
+    MPVDECL(FVAR, IDF_MAP, name##fallscrollx, FVAR_MIN, 0, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##fallscrolly, FVAR_MIN, -5, FVAR_MAX);
 
-WATERVARS(, water)
-WATERVARS(, water2)
-WATERVARS(, water3)
-WATERVARS(, water4)
-WATERVARS(alt, water)
-WATERVARS(alt, water2)
-WATERVARS(alt, water3)
-WATERVARS(alt, water4)
+WATERVARS(water)
+WATERVARS(water2)
+WATERVARS(water3)
+WATERVARS(water4)
 
 GETMATIDXVAR(water, enabled, int)
-GETMATIDXVARDARK(water, colour, const bvec &)
-GETMATIDXVARDARK(water, deepcolour, const bvec &)
-GETMATIDXVARDARK(water, deepfade, const bvec &)
-GETMATIDXVARDARK(water, reflectcolour, const bvec &)
-GETMATIDXVARDARK(water, refractcolour, const bvec &)
-GETMATIDXVARDARK(water, edgecolour, const bvec &)
-GETMATIDXVARDARK(water, fallcolour, const bvec &)
-GETMATIDXVARDARK(water, fallrefractcolour, const bvec &)
+GETMATIDXCOL(water, colour, WORLDCOL_S_WATER1)
+GETMATIDXCOL(water, deepcolour, WORLDCOL_S_WATERDEEP1)
+GETMATIDXCOL(water, deepfade, WORLDCOL_S_WATERDEEPFADE1)
+GETMATIDXCOL(water, reflectcolour, WORLDCOL_S_WATERREFLECT1)
+GETMATIDXCOL(water, refractcolour, WORLDCOL_S_WATERREFRACT1)
+GETMATIDXCOL(water, edgecolour, WORLDCOL_S_WATEREDGE1)
+GETMATIDXCOL(water, fallcolour, WORLDCOL_S_WATERFALL1)
+GETMATIDXCOL(water, fallrefractcolour, WORLDCOL_S_WATERFALLREFRACT1)
 GETMATIDXVAR(water, fog, int)
 GETMATIDXVAR(water, deep, int)
 GETMATIDXVAR(water, spec, int)
@@ -430,29 +426,25 @@ VARF(IDF_PERSIST, waterreflect, 0, 1, 1, { preloadwatershaders(); });
 VARF(IDF_PERSIST, waterenvmap, 0, 1, 1, { preloadwatershaders(); });
 VARF(IDF_PERSIST, waterfallenv, 0, 1, 1, preloadwatershaders());
 
-#define LAVAVARS(type, name) \
-    VAR(IDF_MAP, name##enabled##type, 0, 1, 1); \
-    CVAR(IDF_MAP, name##colour##type, 0xFF4000); \
-    VAR(IDF_MAP, name##fog##type, 0, 50, 10000); \
-    FVAR(IDF_MAP, name##glowmin##type, 0, 0.25f, 2); \
-    FVAR(IDF_MAP, name##glowmax##type, 0, 1.0f, 2); \
-    VAR(IDF_MAP, name##spec##type, 0, 25, 200); \
-    FVAR(IDF_MAP, name##scrollx##type, FVAR_MIN, 1, FVAR_MAX); \
-    FVAR(IDF_MAP, name##scrolly##type, FVAR_MIN, 1, FVAR_MAX); \
-    FVAR(IDF_MAP, name##fallscrollx##type, FVAR_MIN, 0, FVAR_MAX); \
-    FVAR(IDF_MAP, name##fallscrolly##type, FVAR_MIN, -5, FVAR_MAX);
+#define LAVAVARS(name) \
+    MPVDECL(VAR, IDF_MAP, name##enabled, 0, 1, 1); \
+    MPVDECL(CVAR, IDF_MAP, name##colour, 0xFF4000); \
+    MPVDECL(VAR, IDF_MAP, name##fog, 0, 50, 10000); \
+    MPVDECL(FVAR, IDF_MAP, name##glowmin, 0, 0.25f, 2); \
+    MPVDECL(FVAR, IDF_MAP, name##glowmax, 0, 1.0f, 2); \
+    MPVDECL(VAR, IDF_MAP, name##spec, 0, 25, 200); \
+    MPVDECL(FVAR, IDF_MAP, name##scrollx, FVAR_MIN, 1, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##scrolly, FVAR_MIN, 1, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##fallscrollx, FVAR_MIN, 0, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##fallscrolly, FVAR_MIN, -5, FVAR_MAX);
 
-LAVAVARS(, lava)
-LAVAVARS(, lava2)
-LAVAVARS(, lava3)
-LAVAVARS(, lava4)
-LAVAVARS(alt, lava)
-LAVAVARS(alt, lava2)
-LAVAVARS(alt, lava3)
-LAVAVARS(alt, lava4)
+LAVAVARS(lava)
+LAVAVARS(lava2)
+LAVAVARS(lava3)
+LAVAVARS(lava4)
 
 GETMATIDXVAR(lava, enabled, int)
-GETMATIDXVARDARK(lava, colour, const bvec &)
+GETMATIDXCOL(lava, colour, WORLDCOL_S_LAVA1)
 GETMATIDXVAR(lava, fog, int)
 GETMATIDXVAR(lava, glowmin, float)
 GETMATIDXVAR(lava, glowmax, float)
@@ -462,57 +454,39 @@ GETMATIDXVAR(lava, scrolly, float)
 GETMATIDXVAR(lava, fallscrollx, float)
 GETMATIDXVAR(lava, fallscrolly, float)
 
-#define VOLFOGVARS(type, name) \
-    VAR(IDF_MAP, name##enabled##type, 0, 1, 1); \
-    CVAR(IDF_MAP, name##colour##type, 0); \
-    CVAR(IDF_MAP, name##deepcolour##type, 0); \
-    CVAR(IDF_MAP, name##deepfade##type, 0); \
-    VAR(IDF_MAP, name##dist##type, 0, 50, 10000); \
-    VAR(IDF_MAP, name##deep##type, 0, 10000, 10000); \
-    VAR(IDF_MAP, name##texture##type, 0, 1, 2); \
-    CVAR(IDF_MAP, name##texcolour##type, 0x000000); \
-    FVAR(IDF_MAP, name##texblend##type, 0, 1, 1); \
-    FVAR(IDF_MAP, name##scrollx##type, FVAR_MIN, 1, FVAR_MAX); \
-    FVAR(IDF_MAP, name##scrolly##type, FVAR_MIN, 1, FVAR_MAX);
+#define VOLFOGVARS(name) \
+    MPVDECL(VAR, IDF_MAP, name##enabled, 0, 1, 1); \
+    MPVDECL(CVAR, IDF_MAP, name##colour, 0); \
+    MPVDECL(CVAR, IDF_MAP, name##deepcolour, 0); \
+    MPVDECL(CVAR, IDF_MAP, name##deepfade, 0); \
+    MPVDECL(VAR, IDF_MAP, name##dist, 0, 50, 10000); \
+    MPVDECL(VAR, IDF_MAP, name##deep, 0, 10000, 10000); \
+    MPVDECL(VAR, IDF_MAP, name##texture, 0, 1, 2); \
+    MPVDECL(CVAR, IDF_MAP, name##texcolour, 0x000000); \
+    MPVDECL(FVAR, IDF_MAP, name##texblend, 0, 1, 1); \
+    MPVDECL(FVAR, IDF_MAP, name##scrollx, FVAR_MIN, 1, FVAR_MAX); \
+    MPVDECL(FVAR, IDF_MAP, name##scrolly, FVAR_MIN, 1, FVAR_MAX);
 
-VOLFOGVARS(, volfog)
-VOLFOGVARS(, volfog2)
-VOLFOGVARS(, volfog3)
-VOLFOGVARS(, volfog4)
-VOLFOGVARS(alt, volfog)
-VOLFOGVARS(alt, volfog2)
-VOLFOGVARS(alt, volfog3)
-VOLFOGVARS(alt, volfog4)
+VOLFOGVARS(volfog)
+VOLFOGVARS(volfog2)
+VOLFOGVARS(volfog3)
+VOLFOGVARS(volfog4)
 
-#define GETVFIDXVAR(name, var, type) \
-    type get##name##var(int mat) \
+// a volfog colour left black takes the fog's
+#define GETVFIDXCOL(name, var, slot) \
+    GETMATIDXCOLBASE(name, var) \
+    bvec get##name##var(int mat) \
     { \
-        static bvec res; \
-        switch(mat&MATF_INDEX) \
-        { \
-            default: case 0: \
-                res = checkmapvariant(MPV_ALTERNATE) ? (name##var##alt.iszero() ? worldcols[WORLDCOL_F_FOG] : name##var##alt) : (name##var.iszero() ? worldcols[WORLDCOL_F_FOG] : name##var); \
-                break; \
-            case 1: \
-                res = checkmapvariant(MPV_ALTERNATE) ? (name##2##var##alt.iszero() ? worldcols[WORLDCOL_F_FOG] : name##2##var##alt) : (name##2##var.iszero() ? worldcols[WORLDCOL_F_FOG] : name##2##var); \
-                break; \
-            case 2: \
-                res = checkmapvariant(MPV_ALTERNATE) ? (name##3##var##alt.iszero() ? worldcols[WORLDCOL_F_FOG] : name##3##var##alt) : (name##3##var.iszero() ? worldcols[WORLDCOL_F_FOG] : name##3##var); \
-                break; \
-            case 3: \
-                res = checkmapvariant(MPV_ALTERNATE) ? (name##4##var##alt.iszero() ? worldcols[WORLDCOL_F_FOG] : name##4##var##alt) : (name##4##var.iszero() ? worldcols[WORLDCOL_F_FOG] : name##4##var); \
-                break; \
-        } \
-        res.mul(game::darkness(DARK_ENV)); \
-        return res; \
+        bvec col = getworldcol(slot + (mat&MATF_INDEX)); \
+        return col.iszero() ? getworldcol(WORLDCOL_S_FOG) : col; \
     }
 
 GETMATIDXVAR(volfog, enabled, int);
 
-GETVFIDXVAR(volfog, colour, const bvec &);
-GETVFIDXVAR(volfog, deepcolour, const bvec &);
-GETVFIDXVAR(volfog, deepfade, const bvec &);
-GETVFIDXVAR(volfog, texcolour, const bvec &);
+GETVFIDXCOL(volfog, colour, WORLDCOL_S_VOLFOG1)
+GETVFIDXCOL(volfog, deepcolour, WORLDCOL_S_VOLFOGDEEP1)
+GETVFIDXCOL(volfog, deepfade, WORLDCOL_S_VOLFOGDEEPFADE1)
+GETVFIDXCOL(volfog, texcolour, WORLDCOL_S_VOLFOGTEX1)
 
 GETMATIDXVAR(volfog, dist, int);
 GETMATIDXVAR(volfog, deep, int);

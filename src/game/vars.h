@@ -2,7 +2,7 @@ namespace server
 {
     extern void resetgamevars(bool all);
     extern void savegamevars();
-    extern void setuptriggers(bool update, int id = -1);
+    extern void changelayout();
 }
 
 GVAR(IDF_MAP, 0, numplayers, 0, 4, MAXCLIENTS); // 0 = determine from number of spawns
@@ -36,63 +36,47 @@ GFVAR(IDF_GAMEMOD, 0, gravityscale, 0, 1, FVAR_MAX);
 GFVAR(IDF_GAMEMOD, 0, gravitycrouch, 0, 1.25f, FVAR_MAX);
 GFVAR(IDF_GAMEMOD, 0, buoyancycrouch, 0, 0, FVAR_MAX);
 
-#define LIQUIDVARS(type, name) \
-    GFVAR(IDF_MAP, 0, name##buoyancy##type, FVAR_MIN, 50.f, FVAR_MAX); \
-    GFVAR(IDF_GAMEMOD, 0, name##buoyancyscale##type, 0, 1, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##falldist##type, 0, 12.f, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##fallspeed##type, FVAR_MIN, 250.f, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##fallpush##type, 0, 0.35f, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##speed##type, 0, 0.85f, 1); \
-    GFVAR(IDF_GAMEMOD, 0, name##speedscale##type, 0, 1, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##coast##type, FVAR_NONZERO, 10.f, 1000); \
-    GFVAR(IDF_GAMEMOD, 0, name##coastscale##type, FVAR_NONZERO, 1, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##boost##type, 0, 0.5f, 1); \
-    GFVAR(IDF_GAMEMOD, 0, name##boostscale##type, 0, 1, FVAR_MAX); \
-    GFVAR(IDF_MAP, 0, name##submerge##type, 0, 0.75f, 1); \
-    GFVAR(IDF_GAMEMOD, 0, name##submergescale##type, 0, 1, FVAR_MAX);
+#define LIQUIDVARS(name) \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##buoyancy, FVAR_MIN, 50.f, FVAR_MAX); \
+    GFVAR(IDF_GAMEMOD, 0, name##buoyancyscale, 0, 1, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##falldist, 0, 12.f, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##fallspeed, FVAR_MIN, 250.f, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##fallpush, 0, 0.35f, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##speed, 0, 0.85f, 1); \
+    GFVAR(IDF_GAMEMOD, 0, name##speedscale, 0, 1, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##coast, FVAR_NONZERO, 10.f, 1000); \
+    GFVAR(IDF_GAMEMOD, 0, name##coastscale, FVAR_NONZERO, 1, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##boost, 0, 0.5f, 1); \
+    GFVAR(IDF_GAMEMOD, 0, name##boostscale, 0, 1, FVAR_MAX); \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##submerge, 0, 0.75f, 1); \
+    GFVAR(IDF_GAMEMOD, 0, name##submergescale, 0, 1, FVAR_MAX);
 
-LIQUIDVARS(, water)
-LIQUIDVARS(, water2)
-LIQUIDVARS(, water3)
-LIQUIDVARS(, water4)
-LIQUIDVARS(alt, water)
-LIQUIDVARS(alt, water2)
-LIQUIDVARS(alt, water3)
-LIQUIDVARS(alt, water4)
-LIQUIDVARS(, lava)
-LIQUIDVARS(, lava2)
-LIQUIDVARS(, lava3)
-LIQUIDVARS(, lava4)
-LIQUIDVARS(alt, lava)
-LIQUIDVARS(alt, lava2)
-LIQUIDVARS(alt, lava3)
-LIQUIDVARS(alt, lava4)
+LIQUIDVARS(water)
+LIQUIDVARS(water2)
+LIQUIDVARS(water3)
+LIQUIDVARS(water4)
+LIQUIDVARS(lava)
+LIQUIDVARS(lava2)
+LIQUIDVARS(lava3)
+LIQUIDVARS(lava4)
 
-#define WATERVARS(type, name) \
-    GFVAR(IDF_MAP, 0, name##extinguish##type, 0, 0.25f, 1); \
-    GFVAR(IDF_GAMEMOD, 0, name##extinguishscale##type, 0, 1, FVAR_MAX);
+#define WATERVARS(name) \
+    MPVGDECL(GFVAR, IDF_MAP, 0, name##extinguish, 0, 0.25f, 1); \
+    GFVAR(IDF_GAMEMOD, 0, name##extinguishscale, 0, 1, FVAR_MAX);
 
-WATERVARS(, water)
-WATERVARS(, water2)
-WATERVARS(, water3)
-WATERVARS(, water4)
-WATERVARS(alt, water)
-WATERVARS(alt, water2)
-WATERVARS(alt, water3)
-WATERVARS(alt, water4)
+WATERVARS(water)
+WATERVARS(water2)
+WATERVARS(water3)
+WATERVARS(water4)
 
-#define LAVAVARS(type, name) \
-    GVAR(IDF_MAP, 0, name##burntime##type, 0, 5500, VAR_MAX); \
-    GVAR(IDF_MAP, 0, name##burndelay##type, 1, 1000, VAR_MAX);
+#define LAVAVARS(name) \
+    MPVGDECL(GVAR, IDF_MAP, 0, name##burntime, 0, 5500, VAR_MAX); \
+    MPVGDECL(GVAR, IDF_MAP, 0, name##burndelay, 1, 1000, VAR_MAX);
 
-LAVAVARS(, lava)
-LAVAVARS(, lava2)
-LAVAVARS(, lava3)
-LAVAVARS(, lava4)
-LAVAVARS(alt, lava)
-LAVAVARS(alt, lava2)
-LAVAVARS(alt, lava3)
-LAVAVARS(alt, lava4)
+LAVAVARS(lava)
+LAVAVARS(lava2)
+LAVAVARS(lava3)
+LAVAVARS(lava4)
 
 GFVAR(IDF_MAP, 0, floorcoast, FVAR_NONZERO, 5.f, 1000);
 GFVAR(IDF_GAMEMOD, 0, floorcoastscale, FVAR_NONZERO, 1, FVAR_MAX);
@@ -102,7 +86,7 @@ GFVAR(IDF_MAP, 0, slidecoast, FVAR_NONZERO, 50.f, 1000);
 GFVAR(IDF_GAMEMOD, 0, slidecoastscale, FVAR_NONZERO, 1, FVAR_MAX);
 
 GVARF(IDF_GAMEMOD, 0, forcemapvariant, 0, 0, MPV_MAX-1, if(sv_forcemapvariant) server::changemapvariant(sv_forcemapvariant), if(forcemapvariant) changemapvariant(forcemapvariant));
-GVARF(IDF_GAMEMOD, 0, forcetriggerid, -1, -1, TRIGGERIDS, server::setuptriggers(true, sv_forcetriggerid), );
+GVARF(IDF_GAMEMOD, 0, forcetriggerid, -1, -1, TRIGGERIDS, server::changelayout(), );
 
 GVAR(0, PRIV_ADMINISTRATOR, serverclients, 1, 16, MAXCLIENTS);
 GVAR(0, PRIV_ADMINISTRATOR, serverspectators, -1, 0, MAXCLIENTS); // -1 = copy serverclients, 0+ = spectator slots
@@ -110,6 +94,7 @@ GVARF(0, PRIV_ADMINISTRATOR, serverdupclients, 0, 0, MAXCLIENTS, limitdupclients
 GVAR(0, PRIV_ADMINISTRATOR, serveropen, 0, 3, 3);
 GSVAR(0, PRIV_ADMINISTRATOR, serverdesc, "");
 GSVAR(0, PRIV_ADMINISTRATOR, servermotd, "");
+GSVAR(0, PRIV_ADMINISTRATOR, serverurl, ""); // a web address for the server, such as its community's site, shown in server browsers; http:// or https:// only
 
 GVAR(0, PRIV_ADMINISTRATOR, autoadmin, 0, 0, 1);
 GVAR(0, PRIV_MODERATOR, varslock, 0, PRIV_MODERATOR, PRIV_MAX);
@@ -125,7 +110,7 @@ GVAR(0, PRIV_ADMINISTRATOR, excepttimeout, 0, 3600000, VAR_MAX); // temporary ex
 
 GVAR(0, PRIV_ADMINISTRATOR, connectlock, 0, PRIV_NONE, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, messagelock, 0, PRIV_NONE, PRIV_MAX);
-GVAR(0, PRIV_ADMINISTRATOR, messagelength, 32, 128, BIGSTRLEN-1);
+GVAR(0, PRIV_ADMINISTRATOR, messagelength, 32, 256, BIGSTRLEN-1);
 GSVAR(0, PRIV_ADMINISTRATOR, censorwords, "");
 
 GVAR(0, PRIV_ADMINISTRATOR, setinfolock, 0, PRIV_NONE, PRIV_MAX);
@@ -147,16 +132,21 @@ GVAR(0, PRIV_ADMINISTRATOR, banlock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, mutelock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, limitlock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, exceptlock, 0, PRIV_MODERATOR, PRIV_MAX);
+GVAR(0, PRIV_ADMINISTRATOR, protectlock, 0, PRIV_ADMINISTRATOR, PRIV_MAX); // require this to kick, ban, mute or limit a player an except protects
 GVAR(0, PRIV_ADMINISTRATOR, vetolock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, editlock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, spawnlock, 0, PRIV_MODERATOR, PRIV_MAX); // if locked, require this to spawn
 GVAR(0, PRIV_ADMINISTRATOR, spawneditlock, 0, PRIV_MODERATOR, PRIV_MAX); // if locked in editmode, require this to spawn
 GVAR(0, PRIV_ADMINISTRATOR, masterlock, 0, PRIV_MODERATOR, PRIV_MAX);
+GVAR(0, PRIV_ADMINISTRATOR, serveropenlock, 0, PRIV_ADMINISTRATOR, PRIV_MAX); // require this to set a mastermode serveropen doesn't allow
 GVAR(0, PRIV_ADMINISTRATOR, crclock, 0, PRIV_MAX, PRIV_MAX);
-GVAR(0, PRIV_ADMINISTRATOR, iphostlock, 0, 0, PRIV_MAX); // require this level to see ip/hosts
+GVAR(0, PRIV_ADMINISTRATOR, iphostlock, 0, PRIV_MODERATOR, PRIV_MAX); // require this level to see ip/hosts
 
 GVAR(0, PRIV_ADMINISTRATOR, overflowlock, 0, PRIV_MODERATOR, PRIV_MAX); // normal message queue override
-GVAR(0, PRIV_ADMINISTRATOR, overflowsize, 0, 255, VAR_MAX); // kick if queued messages >= this
+GVAR(0, PRIV_ADMINISTRATOR, overflowsize, 0, 255, VAR_MAX); // kick if queued messages in one world update >= this, less any allowance saved up
+GVAR(0, PRIV_ADMINISTRATOR, overflowburst, 0, 1000, VAR_MAX); // milliseconds of world updates a quiet client can save up allowance for, 0 = none
+GVAR(0, PRIV_ADMINISTRATOR, editcost, 0, 262144, VAR_MAX); // kick if a client's map edits cost more than this a second, less any saved up, 0 = unlimited: a cube costs 1 (see editselcost)
+GVAR(0, PRIV_ADMINISTRATOR, editburst, 1000, 5000, VAR_MAX); // milliseconds of editcost a client can save up, so an edit after a quiet spell or a stall is not kicked
 GVAR(0, PRIV_ADMINISTRATOR, eventfuture, 0, 5000, VAR_MAX); // drop timed events scheduled more than this many ms ahead, 0 = off
 GVAR(0, PRIV_ADMINISTRATOR, eventlimit, 0, 16384, VAR_MAX); // drop events when a client has this many queued, counting each hit and shot they carry, 0 = unlimited
 
@@ -164,6 +154,8 @@ GVAR(0, PRIV_ADMINISTRATOR, floodlock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, floodmute, 0, 3, VAR_MAX); // automatically mute player when warned this many times
 GVAR(0, PRIV_ADMINISTRATOR, floodtime, 250, 10000, VAR_MAX); // time span to check for floody messages
 GVAR(0, PRIV_ADMINISTRATOR, floodlines, 1, 5, VAR_MAX); // number of lines in aforementioned span before too many
+GVAR(0, PRIV_ADMINISTRATOR, floodwarntime, 0, 1000, VAR_MAX); // warn a flooding player at most this often
+GVAR(0, PRIV_ADMINISTRATOR, floodwarnreset, 0, 3600000, VAR_MAX); // web chat forgets an address's flood warnings after this long without another
 
 GVAR(0, PRIV_ADMINISTRATOR, teamkilllock, 0, PRIV_MODERATOR, PRIV_MAX);
 GVAR(0, PRIV_ADMINISTRATOR, teamkillwarn, 1, 3, VAR_MAX); // automatically warn player every this many team kills
@@ -243,9 +235,11 @@ GVAR(0, PRIV_MODERATOR, mediummapmax, 0, 12, VAR_MAX); // maximum number of play
 
 GVAR(0, PRIV_MODERATOR, waitforplayers, 0, 2, 2); // wait for players: 0 = off, 1 = to load the map, 2 = to exit spectator
 GVAR(0, PRIV_MODERATOR, waitforplayertime, 0, 5000, VAR_MAX); // wait at most this long for players to meet waitforplayers criteria
-GVAR(0, PRIV_MODERATOR, waitforplayerload, 0, 15000, VAR_MAX); // wait this long for players to load the map to schedule map requests
-GVAR(0, PRIV_MODERATOR, waitforplayermaps, 0, 30000, VAR_MAX); // wait this long for sendmap and getmap requests
+GVAR(0, PRIV_MODERATOR, waitforplayerload, 0, 15000, VAR_MAX); // wait this long for players to load the map to schedule map requests, or in edit mode before a joining player uses their own copy
+GVAR(0, PRIV_MODERATOR, waitforplayermaps, 0, 30000, VAR_MAX); // wait this long for sendmap and getmap requests, and for a player sending the map in edit mode
 GVAR(0, PRIV_MODERATOR, waitforplayerinfo, 0, 15000, VAR_MAX); // wait at least this long for players to send info
+GVAR(0, PRIV_ADMINISTRATOR, mapsnapshotlimit, 1, 64, 1024); // largest map, in megabytes, sent to a player joining an editing game
+GVAR(0, PRIV_ADMINISTRATOR, mapreplaylimit, 1, 4096, 16384); // most kilobytes of messages kept for a player while their map is sent; they go out as one packet, which ENet caps at 32MB
 
 GICOMMAND(0, 0, resetvars, "i", (int *n), server::resetgamevars(*n!=0); result("success"), );
 GICOMMAND(0, PRIV_ADMINISTRATOR, savevars, "", (), server::savegamevars(); result("success"), );
@@ -264,6 +258,10 @@ GVAR(IDF_GAMEMOD, 0, instaprotect, 0, 3000, VAR_MAX); // .. in instagib matches
 GVAR(IDF_GAMEMOD, 0, protectbreakshoot, 0, 1, 1); // 0 = off, 1 = protection is broken when player starts firing
 GVAR(IDF_GAMEMOD, 0, protectbreakcook, 0, 1, 1); // 0 = off, 1 = protection is broken when player starts cooking
 GVAR(IDF_GAMEMOD, 0, protectbreakaffinity, 0, 1, 1); // 0 = off, 1 = protection is broken when player takes an affinity
+
+GVAR(IDF_GAMEMOD, 0, emoteallow, 0, 1, 1); // allow players to perform emotes
+GVAR(IDF_GAMEMOD, 0, emotedelay, 0, 1500, VAR_MAX); // least time between a player starting emotes
+GVAR(IDF_GAMEMOD, 0, emoteblendtime, 1, 200, VAR_MAX); // blend into and out of an emote over this long, a shot that cancels one waits for it
 
 GVAR(IDF_GAMEMOD, 0, radarhardaffinity, 0, 1, 1); // 0 = do not allow showing affinities with hard mutator, 1 = allow it
 GVAR(IDF_GAMEMOD, 0, radardisabled, 0, 0, 1); // forces the radar to be off
@@ -387,9 +385,10 @@ GFVAR(IDF_GAMEMOD, 0, capturerepulsion, 0, 36, FVAR_MAX);
 GFVAR(IDF_GAMEMOD, 0, capturerepelspeed, 0, 50, FVAR_MAX);
 GVAR(IDF_GAMEMOD, 0, capturerepeldelay, 0, 100, VAR_MAX);
 GFVAR(IDF_GAMEMOD, 0, capturethreshold, 0, 0, FVAR_MAX); // if someone 'warps' more than this distance, auto-drop
-GVAR(IDF_GAMEMOD, 0, capturebuffing, 0, 15, 63); // buffed; 0 = off, &1 = when defending, &2 = when defending dropped, &4 = when secured, &8 = when defending secured, &16 = when secured enemy, &32 = when defending secured enemy, &64 = when defending own base
+GVAR(IDF_GAMEMOD, 0, capturebuffing, 0, 15, 127); // buffed; 0 = off, &1 = when defending, &2 = when defending dropped, &4 = when secured, &8 = when defending secured, &16 = when secured enemy, &32 = when defending secured enemy, &64 = when defending own base
 GVAR(IDF_GAMEMOD, 0, capturebuffdelay, 0, 3000, VAR_MAX); // buffed for this long after leaving
-GFVAR(IDF_GAMEMOD, 0, capturebuffarea, 0, 160, FVAR_MAX); // radius in which buffing occurs
+GFVAR(IDF_GAMEMOD, 0, capturearea, 1, 24, FVAR_MAX); // how near the feet must be to a flag to take, return or capture it
+GFVAR(IDF_GAMEMOD, 0, capturebuffarea, 0, 72, FVAR_MAX); // radius in which buffing occurs
 GFVAR(IDF_GAMEMOD, 0, capturebuffdamage, 1, 1.25f, FVAR_MAX); // multiply outgoing damage by this much when buffed
 GFVAR(IDF_GAMEMOD, 0, capturebuffshield, 1, 1.25f, FVAR_MAX); // divide incoming damage by this much when buffed
 GVAR(IDF_GAMEMOD, 0, captureregenbuff, 0, 1, 1); // 0 = off, 1 = modify regeneration when buffed
@@ -415,7 +414,8 @@ GVAR(IDF_GAMEMOD, 0, defendflags, 0, 3, 3); // 0 = init all (neutral), 1 = init 
 GVAR(IDF_GAMEMOD, 0, defendbuffing, 0, 1, 7); // buffed; 0 = off, &1 = when guarding, &2 = when securing, &4 = even when enemies are present
 GFVAR(IDF_GAMEMOD, 0, defendbuffoccupy, 0, 0.5f, 1); // for defendbuffing&4, must be occupied this much before passing
 GVAR(IDF_GAMEMOD, 0, defendbuffdelay, 0, 1000, VAR_MAX); // buffed for this long after leaving
-GFVAR(IDF_GAMEMOD, 0, defendbuffarea, 0, 160, FVAR_MAX); // radius in which buffing occurs
+GFVAR(IDF_GAMEMOD, 0, defendarea, 1, 32, FVAR_MAX); // how near the feet must be to a point, across and up or down, to secure it
+GFVAR(IDF_GAMEMOD, 0, defendbuffarea, 0, 72, FVAR_MAX); // radius in which buffing occurs
 GFVAR(IDF_GAMEMOD, 0, defendbuffdamage, 1, 1.25f, FVAR_MAX); // multiply outgoing damage by this much when buffed
 GFVAR(IDF_GAMEMOD, 0, defendbuffshield, 1, 1.25f, FVAR_MAX); // divide incoming damage by this much when buffed
 GVAR(IDF_GAMEMOD, 0, defendregenbuff, 0, 1, 1); // 0 = off, 1 = modify regeneration when buffed
@@ -457,7 +457,8 @@ GFVAR(IDF_GAMEMOD, 0, bomberbuoyancy, FVAR_MIN, 400, FVAR_MAX);
 GFVAR(IDF_GAMEMOD, 0, bomberthreshold, 0, 0, FVAR_MAX); // if someone 'warps' more than this distance, auto-drop
 GVAR(IDF_GAMEMOD, 0, bomberbuffing, 0, 1, 7); // buffed; 0 = off, &1 = when guarding, &2 = when securing, &4 = when secured as defender in attack
 GVAR(IDF_GAMEMOD, 0, bomberbuffdelay, 0, 3000, VAR_MAX); // buffed for this long after leaving
-GFVAR(IDF_GAMEMOD, 0, bomberbuffarea, FVAR_NONZERO, 160, FVAR_MAX); // radius in which buffing occurs
+GFVAR(IDF_GAMEMOD, 0, bomberarea, 1, 24, FVAR_MAX); // how near the feet must be to the bomb to take it, or to a goal to score
+GFVAR(IDF_GAMEMOD, 0, bomberbuffarea, FVAR_NONZERO, 72, FVAR_MAX); // radius in which buffing occurs
 GFVAR(IDF_GAMEMOD, 0, bomberbuffdamage, 1, 1.25f, FVAR_MAX); // multiply outgoing damage by this much when buffed
 GFVAR(IDF_GAMEMOD, 0, bomberbuffshield, 1, 1.25f, FVAR_MAX); // divide incoming damage by this much when buffed
 GVAR(IDF_GAMEMOD, 0, bomberregenbuff, 0, 1, 1); // 0 = off, 1 = modify regeneration when buffed
@@ -470,21 +471,31 @@ GFVAR(IDF_GAMEMOD, 0, bombercarryweight, FVAR_MIN, 5, FVAR_MAX);
 GFVAR(IDF_GAMEMOD, 0, bombercarrybuoyancy, FVAR_MIN, 5, FVAR_MAX);
 
 GFVAR(0, PRIV_MODERATOR, aihostnum, 0, 50, FVAR_MAX); // Multiply number of bots hosted by this much for the bot hosting decision.
-GFVAR(0, PRIV_MODERATOR, aihostping, 0, 1, FVAR_MAX); // Multiply host ping by this much for the bot hosting decision.
-GFVAR(0, PRIV_MODERATOR, aihostshift, 0, 75, FVAR_MAX); // Require this much difference before shifting bot hosts.
+GFVAR(0, PRIV_MODERATOR, aihostping, 0, 1, FVAR_MAX); // Multiply host latency, as the server measures it over the last few AI refreshes, by this much for the bot hosting decision.
+GFVAR(0, PRIV_MODERATOR, aihostshift, 0, 75, FVAR_MAX); // Require this much difference before shifting bot hosts, never less than aihostnum in effect.
+GVAR(0, PRIV_MODERATOR, aihostlivewait, 0, 30000, VAR_MAX); // Bots change host only while dead or waiting, unless the hosts have been uneven this long; 0 = never move a live bot.
 GVAR(0, PRIV_MODERATOR, airefreshdelay, 0, 1000, VAR_MAX);
 GVAR(0, PRIV_MODERATOR, aiweightdrag, 0, 5000, VAR_MAX);
 GFVAR(0, PRIV_MODERATOR, aiweightpull, 0, 1, FVAR_MAX);
+GVAR(IDF_GAMEMOD, 0, aiweaprangedodge, 0, 500, VAR_MAX); // milliseconds a target takes to see a shot coming and start getting out of its way, limiting how far bots fire slow shots
+GFVAR(IDF_GAMEMOD, 0, aiweaprangespread, FVAR_NONZERO, 2, FVAR_MAX); // bodies wide a weapon's spread may grow to before bots are out of its range, at which only about one shot in four lands
+GFVAR(IDF_GAMEMOD, 0, aifleeradius, 0, 32, FVAR_MAX); // live explosives with a smaller blast than this are not worth bots running from
+GVAR(IDF_GAMEMOD, 0, aitimeout, 1000, 1000, VAR_MAX); // how long a stuck bot waits before each harder step to get unstuck, each step this much longer than the last
 GVAR(IDF_GAMEMOD, 0, aihunttime, 0, 5000, VAR_MAX); // how long bots chase or escort in objective modes before re-evaluating
+GFVAR(IDF_GAMEMOD, 0, aigoalweapon, 0, 0.25f, FVAR_MAX); // how far away bots without a loadout weapon with ammo treat one they want, against its distance
+GFVAR(IDF_GAMEMOD, 0, aigoalrestock, 0, 1.5f, FVAR_MAX); // how far away armed bots treat a loadout weapon they want back, against its distance
+GFVAR(IDF_GAMEMOD, 0, aigoaltrident, 0, 0.75f, FVAR_MAX); // multiplies how far away bots treat the trident they threw, against other weapons they want
+GFVAR(IDF_GAMEMOD, 0, aigoalitem, 0, 4, FVAR_MAX); // how far away bots treat a weapon outside their loadout, against its distance
+GFVAR(IDF_GAMEMOD, 0, aigoalobjective, 0, 1, FVAR_MAX); // how far away bots treat an objective, against its distance
+GFVAR(IDF_GAMEMOD, 0, aigoalheal, 0, 0.1f, FVAR_MAX); // multiplies aigoalobjective for hurt bots guarding where they regenerate
+GFVAR(IDF_GAMEMOD, 0, aigoalassist, 0, 2, FVAR_MAX); // how far away bots treat a team mate to escort, against their distance
 
 GVAR(IDF_GAMEMOD, 0, botbalance, -1, -1, VAR_MAX); // -1 = always use numplayers, 0 = don't balance, 1 or more = fill only with this many
 GFVAR(IDF_GAMEMOD, 0, botbalancescale, FVAR_NONZERO, 1, FVAR_MAX); // use balance*this
 GVAR(IDF_GAMEMOD, 0, botbalanceduel, -1, 2, VAR_MAX); // -1 = always use numplayers, 0 = don't balance, 1 or more = fill only with this many
 GVAR(IDF_GAMEMOD, 0, botbalancesurvivor, -1, 2, VAR_MAX); // -1 = always use numplayers, 0 = don't balance, 1 or more = fill only with this many
-GVAR(IDF_GAMEMOD, 0, botskillmin, 1, 65, 101);
-GVAR(IDF_GAMEMOD, 0, botskillmax, 1, 90, 101);
-GFVAR(IDF_GAMEMOD, 0, botskillfrags, -100, -0.1f, 100);
-GFVAR(IDF_GAMEMOD, 0, botskilldeaths, -100, 0.1f, 100);
+GVAR(IDF_GAMEMOD, 0, botskillmin, 1, 55, 101);
+GVAR(IDF_GAMEMOD, 0, botskillmax, 1, 75, 101);
 GVAR(IDF_GAMEMOD, 0, botlimit, 0, 32, MAXAI);
 GVAR(IDF_GAMEMOD, 0, botoffset, VAR_MIN, 0, VAR_MAX);
 GSVAR(0, PRIV_MODERATOR, botmalenames, "");
@@ -493,15 +504,14 @@ GSVAR(0, PRIV_MODERATOR, botmalevanities, "");
 GSVAR(0, PRIV_MODERATOR, botfemalevanities, "");
 GSVAR(0, PRIV_MODERATOR, botmalemixers, "");
 GSVAR(0, PRIV_MODERATOR, botfemalemixers, "");
-GVAR(IDF_GAMEMOD, 0, botcolourseed, 0, 15, 15); // random bot things will be determined by colour as seed, bitwise: 0 = off, 1 = skill, 2 = name, 4 = model, 8 = loadout
+GVAR(IDF_GAMEMOD, 0, botcolourseed, 0, 31, 31); // random bot things will be determined by colour as seed, bitwise: 0 = off, 1 = skill, 2 = name, 4 = model, 8 = loadout, 16 = personality
 GVAR(IDF_GAMEMOD, 0, botrandomcase, 0, 2, VAR_MAX); // bots will randomise the first letter of their name if rnd(botrandomcase) > 0
 GVAR(0, PRIV_ADMINISTRATOR, botoverridelock, PRIV_NONE, PRIV_NONE, PRIV_MAX);
+GVAR(0, PRIV_ADMINISTRATOR, botoverrideffalock, PRIV_NONE, PRIV_MODERATOR, PRIV_MAX);
 
 GFVAR(IDF_GAMEMOD, 0, coopbalance, FVAR_NONZERO, 1.5f, FVAR_MAX);
-GVAR(IDF_GAMEMOD, 0, coopskillmin, 1, 80, 101);
-GVAR(IDF_GAMEMOD, 0, coopskillmax, 1, 90, 101);
-GFVAR(IDF_GAMEMOD, 0, coopskillfrags, -100, 0, 100);
-GFVAR(IDF_GAMEMOD, 0, coopskilldeaths, -100, 1, 100);
+GVAR(IDF_GAMEMOD, 0, coopskillmin, 1, 55, 101);
+GVAR(IDF_GAMEMOD, 0, coopskillmax, 1, 75, 101);
 
 GVAR(IDF_GAMEMOD, 0, enemybalance, 1, 1, 3);
 GVAR(IDF_GAMEMOD, 0, enemyskillmin, 1, 55, 101);
@@ -606,7 +616,7 @@ GFVAR(IDF_GAMEMOD, 0, impulseboostpitchmin, -89.9f, -89.9f, 89.9f); // boost pit
 GFVAR(IDF_GAMEMOD, 0, impulseboostpitchmax, -89.9f, 89.9f, 89.9f); // boost pitch maximum
 GFVAR(IDF_GAMEMOD, 0, impulseboostup, 0.0f, 3.0f, FVAR_MAX); // jump upward modifier
 GFVAR(IDF_GAMEMOD, 0, impulseboostupredir, 0.0f, 1.0f, FVAR_MAX); // how much of the old velocity is redirected into the new one
-GFVAR(IDF_GAMEMOD, 0, impulsedash, 0.0f, 1.4f, FVAR_MAX); // dash modifier
+GFVAR(IDF_GAMEMOD, 0, impulsedash, 0.0f, 1.3f, FVAR_MAX); // dash modifier
 GFVAR(IDF_GAMEMOD, 0, impulsedashback, 0.0f, 1.0f, FVAR_MAX); // dash modifier
 GFVAR(IDF_GAMEMOD, 0, impulsedashredir, 0.0f, 1.0f, FVAR_MAX); // how much of the old velocity is redirected into the new one
 GFVAR(IDF_GAMEMOD, 0, impulsepound, 0.0f, 2.5f, FVAR_MAX); // pound modifier
@@ -616,7 +626,7 @@ GFVAR(IDF_GAMEMOD, 0, impulselaunchredir, 0.0f, 1.0f, FVAR_MAX); // how much of 
 GFVAR(IDF_GAMEMOD, 0, impulselaunchpitchmin, -89.9f, 22.5f, 89.9f); // launch pitch minimum
 GFVAR(IDF_GAMEMOD, 0, impulselaunchpitchmax, -89.9f, 89.9f, 89.9f); // launch pitch maximum
 GFVAR(IDF_GAMEMOD, 0, impulselaunchextra, 0.0f, 0.5f, FVAR_MAX); // launch extra modifier
-GFVAR(IDF_GAMEMOD, 0, impulseslide, 0.0f, 1.1f, FVAR_MAX); // slide modifier
+GFVAR(IDF_GAMEMOD, 0, impulseslide, 0.0f, 1.3f, FVAR_MAX); // slide modifier
 GFVAR(IDF_GAMEMOD, 0, impulseslideredir, 0.0f, 1.0f, FVAR_MAX); // how much of the old velocity is redirected into the new one
 GFVAR(IDF_GAMEMOD, 0, impulsemelee, 0.0f, 1.3f, FVAR_MAX); // melee modifier
 GFVAR(IDF_GAMEMOD, 0, impulsemeleeredir, 0.0f, 1.0f, FVAR_MAX); // how much of the old velocity is redirected into the new one
@@ -665,7 +675,7 @@ GFVAR(IDF_GAMEMOD, 0, impulsegrabgravity, 0.0f, 0.5f, FVAR_MAX); // gravity duri
 GFVAR(IDF_GAMEMOD, 0, impulsewallrungravity, 0.0f, 0.5f, FVAR_MAX); // gravity during wallrun moves
 GFVAR(IDF_GAMEMOD, 0, impulseclimbgravity, 0.0f, 0.5f, FVAR_MAX); // gravity during climb moves
 GFVAR(IDF_GAMEMOD, 0, impulsevaultgravity, 0.0f, 0.5f, FVAR_MAX); // gravity during vault moves
-GFVAR(IDF_GAMEMOD, 0, impulsepoundgravity, 0.0f, 2.0f, FVAR_MAX); // gravity during pounds
+GFVAR(IDF_GAMEMOD, 0, impulsepoundgravity, 0.0f, 3.0f, FVAR_MAX); // gravity during pounds
 
 GVAR(IDF_GAMEMOD, 0, impulsecount, 0, 6, VAR_MAX); // number of impulse actions per air transit
 GVAR(IDF_GAMEMOD, 0, impulsecounttypes, 0, IM_T_COUNT, IM_T_ACTION); // what actions get counted
@@ -735,6 +745,30 @@ GVAR(IDF_GAMEMOD, 0, impulsewallrundelay, 0, 250, VAR_MAX); // minimum time afte
 GVAR(IDF_GAMEMOD, 0, impulsevaultdelay, 0, 250, VAR_MAX); // minimum time after vault moves
 GVAR(IDF_GAMEMOD, 0, impulsepounddelay, 0, 250, VAR_MAX); // minimum time after pounds
 
+GVAR(IDF_GAMEMOD, 0, impulsejumpwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before jumps can start again
+GVAR(IDF_GAMEMOD, 0, impulseboostwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before boosts can start again
+GVAR(IDF_GAMEMOD, 0, impulsedashwait, 0, 750, VAR_MAX); // time after the moves in the wait mask finish before dashes can start again
+GVAR(IDF_GAMEMOD, 0, impulseslidewait, 0, 750, VAR_MAX); // time after the moves in the wait mask finish before slides can start again
+GVAR(IDF_GAMEMOD, 0, impulselaunchwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before launches can start again
+GVAR(IDF_GAMEMOD, 0, impulsemeleewait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before melee can start again
+GVAR(IDF_GAMEMOD, 0, impulsekickwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before kicks can start again
+GVAR(IDF_GAMEMOD, 0, impulsegrabwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before grabs can start again
+GVAR(IDF_GAMEMOD, 0, impulsewallrunwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before wallrun moves can start again
+GVAR(IDF_GAMEMOD, 0, impulsevaultwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before vault moves can start again
+GVAR(IDF_GAMEMOD, 0, impulsepoundwait, 0, 0, VAR_MAX); // time after the moves in the wait mask finish before pounds can start again
+
+GVAR(IDF_GAMEMOD, 0, impulsejumpwaitmask, 0, 1<<IM_T_JUMP, IM_T_ACTION); // moves whose finish starts the wait before jumps
+GVAR(IDF_GAMEMOD, 0, impulseboostwaitmask, 0, 1<<IM_T_BOOST, IM_T_ACTION); // moves whose finish starts the wait before boosts
+GVAR(IDF_GAMEMOD, 0, impulsedashwaitmask, 0, 1<<IM_T_DASH, IM_T_ACTION); // moves whose finish starts the wait before dashes
+GVAR(IDF_GAMEMOD, 0, impulseslidewaitmask, 0, 1<<IM_T_SLIDE, IM_T_ACTION); // moves whose finish starts the wait before slides
+GVAR(IDF_GAMEMOD, 0, impulselaunchwaitmask, 0, 1<<IM_T_LAUNCH, IM_T_ACTION); // moves whose finish starts the wait before launches
+GVAR(IDF_GAMEMOD, 0, impulsemeleewaitmask, 0, 1<<IM_T_MELEE, IM_T_ACTION); // moves whose finish starts the wait before melee
+GVAR(IDF_GAMEMOD, 0, impulsekickwaitmask, 0, 1<<IM_T_KICK, IM_T_ACTION); // moves whose finish starts the wait before kicks
+GVAR(IDF_GAMEMOD, 0, impulsegrabwaitmask, 0, 1<<IM_T_GRAB, IM_T_ACTION); // moves whose finish starts the wait before grabs
+GVAR(IDF_GAMEMOD, 0, impulsewallrunwaitmask, 0, 1<<IM_T_WALLRUN, IM_T_ACTION); // moves whose finish starts the wait before wallrun moves
+GVAR(IDF_GAMEMOD, 0, impulsevaultwaitmask, 0, 1<<IM_T_VAULT, IM_T_ACTION); // moves whose finish starts the wait before vault moves
+GVAR(IDF_GAMEMOD, 0, impulsepoundwaitmask, 0, 1<<IM_T_POUND, IM_T_ACTION); // moves whose finish starts the wait before pounds
+
 GVAR(IDF_GAMEMOD, 0, impulsesliplen, 0, 125, VAR_MAX); // time before floor friction kicks back in
 GVAR(IDF_GAMEMOD, 0, impulseslideinair, 0, 250, VAR_MAX); // minimum time in air for slide
 
@@ -756,12 +790,12 @@ GVAR(IDF_GAMEMOD, 0, impulsevaulttolerate, 0, 2, 2); // tolerate vaults for jump
 GVAR(IDF_GAMEMOD, 0, impulsecostmeter, 0, 30000, VAR_MAX); // impulse cost meter
 GVAR(IDF_GAMEMOD, 0, impulsecostcount, 0, 250, VAR_MAX); // cost of count regeneration
 
-GVAR(IDF_GAMEMOD, 0, impulsecostjump, 0, 250, VAR_MAX); // cost of jump move
+GVAR(IDF_GAMEMOD, 0, impulsecostjump, 0, 0, VAR_MAX); // cost of jump move
 GVAR(IDF_GAMEMOD, 0, impulsecostboost, 0, 750, VAR_MAX); // cost of boost move
 GVAR(IDF_GAMEMOD, 0, impulsecostwallrun, 0, 1000, VAR_MAX); // cost of wallrun move
-GVAR(IDF_GAMEMOD, 0, impulsecostdash, 0, 1500, VAR_MAX); // cost of dash move
+GVAR(IDF_GAMEMOD, 0, impulsecostdash, 0, 2000, VAR_MAX); // cost of dash move
 GVAR(IDF_GAMEMOD, 0, impulsecostvault, 0, 500, VAR_MAX); // cost of vault move
-GVAR(IDF_GAMEMOD, 0, impulsecostslide, 0, 1000, VAR_MAX); // cost of slide move
+GVAR(IDF_GAMEMOD, 0, impulsecostslide, 0, 2000, VAR_MAX); // cost of slide move
 GVAR(IDF_GAMEMOD, 0, impulsecostlaunch, 0, 1000, VAR_MAX); // cost of launch move
 GVAR(IDF_GAMEMOD, 0, impulsecostpound, 0, 1000, VAR_MAX); // cost of pound move
 GVAR(IDF_GAMEMOD, 0, impulsecostkick, 0, 750, VAR_MAX); // cost of kick move
@@ -772,12 +806,12 @@ GVAR(IDF_GAMEMOD, 0, impulsecostgrabplayer, 0, 250, VAR_MAX); // cost of of grab
 GVAR(IDF_GAMEMOD, 0, impulsecostrelax, 0, IM_T_RELAX, IM_T_ACTION); // whether the cost of an impulse move is unimportant
 GVAR(IDF_GAMEMOD, 0, impulsecostscale, 0, 0, 1); // whether the cost scales depending on the amount the impulse scales
 
-GVAR(IDF_GAMEMOD, 0, impulseregendelay, 0, 250, VAR_MAX); // delay before impulse regens
+GVAR(IDF_GAMEMOD, 0, impulseregendelay, 0, 500, VAR_MAX); // delay before impulse regens
 
-GFVAR(IDF_GAMEMOD, 0, impulsecrouchregenmeter, 0, 3.0f, FVAR_MAX); // impulse regen crouch modifier
+GFVAR(IDF_GAMEMOD, 0, impulsecrouchregenmeter, 0, 2.0f, FVAR_MAX); // impulse regen crouch modifier
 GFVAR(IDF_GAMEMOD, 0, impulserunregenmeter, 0, 0.75f, FVAR_MAX); // impulse regen running modifier
 GFVAR(IDF_GAMEMOD, 0, impulsesprintregenmeter, 0, 0.5f, FVAR_MAX); // impulse regen sprinting modifier
-GFVAR(IDF_GAMEMOD, 0, impulsemoveregenmeter, 0, 1.0f, FVAR_MAX); // impulse regen moving modifier
+GFVAR(IDF_GAMEMOD, 0, impulsemoveregenmeter, 0, 0.9f, FVAR_MAX); // impulse regen moving modifier
 GFVAR(IDF_GAMEMOD, 0, impulseinairregenmeter, 0, 0.25f, FVAR_MAX); // impulse regen in-air modifier
 
 GFVAR(IDF_GAMEMOD, 0, impulsejumpregenmeter, 0, 0, FVAR_MAX); // impulse regen modifier for jump
@@ -793,10 +827,10 @@ GFVAR(IDF_GAMEMOD, 0, impulsevaultregenmeter, 0, 0, FVAR_MAX); // impulse regen 
 GFVAR(IDF_GAMEMOD, 0, impulsepoundregenmeter, 0, 0, FVAR_MAX); // impulse regen modifier for pound
 GFVAR(IDF_GAMEMOD, 0, impulsepusherregenmeter, 0, 0, FVAR_MAX); // impulse regen modifier for pusher
 
-GFVAR(IDF_GAMEMOD, 0, impulsecrouchregencount, 0, 1.5f, FVAR_MAX); // impulse regen crouch modifier
+GFVAR(IDF_GAMEMOD, 0, impulsecrouchregencount, 0, 1.25f, FVAR_MAX); // impulse regen crouch modifier
 GFVAR(IDF_GAMEMOD, 0, impulserunregencount, 0, 0.75f, FVAR_MAX); // impulse regen running modifier
 GFVAR(IDF_GAMEMOD, 0, impulsesprintregencount, 0, 0.5f, FVAR_MAX); // impulse regen sprinting modifier
-GFVAR(IDF_GAMEMOD, 0, impulsemoveregencount, 0, 1.0f, FVAR_MAX); // impulse regen moving modifier
+GFVAR(IDF_GAMEMOD, 0, impulsemoveregencount, 0, 0.9f, FVAR_MAX); // impulse regen moving modifier
 GFVAR(IDF_GAMEMOD, 0, impulseinairregencount, 0, 0.25f, FVAR_MAX); // impulse regen in-air modifier
 
 GFVAR(IDF_GAMEMOD, 0, impulsejumpregencount, 0, 0, FVAR_MAX); // impulse regen modifier for jump
@@ -869,7 +903,7 @@ GFVAR(IDF_GAMEMOD, 0, gladiatorextrawavevelscale, 0, 1, FVAR_MAX);
 
 GFVAR(IDF_GAMEMOD, 0, darknessenv, 0, 0.15f, 1);
 GFVAR(IDF_GAMEMOD, 0, darknessglow, 0, 0.25f, 1);
-GFVAR(IDF_GAMEMOD, 0, darknesshalo, 0, 0.75f, 1);
+GFVAR(IDF_GAMEMOD, 0, darknessaura, 0, 0.75f, 1);
 GFVAR(IDF_GAMEMOD, 0, darknessui, 0, 0.15f, 1);
 GFVAR(IDF_GAMEMOD, 0, darknesssun, 0, 0, 1);
 GFVAR(IDF_GAMEMOD, 0, darknesspart, 0, 0.5f, 1);

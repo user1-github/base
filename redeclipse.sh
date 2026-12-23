@@ -1,7 +1,6 @@
 #!/bin/sh
 if [ "${REDECLIPSE_CALLED}" = "true" ]; then REDECLIPSE_EXITR="return"; else REDECLIPSE_EXITR="exit"; fi
 REDECLIPSE_SCRIPT="$0"
-REDECLIPSE_ARGS=$@
 REDECLIPSE_SYSTEM="$(uname -s)"
 
 redeclipse_path() {
@@ -23,8 +22,13 @@ redeclipse_setup() {
                 REDECLIPSE_TARGET="linux"
                 ;;
             Darwin)
-                REDECLIPSE_SUFFIX="_macos"
                 REDECLIPSE_TARGET="macos"
+                if [ -e "${REDECLIPSE_PATH}/bin/redeclipse.app/Contents/MacOS/${REDECLIPSE_BINARY}_universal" ]; then
+                    REDECLIPSE_SUFFIX="_universal"
+                    REDECLIPSE_ARCH="redeclipse.app/Contents/MacOS"
+                else
+                    REDECLIPSE_SUFFIX="_macos"
+                fi
                 ;;
             FreeBSD)
                 REDECLIPSE_SUFFIX="_bsd"
@@ -67,7 +71,7 @@ redeclipse_setup() {
     if [ -n "${REDECLIPSE_HOME+isset}" ]; then
         REDECLIPSE_OPTIONS="-h${REDECLIPSE_HOME} ${REDECLIPSE_OPTIONS}"
     fi
-    redeclipse_runit
+    redeclipse_runit "$@"
     return $?
 }
 
@@ -81,10 +85,10 @@ redeclipse_runit() {
                 export LD_LIBRARY_PATH="${REDECLIPSE_PATH}/bin/${REDECLIPSE_ARCH}:${LD_LIBRARY_PATH}"
                 ;;
             Darwin)
-                export DYLD_LIBRARY_PATH="${REDECLIPSE_PATH}/bin/${REDECLIPSE_ARCH}:${DYLD_LIBRARY_PATH}"
+                export DYLD_LIBRARY_PATH="${REDECLIPSE_PATH}/bin/${REDECLIPSE_ARCH}:${REDECLIPSE_PATH}/bin/redeclipse.app/Contents/Frameworks:${DYLD_LIBRARY_PATH}"
                 ;;
         esac
-        ${REDECLIPSE_START} "${REDECLIPSE_PATH}/bin/${REDECLIPSE_ARCH}/${REDECLIPSE_BINARY}${REDECLIPSE_SUFFIX}" ${REDECLIPSE_OPTIONS} ${REDECLIPSE_ARGS}
+        ${REDECLIPSE_START} "${REDECLIPSE_PATH}/bin/${REDECLIPSE_ARCH}/${REDECLIPSE_BINARY}${REDECLIPSE_SUFFIX}" ${REDECLIPSE_OPTIONS} "$@"
         if [ $? -ne 0 ]; then
             cd "${REDECLIPSE_PWD}"
             return 1
@@ -94,7 +98,7 @@ redeclipse_runit() {
     else
         if [ "${REDECLIPSE_ARCH}" = "amd64" ]; then
             REDECLIPSE_ARCH="x86"
-            redeclipse_runit
+            redeclipse_runit "$@"
             return $?
         fi
         echo "Unable to find a working binary."
@@ -104,7 +108,7 @@ redeclipse_runit() {
 
 redeclipse_path
 redeclipse_init
-redeclipse_setup
+redeclipse_setup "$@"
 
 if [ $? -ne 0 ]; then
     echo ""
