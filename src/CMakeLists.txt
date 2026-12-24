@@ -8,7 +8,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET zlib sdl2 SDL2_image openal sndfile gl libenet mbedtls md4c entity)
 
 file(GLOB CLIENT_SOURCES engine/*.cpp master/*.cpp game/*.cpp shared/*.cpp)
-list(REMOVE_ITEM CLIENT_SOURCES shared/genkey.cpp shared/pch.cpp shared/tessfont.cpp)
+file(GLOB EXCLUDED_SOURCES shared/genkey.cpp shared/pch.cpp shared/tessfont.cpp)
+list(REMOVE_ITEM CLIENT_SOURCES ${EXCLUDED_SOURCES})
 add_executable(client ${CLIENT_SOURCES})
 
 target_include_directories(client PRIVATE engine master game shared)
